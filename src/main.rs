@@ -32,6 +32,11 @@ struct Cli {
     #[arg(long)]
     strict: bool,
 
+    /// Leave the question to the chat program: for one that cannot show
+    /// recmcp's, and asks before a tool itself.
+    #[arg(long, conflicts_with = "strict")]
+    host_asks: bool,
+
     /// Pass this variable of the environment on to everything that runs.
     #[arg(long, value_name = "NAME")]
     pass_env: Vec<String>,
@@ -71,7 +76,7 @@ fn main() -> anyhow::Result<()> {
             if account::euid() == 0 && !cli.dev {
                 account::become_account(ACCOUNT)?;
             }
-            mcp::serve(
+            mcp::serve_with(
                 SURFACE,
                 mcp::Options {
                     strict: cli.strict,
@@ -79,6 +84,7 @@ fn main() -> anyhow::Result<()> {
                     dev: cli.dev,
                     admin_at: None,
                 },
+                cli.host_asks,
             )
         }
     }

@@ -14,7 +14,7 @@ use crate::clean;
 use crate::mcp::{self, Heard};
 use crate::ops::{self, Context, Op, Prepared};
 use crate::run;
-use crate::tools::{Caller, Side};
+use crate::tools::{Caller, Side, Tool};
 use crate::wire::{Failure, FailureKind, NewRun, RunTask};
 use hmac::{Hmac, Mac};
 use serde::Serialize;
@@ -51,6 +51,13 @@ fn unasked(binding: &Binding) -> bool {
                 .is_some_and(|name| !name.is_null()))
 }
 
+/// Whether a tool's change can need a yes, as the host is told with
+/// `--host-asks`. Every tool of the agent that changes something goes through
+/// [`need`], but for the one that stops a run, which is always allowed.
+pub fn may_need_yes(tool: &Tool) -> bool {
+    tool.side == Side::Agent && !tool.read_only && tool.name != "stop_run"
+}
+
 /// What a pass is good for: the agent's tool, and the operation behind it.
 const PASSABLE: &[(&str, &str)] = &[
     ("run_command", "command.run"),
@@ -73,6 +80,11 @@ const SILENCE: &str =
     "Nobody answered in ten minutes, and that is a no. Nothing was changed. Do not ask again unless the person brings it up.";
 const NOT_SHOWN: &str =
     "The host did not show the question, so nobody said yes. Nothing was changed.";
+/// A no that came sooner than a person can read the question was given by the
+/// host or its program, not by a person. 24 ms was seen from a chat program that
+/// announced forms and answered them itself.
+const FASTEST: u64 = 1000;
+const UNSEEN: &str = "Nothing was changed. The question was turned down faster than a person can read it, so this chat program most likely never showed it. Do not call this again in this chat. Tell the person: they can let the chat program ask instead, by adding recmcp with `--host-asks`.";
 const TAKEN_BACK: &str =
     "The host took the call back before anybody said yes. Nothing was changed.";
 
@@ -178,6 +190,8 @@ pub enum Stop {
     Failed(Failure),
     /// The person said no. That is an ordinary answer, in these words.
     No(String),
+    /// A no that nobody can have given: too fast. It says so, and is no yes.
+    Unseen(String),
     /// The host must ask first: the `input_required` answer, made here.
     Asking(Value),
 }
@@ -248,7 +262,10 @@ pub fn need(
     };
     // A call that brings an answer is judged by it, whatever it says about
     // what the host can do: a no must never turn into "nobody could be asked".
-    if !host.can_ask() && host.brought().is_none() {
+    // With `--host-asks` the host's own question is the only one: this program
+    // asks none, whatever the host says it can show. Server option only.
+    let host_asks = host.leaves_asking();
+    if (!host.can_ask() || host_asks) && host.brought().is_none() {
         return match caller.side {
             // The host need not have asked anybody before a page's call.
             Side::Page => Err(Failure::new(FailureKind::AskAgent, wish(&binding)).into()),
@@ -264,8 +281,8 @@ pub fn need(
     let asked = Asked::new(question, passable, op)?;
     let said = if host.asks_by_answer() {
         match answers.answered(&asked, &binding, caller)? {
-            Some(said) => said,
-            None if host.can_ask() => {
+            Some((said, took)) => unseen(said, took)?,
+            None if host.can_ask() && !host_asks => {
                 return Err(Stop::Asking(answers.ask(&asked, &binding, caller)?))
             }
             None => return Err(Failure::new(
@@ -275,9 +292,10 @@ pub fn need(
             .into()),
         }
     } else {
-        let until = now() + OPEN.as_millis() as u64;
+        let sent = now();
+        let until = sent + OPEN.as_millis() as u64;
         match host.ask(asked.request(), &|| now() >= until) {
-            Heard::Answer(answer) => asked.said(&answer),
+            Heard::Answer(answer) => unseen(asked.said(&answer), now().saturating_sub(sent))?,
             Heard::Error => return Err(Stop::No(NOT_SHOWN.to_string())),
             Heard::Nothing => return Err(Stop::No(SILENCE.to_string())),
             Heard::TakenBack => return Err(Stop::No(TAKEN_BACK.to_string())),
@@ -291,6 +309,15 @@ pub fn need(
         }
         Said::No => Err(Stop::No(NO.to_string())),
     }
+}
+
+/// What was said, unless it is a no that came too fast to be a person's. Only
+/// a no is looked at: a yes is judged as it always was, however fast.
+fn unseen(said: Said, took: u64) -> Result<Said, Stop> {
+    if said == Said::No && took < FASTEST {
+        return Err(Stop::Unseen(UNSEEN.to_string()));
+    }
+    Ok(said)
 }
 
 fn fault(text: String) -> Stop {
@@ -478,7 +505,7 @@ impl Answers {
         asked: &Asked,
         binding: &Binding,
         caller: &Caller,
-    ) -> Result<Option<Said>, Stop> {
+    ) -> Result<Option<(Said, u64)>, Stop> {
         let Some((state, responses)) = caller.host.brought() else {
             return Ok(None);
         };
@@ -512,7 +539,11 @@ impl Answers {
                 )));
             }
         }
-        Ok(responses.get(QUESTION).map(|answer| asked.said(answer)))
+        // The time since the state was sealed is the time the person had.
+        let took = now.saturating_sub(asked_at);
+        Ok(responses
+            .get(QUESTION)
+            .map(|answer| (asked.said(answer), took)))
     }
 
     /// Everything a yes is for, under the key: when it was asked and its

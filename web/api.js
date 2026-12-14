@@ -72,7 +72,12 @@ export function dataOf(result) {
   return null;
 }
 
+// What the tool said, in words. A host may hand a page only the structured
+// content, with the text dropped or made of its JSON: `message` is the same
+// words, so it comes first.
 export function wordsOf(result) {
+  const data = isObject(result.structuredContent) ? result.structuredContent : null;
+  if (data && typeof data.message === "string" && data.message.trim() !== "") return data.message;
   return textOf(result);
 }
 

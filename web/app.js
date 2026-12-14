@@ -517,7 +517,19 @@ const TITLES = {
   remove: "Removing",
 };
 
+// What did not happen after a no, by tool.
+const NOTHING = {
+  install: "Nothing was installed",
+  update: "Nothing was updated",
+  remove: "Nothing was removed",
+  change_sources: "Nothing was changed",
+  clean_up: "Nothing was cleaned up",
+  run_command: "Nothing was run",
+  write_file: "Nothing was written",
+};
+
 function plainTitle(tool, data) {
+  if (data && data.declined === true) return NOTHING[tool] || "Nothing was changed";
   if (TITLES[tool]) return TITLES[tool];
   const page = data && typeof data.page === "string" ? data.page : "";
   return page ? page.charAt(0).toUpperCase() + page.slice(1) : state.container || "Container";
@@ -591,6 +603,13 @@ function onResult(result) {
   // Something now, from the tool's own words; the page that reads more
   // replaces it when it can.
   state.slot.replaceChildren(picture(plainTitle(tool, data), api.wordsOf(result)));
+  // A no changed nothing: there is nothing to open, and what the page would
+  // read next must not cover the words.
+  if (data.declined === true) {
+    setTitle({ path: "" });
+    reportSoon();
+    return;
+  }
   const route = parseRoute(routeOf(tool, state.input, data));
   show(route, false, false, true).then(refreshBadge);
 }

@@ -13,7 +13,12 @@ outlive a connection, and the words for an agent.
 ## What an agent can do
 
 18 tools, in `src/tools.rs`. Each answers in words first and then as JSON, at
-most 12 KB.
+most 12 KB. The words are also a field of the JSON, `message`. Some chat
+programs give the agent only the JSON and drop the words, and then the marks
+around a stranger's text and the advice for the next step would never arrive. So
+a long body that is already in the words (a file, a recipe, a command's output,
+a Containerfile) stands in the words only; the folder names of `read_file` and
+the lists of `find_recipes` stand in both.
 
 | Tools | What they do |
 | --- | --- |
@@ -49,6 +54,12 @@ then.
 - For `run_command` and `write_file` the person can allow every call for one
   hour. The agent then gets a pass, which is good for these two and ends with
   the process.
+- A no that came less than a second after the question was sent is not a
+  person's: nobody reads a question that fast, so the chat program most likely
+  never showed it. The answer says so (`declined` and `not_shown`), tells the
+  agent not to call again in this chat, and tells the person's way out:
+  `--host-asks`. It is never taken for a yes, and it changes nothing about the
+  calls after it. A yes is a yes however fast.
 - Where the host cannot show a question, its own approval is the only check for
   the agent's tools, and the answer says so. With `--strict` they are refused
   there. A page changes nothing there: it gives the agent a sentence instead.
@@ -60,8 +71,19 @@ all that the account can, and reach the network: the question says that too.
 ## Running it
 
 ```
-recmcp [--strict] [--pass-env NAME]...
+recmcp [--strict | --host-asks] [--pass-env NAME]...
 ```
+
+`--host-asks` leaves the question to the chat program: for one that cannot show
+recmcp's, and asks before a tool itself. recmcp then sends no question, even
+where the host says it can show one. The agent's tools go on as where the host
+cannot ask (the answer says the host's own approval was the only check), and a
+page's change is refused with a sentence for the agent. No passes are offered.
+The tools that can need a yes (`install`, `update`, `remove`, `change_sources`,
+`clean_up`, `run_command`, `write_file`) say `anthropic/requiresUserInteraction`
+in `tools/list`, which Claude Code answers by asking the person first, in every
+permission mode. Only the command line turns it on, and it cannot be had with
+`--strict`.
 
 Started as root in the container, it becomes the account `acorn` before it reads
 a request. Of its environment it passes on the proxies and what `--pass-env` names.

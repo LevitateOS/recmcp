@@ -199,7 +199,7 @@ pub static TOOLS: &[Tool] = &[
             "name": {"type": "string"}, "version": {"type": "string"}, "source": {"type": "string"}, "sha256": {"type": "string"},
             "does": {"type": "string"}, "programs": {"type": "array", "items": {"type": "string"}}, "keeps": {"type": "array", "items": {"type": "string"}},
             "homepage": {"type": "string"}, "license": {"type": "string"}, "why_not": {"type": "string"},
-            "uses": {"type": "object"}, "new_since_installed": {"type": "array"}, "recipe_text": {"type": "string"}
+            "uses": {"type": "object"}, "new_since_installed": {"type": "array"}
         }), &["name", "version", "uses"]),
         run: read_recipe,
     },
@@ -241,7 +241,7 @@ pub static TOOLS: &[Tool] = &[
         },
         output: || out(json!({
             "run": {"type": "string"}, "title": {"type": "string"}, "command": {"type": "string"}, "state": {"type": "string"},
-            "step": {"type": "string"}, "progress": {"type": "object"}, "lines": {"type": "array"}, "next": {"type": "integer"},
+            "step": {"type": "string"}, "progress": {"type": "object"}, "next": {"type": "integer"},
             "result": {"type": "object"}, "runs": {"type": "array"}
         }), &[]),
         run: run_status,
@@ -290,7 +290,7 @@ pub static TOOLS: &[Tool] = &[
                 &[],
             )
         },
-        output: || out(json!({"text": {"type": "string"}, "build_command": {"type": "string"}, "unproven": {"type": "array", "items": {"type": "string"}}}), &["text", "build_command", "unproven"]),
+        output: || out(json!({"build_command": {"type": "string"}, "unproven": {"type": "array", "items": {"type": "string"}}}), &["build_command", "unproven"]),
         run: containerfile,
     },
     Tool {
@@ -433,7 +433,7 @@ pub static TOOLS: &[Tool] = &[
         },
         output: || out(json!({
             "run": {"type": "string"}, "state": {"type": "string"}, "exit_code": {"type": "integer"},
-            "lines": {"type": "array"}, "next": {"type": "integer"}, "pass": {"type": "string"}
+            "next": {"type": "integer"}, "pass": {"type": "string"}
         }), &["run", "state"]),
         run: run_command,
     },
@@ -2286,7 +2286,9 @@ fn run_view(caller: &Caller, id: &str, after: Option<u64>, wait: Duration) -> Ou
     let more = more || cut;
     // Everything up to `next` was shown or left out on purpose.
     let next = if cut { taken.last().map_or(after.unwrap_or(0), |(n, _)| *n) } else { next };
-    facts["lines"] = json!(taken.iter().map(|(n, text)| json!({"n": n, "text": text})).collect::<Vec<_>>());
+    // The lines themselves are in the words, marked as a stranger's; no page
+    // reads them from here (a page follows a run with `run.read`), so they are
+    // not sent a second time.
     facts["next"] = json!(next);
     facts["more"] = json!(more);
     let state = text_of(&facts, "state");
@@ -2624,9 +2626,7 @@ fn read_recipe(arguments: &Value, caller: &Caller) -> Out {
     if let Some(list) = new_since {
         structured["new_since_installed"] = json!(list);
     }
-    if let Some(text) = recipe_text {
-        structured["recipe_text"] = json!(clean::clean(&text, 6_000));
-    }
+    // The text of the recipe is in the words, marked; it is not sent twice.
     reply(doc, structured)
 }
 
@@ -2756,6 +2756,12 @@ fn read_file(arguments: &Value, caller: &Caller) -> Out {
             doc.line(format!("{at} is a {}. It is not opened.", word(&text_of(&answer, "what"), 40)));
         }
     }
+    // The file's text is in the words, marked as a stranger's; it is not sent a
+    // second time.
+    let mut answer = answer;
+    if let Some(fields) = answer.as_object_mut() {
+        fields.remove("text");
+    }
     reply(doc, answer)
 }
 
@@ -2783,7 +2789,7 @@ fn containerfile(arguments: &Value, caller: &Caller) -> Out {
     reply(
         doc,
         json!({
-            "text": answer["text"], "build_command": answer["build_command"],
+            "build_command": answer["build_command"],
             "unproven": answer["unproven"], "left_out": answer["left_out"],
         }),
     )
@@ -3004,6 +3010,7 @@ fn page_read(arguments: &Value, caller: &Caller) -> Out {
             "program": caller.surface.program,
             "version": caller.surface.version,
             "strict": caller.options.strict,
+            "host_asks": caller.host.leaves_asking(),
         })),
         "runs.list" => {
             let runs = run::list();

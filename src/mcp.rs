@@ -12,7 +12,7 @@
 //! here, since Recipe has its own order for those, and stopping a run must
 //! always come through.
 
-use crate::ask::{Answers, Stop};
+use crate::ask::{self, Answers, Stop};
 use crate::tools::{self, Reply, Side, Tool, TOOLS};
 use crate::wire::{Failure, FailureKind};
 use crate::{account, clean, web, Surface};
@@ -106,6 +106,14 @@ pub fn system() -> &'static str {
 
 /// Serve `surface` until standard input ends. Runs go on.
 pub fn serve(surface: Surface, options: Options) -> anyhow::Result<()> {
+    serve_with(surface, options, false)
+}
+
+/// [`serve`], where `host_asks` leaves every question to the host: this program
+/// asks none, and its tools say that the host's own approval was the only check.
+/// It is no field of [`Options`] so that a program that builds one needs no change,
+/// and only the command line sets it: nothing a request says can.
+pub fn serve_with(surface: Surface, options: Options, host_asks: bool) -> anyhow::Result<()> {
     if account::euid() == 0 && !options.dev {
         anyhow::bail!(
             "{} does not serve an agent as root. Start it as an ordinary account.",
@@ -122,6 +130,7 @@ pub fn serve(surface: Surface, options: Options) -> anyhow::Result<()> {
         pages,
         surface,
         options,
+        host_asks,
         answers: Answers::new()?,
         output: Mutex::new(output),
         closed: AtomicBool::new(false),
@@ -395,6 +404,12 @@ impl Host {
         self.speaks.forms
     }
 
+    /// Whether the host asks the person itself, and this program asks none
+    /// (`--host-asks`).
+    pub fn leaves_asking(&self) -> bool {
+        self.server.host_asks
+    }
+
     /// Whether it asks when this call is answered with the question, and comes
     /// back with a new call.
     pub(crate) fn asks_by_answer(&self) -> bool {
@@ -468,6 +483,8 @@ struct UnderWay {
 struct Server {
     surface: Surface,
     options: Options,
+    /// Started with `--host-asks`.
+    host_asks: bool,
     answers: Answers,
     /// The document of the pages.
     pages: String,
@@ -607,7 +624,7 @@ impl Server {
             ),
             "tools/list" => self.kept(
                 modern,
-                json!({ "tools": TOOLS.iter().map(listed).collect::<Vec<_>>() }),
+                json!({ "tools": TOOLS.iter().map(|tool| listed(tool, self.host_asks)).collect::<Vec<_>>() }),
             ),
             "resources/list" => self.kept(
                 modern,
@@ -790,12 +807,24 @@ impl Server {
             )
         }));
         match answered {
-            Ok(Ok(reply)) => replied(reply),
+            Ok(Ok(reply)) => replied(tool, reply, false),
             Ok(Err(Stop::Failed(failure))) => refused(tool, &failure),
-            Ok(Err(Stop::No(text))) => replied(Reply {
-                text,
-                structured: json!({ SAID_NO: true }),
-            }),
+            Ok(Err(Stop::No(text))) => replied(
+                tool,
+                Reply {
+                    text,
+                    structured: json!({ SAID_NO: true }),
+                },
+                true,
+            ),
+            Ok(Err(Stop::Unseen(text))) => replied(
+                tool,
+                Reply {
+                    text,
+                    structured: json!({ SAID_NO: true, NOT_SHOWN: true }),
+                },
+                true,
+            ),
             Ok(Err(Stop::Asking(question))) => question,
             // The thread said on standard error where.
             Err(_) => refused(
@@ -898,7 +927,7 @@ fn instructions() -> String {
 }
 
 /// A tool as the host is told about it.
-fn listed(tool: &Tool) -> Value {
+fn listed(tool: &Tool, host_asks: bool) -> Value {
     let sides: Vec<&str> = tool
         .visible_to
         .iter()
@@ -919,6 +948,11 @@ fn listed(tool: &Tool) -> Value {
             { "type": "global", "title": system() },
         ] });
     }
+    // Claude Code asks the person before a tool that says this, in every
+    // permission mode: that is the question here when this program asks none.
+    if host_asks && ask::may_need_yes(tool) {
+        meta[REQUIRES_PERSON] = json!(true);
+    }
     json!({
         "name": tool.name,
         "title": tool.title,
@@ -938,11 +972,31 @@ fn listed(tool: &Tool) -> Value {
 
 /// The one field of the answer after a no.
 const SAID_NO: &str = "declined";
+/// Added to a no that came too fast to be a person's.
+const NOT_SHOWN: &str = "not_shown";
+/// The answer's words, also as a field: some hosts give the agent only the
+/// structured content and drop the text.
+const MESSAGE: &str = "message";
+/// What a host that honours it asks the person about before it runs the tool.
+const REQUIRES_PERSON: &str = "anthropic/requiresUserInteraction";
 
 /// The form of a tool's answer. A host checks every answer against it, and a no
 /// is an answer too: so where one is possible, nothing else is required.
 fn answer_schema(tool: &Tool) -> Value {
     let mut schema = (tool.output)();
+    if tool.side == Side::Agent {
+        if let Some(schema) = schema.as_object_mut() {
+            if let Some(fields) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+                fields.insert(
+                    MESSAGE.to_string(),
+                    json!({ "type": "string", "description": "The same words as the text of the answer." }),
+                );
+            }
+            if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
+                required.push(json!(MESSAGE));
+            }
+        }
+    }
     if !tool.read_only {
         if let Some(schema) = schema.as_object_mut() {
             schema.remove("required");
@@ -955,6 +1009,10 @@ fn answer_schema(tool: &Tool) -> Value {
                     SAID_NO.to_string(),
                     json!({ "type": "boolean", "description": "The person was asked and did not say yes: nothing was changed." }),
                 );
+                fields.insert(
+                    NOT_SHOWN.to_string(),
+                    json!({ "type": "boolean", "description": "With `declined`: the no came too fast for a person to have read the question, so the chat program most likely never showed it." }),
+                );
             }
         }
     }
@@ -963,14 +1021,29 @@ fn answer_schema(tool: &Tool) -> Value {
 
 /// A tool's answer. Whatever a tool passed on from a stranger is cleaned here
 /// once more, so that none can forget it.
-fn replied(reply: Reply) -> Value {
+///
+/// The words are also a field of the structured content (`message`), for the
+/// agent's tools and for a no: a host may give the agent only that and drop the
+/// text, and then everything written for the agent would be lost. What a page
+/// reads is its own and gets no copy, but for a no, which the page shows.
+fn replied(tool: &Tool, reply: Reply, declined: bool) -> Value {
     let mut structured = reply.structured;
     clean_all(&mut structured);
+    let text = clean::clean(&reply.text, LONGEST_TEXT);
+    add_message(tool, &mut structured, &text, declined);
     json!({
-        "content": [{ "type": "text", "text": clean::clean(&reply.text, LONGEST_TEXT) }],
+        "content": [{ "type": "text", "text": text }],
         "structuredContent": structured,
         "isError": false,
     })
+}
+
+fn add_message(tool: &Tool, structured: &mut Value, text: &str, declined: bool) {
+    if tool.side == Side::Agent || declined {
+        if let Some(fields) = structured.as_object_mut() {
+            fields.insert(MESSAGE.to_string(), json!(text));
+        }
+    }
 }
 
 fn clean_all(value: &mut Value) {
@@ -1023,8 +1096,10 @@ fn refused(tool: &Tool, failure: &Failure) -> Value {
     }
     let mut structured = serde_json::to_value(failure).unwrap_or_default();
     clean_all(&mut structured);
+    let text = clean::clean(&text, LONGEST_TEXT);
+    add_message(tool, &mut structured, &text, false);
     json!({
-        "content": [{ "type": "text", "text": clean::clean(&text, LONGEST_TEXT) }],
+        "content": [{ "type": "text", "text": text }],
         "structuredContent": structured,
         "isError": true,
     })
