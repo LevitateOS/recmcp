@@ -6,8 +6,9 @@ import { ask } from "../api.js";
 import { el } from "../kit/dom.js";
 import { panel, button, head, stack } from "../kit/panel.js";
 import { startRun } from "../kit/run.js";
-import { wentInto } from "../kit/shell.js";
-import { bytes, day, qualified, soft, titleOf } from "../kit/words.js";
+import { notice, clearNotice } from "../kit/before.js";
+import { placesOf, says, wentInto } from "../kit/shell.js";
+import { bytes, cut, day, qualified, soft, titleOf } from "../kit/words.js";
 
 // "today at 09:12", or the date and the time.
 function whenWords(seconds) {
@@ -17,7 +18,7 @@ function whenWords(seconds) {
   return `${day(seconds, true)} at ${time}`;
 }
 
-const nameOf = (recipes, name) => titleOf(recipes.find((recipe) => recipe.name === name)) || name;
+const nameOf = (recipes, name) => cut(titleOf(recipes.find((recipe) => recipe.name === name)) || name, 80);
 
 // One line of `recipe history`, as a sentence.
 function historySentence(recipes, entry) {
@@ -48,10 +49,11 @@ export const page = {
     const options = { auto: params.auto };
     const list = await ask("recipe.list", {}, options);
     const storage = await ask("recipe.storage", {}, options);
+    const alone = placesOf().onePlace;
     const [history, historyEveryone, everyone] = await Promise.all([
       soft(ask("recipe.history", { place: "me" }, options)),
-      soft(ask("recipe.history", { place: "everyone" }, options)),
-      soft(ask("recipe.installed", { place: "everyone" }, options)),
+      alone ? { answer: null, problem: "" } : soft(ask("recipe.history", { place: "everyone" }, options)),
+      alone ? { answer: null, problem: "" } : soft(ask("recipe.installed", { place: "everyone" }, options)),
     ]);
     return {
       list,
@@ -77,13 +79,13 @@ export const page = {
     // The system's software has no store of its own that Recipe reports.
     const hasSystem = Boolean(data.everyone);
 
-    const root = stack();
+    const root = stack(notice());
 
     const named = (name) => qualified(data.list, name);
 
     root.append(head(
-      `Recipe holds ${bytes(total)} on this computer`,
-      "One line for each kind of what it keeps, with a way to remove it.",
+      says.storageTitle(bytes(total)),
+      says.storageHead,
       [button("Clean up everything not installed", { off: notInstalled === 0, onPress: () => startRun("recipe.cleanup", {}) })]));
 
     // One line for each of the seven kinds, with its programs and what removes it.
@@ -187,7 +189,7 @@ export const page = {
       for (const each of done) {
         historyBody.append(el("div", { class: "r need" },
           el("div", {}, el("strong", {}, historySentence(recipes, each.entry))),
-          el("span", { class: "dim end" }, `${whenWords(each.entry.at)} · ${each.place}`)));
+          el("span", { class: "dim end" }, placesOf().onePlace ? whenWords(each.entry.at) : `${whenWords(each.entry.at)} · ${each.place}`)));
       }
     } else {
       historyBody.append(el("p", { class: "dim" }, known
@@ -205,5 +207,7 @@ export const page = {
     return root;
   },
 
-  leave() {},
+  leave() {
+    clearNotice();
+  },
 };

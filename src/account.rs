@@ -1,6 +1,8 @@
 //! The account this process runs as, and becoming another one.
 
-use std::io::{BufRead, BufReader, Read};
+use anyhow::Context;
+use std::ffi::{CString, OsString};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -9,12 +11,252 @@ use std::time::{Duration, Instant};
 /// How long the system's account sources may take over one account.
 const ACCOUNT_PATIENCE: Duration = Duration::from_secs(10);
 
-/// Become `name` for good, before anything is read: its groups, gid and uid,
-/// no new rights, an environment of its own with what `pass_env` names, and
-/// closed to the account's other programs. `recmcp` does this when root starts
-/// it; a process that is not root stays who it is.
-pub fn become_account(name: &str, _pass_env: &[String]) -> anyhow::Result<()> {
-    anyhow::bail!("changing to the account {name} is not built yet (brief 3)")
+/// Close this process to the other programs of its account: no tracing, no
+/// look at its memory, its environment or its descriptors. First in every
+/// process of recmcp, since starting a program undoes it.
+pub fn keep_to_itself() -> anyhow::Result<()> {
+    prctl(libc::PR_SET_DUMPABLE, 0)
+        .map(|_| ())
+        .context("could not close this process to other programs")
+}
+
+/// One setting of this process. The kernel reads every argument as a long.
+fn prctl(setting: i32, value: libc::c_ulong) -> io::Result<i32> {
+    const NONE: libc::c_ulong = 0;
+    let answer = unsafe { libc::prctl(setting, value, NONE, NONE, NONE) };
+    checked(answer).map(|()| answer)
+}
+
+/// Become `name` for good, where root started this program, before anything is
+/// read: its groups, gid and uid, no right of root's kept and none to be had
+/// again, and its home. One thread may exist and no more.
+///
+/// Everything this process starts afterwards is that account's too. What else
+/// it inherited goes in [`settle`].
+pub fn become_account(name: &str) -> anyhow::Result<()> {
+    let account = named(name)?
+        .ok_or_else(|| anyhow::anyhow!("There is no account `{name}` here to run as."))?;
+    if account.uid == 0 || account.gid == 0 || !account.home.is_absolute() {
+        anyhow::bail!("The account `{name}` is not an ordinary one with a home of its own.");
+    }
+    // Never root's group, whatever the system's list says.
+    let mut groups = groups_of(&account)?;
+    groups.retain(|group| *group != 0);
+
+    // Neither a set-user-ID program nor one with capabilities of its own gives
+    // any of it back.
+    prctl(libc::PR_SET_NO_NEW_PRIVS, 1).context("could not give up new rights for good")?;
+    prctl(libc::PR_SET_KEEPCAPS, 0).context("could not give up root's rights")?;
+    // As far as this root may; what follows does not depend on it.
+    for capability in 0..64 {
+        if prctl(libc::PR_CAPBSET_READ, capability).is_err() {
+            break;
+        }
+        let _ = prctl(libc::PR_CAPBSET_DROP, capability);
+    }
+    unsafe {
+        checked(libc::setgroups(groups.len(), groups.as_ptr()))
+            .and_then(|()| checked(libc::setresgid(account.gid, account.gid, account.gid)))
+            .and_then(|()| checked(libc::setresuid(account.uid, account.uid, account.uid)))
+            .map_err(|error| cannot_become(name, &error))?;
+    }
+    drop_capabilities().context("could not give up root's rights")?;
+    // The kernel set this back when the account changed.
+    keep_to_itself()?;
+    ordinary_for_good(&account, &groups)?;
+
+    std::env::set_var("HOME", &account.home);
+    Ok(())
+}
+
+/// What an engine has to give, in the words of someone who starts containers.
+fn cannot_become(name: &str, error: &io::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "recmcp does not run as root, and this container does not let it become the account `{name}` ({error}).\n\
+         Nothing was started. One of these helps:\n\
+         - The container was made without some rights, as with `--cap-drop`: start recmcp as that account, with `exec -i -u {name}` in place of `exec -i`.\n\
+         - A rootless engine gave the container one account only: give your own account a range of ids in /etc/subuid and /etc/subgid on the computer, then make the container again."
+    )
+}
+
+struct Account {
+    name: CString,
+    uid: u32,
+    gid: u32,
+    home: PathBuf,
+}
+
+fn named(name: &str) -> anyhow::Result<Option<Account>> {
+    let name = CString::new(name)?;
+    let found = passwd_entry(|entry, buffer, length, found| unsafe {
+        libc::getpwnam_r(name.as_ptr(), entry, buffer, length, found)
+    });
+    Ok(found.map(|(uid, gid, info)| Account {
+        name,
+        uid,
+        gid,
+        home: info.home,
+    }))
+}
+
+fn groups_of(account: &Account) -> anyhow::Result<Vec<u32>> {
+    let mut groups = vec![0; 64];
+    loop {
+        let mut count = groups.len() as i32;
+        let enough = unsafe {
+            libc::getgrouplist(
+                account.name.as_ptr(),
+                account.gid,
+                groups.as_mut_ptr(),
+                &mut count,
+            )
+        };
+        if enough >= 0 {
+            groups.truncate(count.max(0) as usize);
+            return Ok(groups);
+        }
+        if groups.len() > 64 * 1024 {
+            anyhow::bail!("could not read the groups of this account");
+        }
+        groups.resize(groups.len() * 4, 0);
+    }
+}
+
+fn checked(result: i32) -> io::Result<()> {
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// The version of the capability calls that takes two words a set.
+const CAPABILITIES_V3: u32 = 0x2008_0522;
+
+/// Effective, permitted and inheritable, and with them the ambient ones. A
+/// change of the uid does this too, unless whoever started root said otherwise.
+fn drop_capabilities() -> io::Result<()> {
+    let header = [CAPABILITIES_V3, 0];
+    let none = [0u32; 6];
+    checked(unsafe { libc::syscall(libc::SYS_capset, header.as_ptr(), none.as_ptr()) } as i32)
+}
+
+/// See that it is done, instead of believing it: every id, the groups, the
+/// capabilities, and that there is no way back.
+fn ordinary_for_good(account: &Account, groups: &[u32]) -> anyhow::Result<()> {
+    let mut uids = [0u32; 3];
+    let mut gids = [0u32; 3];
+    let mut header = [CAPABILITIES_V3, 0];
+    let mut held = [u32::MAX; 6];
+    let mut now = vec![0u32; groups.len() + 1];
+    let done = unsafe {
+        checked(libc::getresuid(&mut uids[0], &mut uids[1], &mut uids[2]))?;
+        checked(libc::getresgid(&mut gids[0], &mut gids[1], &mut gids[2]))?;
+        checked(libc::syscall(libc::SYS_capget, header.as_mut_ptr(), held.as_mut_ptr()) as i32)?;
+        let count = libc::getgroups(now.len() as i32, now.as_mut_ptr());
+        checked(count)?;
+        now.truncate(count as usize);
+        uids == [account.uid; 3]
+            && gids == [account.gid; 3]
+            && held == [0; 6]
+            && !now.contains(&0)
+            && now.len() <= groups.len()
+            && prctl(libc::PR_GET_NO_NEW_PRIVS, 0)? == 1
+            && prctl(libc::PR_GET_DUMPABLE, 0)? == 0
+            && libc::setresuid(0, 0, 0) < 0
+            && libc::setresgid(0, 0, 0) < 0
+    };
+    if !done {
+        anyhow::bail!("recmcp could not give up root's rights completely, and does not run with some of them.");
+    }
+    Ok(())
+}
+
+/// The proxy variables, as programs read them: in small letters and in
+/// capitals.
+const PROXIES: &[&str] = &[
+    "http_proxy",
+    "https_proxy",
+    "ftp_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
+/// Where programs are when nothing says it.
+const USUAL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// The programs Recipe installed for this account, under its home.
+const OWN_PROGRAMS: &str = ".local/share/recipe/profile/bin";
+
+/// Leave behind what this process inherited, for itself and for everything it
+/// starts: every variable of the environment but `PATH`, `HOME`, `LANG`, `TZ`,
+/// the proxies and what `pass_env` names; every open file but the standard
+/// three; the folder it was started in; the umask. With `dev` the variables of
+/// `program` stay too, as `RECMCP_RECIPE`. One thread may exist and no more.
+pub fn settle(program: &str, pass_env: &[String], dev: bool) -> anyhow::Result<()> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .or_else(|| user_info(euid()).map(|info| info.home))
+        .filter(|home| home.is_absolute())
+        .ok_or_else(|| anyhow::anyhow!("This account has no home."))?;
+    let path = own_path(&home, std::env::var_os("PATH"));
+
+    let own = format!("{}_", program.to_uppercase());
+    let stays = |name: &str| {
+        matches!(name, "LANG" | "TZ")
+            || PROXIES
+                .iter()
+                .any(|proxy| name == *proxy || name == proxy.to_uppercase())
+            || pass_env.iter().any(|passed| passed == name)
+            || (dev && name.starts_with(&own))
+    };
+    for (name, _) in std::env::vars_os().collect::<Vec<_>>() {
+        if !name.to_str().is_some_and(stays) {
+            std::env::remove_var(name);
+        }
+    }
+    std::env::set_var("HOME", home);
+    std::env::set_var("PATH", path);
+    if std::env::var_os("LANG").is_none() {
+        std::env::set_var("LANG", "C.UTF-8");
+    }
+
+    unsafe { libc::umask(0o022) };
+    std::env::set_current_dir("/").context("could not go to /")?;
+    close_from(3).context("could not close the files this program was given")
+}
+
+/// The account's own programs first, then the folders that were named whole.
+fn own_path(home: &Path, inherited: Option<OsString>) -> OsString {
+    let own = home.join(OWN_PROGRAMS);
+    let inherited = inherited
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| USUAL_PATH.into());
+    let others = std::env::split_paths(&inherited)
+        .filter(|folder| folder.is_absolute() && *folder != own)
+        .collect::<Vec<_>>();
+    std::env::join_paths(std::iter::once(own.clone()).chain(others))
+        .unwrap_or_else(|_| USUAL_PATH.into())
+}
+
+fn close_from(first: u32) -> io::Result<()> {
+    let closed =
+        checked(unsafe { libc::syscall(libc::SYS_close_range, first, u32::MAX, 0) as i32 });
+    if closed.is_ok() {
+        return closed;
+    }
+    // A kernel, or an engine's filter, without that call.
+    let open: Vec<i32> = std::fs::read_dir("/proc/self/fd")?
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter(|fd| *fd >= first as i32)
+        .collect();
+    for fd in open {
+        // One of them was the folder just read, and is closed already.
+        unsafe { libc::close(fd) };
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -77,19 +319,27 @@ fn ended_well(child: &mut Child) -> bool {
 }
 
 fn local_account(uid: u32) -> Option<UserInfo> {
+    passwd_entry(|entry, buffer, length, found| unsafe {
+        libc::getpwuid_r(uid, entry, buffer, length, found)
+    })
+    .map(|(_, _, info)| info)
+}
+
+/// What one of the C library's questions about an account found, with its uid
+/// and gid.
+fn passwd_entry(
+    ask: impl Fn(*mut libc::passwd, *mut libc::c_char, usize, *mut *mut libc::passwd) -> i32,
+) -> Option<(u32, u32, UserInfo)> {
     let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
     let mut found = std::ptr::null_mut();
     let mut buffer = vec![0u8; 4096];
     loop {
-        let error = unsafe {
-            libc::getpwuid_r(
-                uid,
-                &mut entry,
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                &mut found,
-            )
-        };
+        let error = ask(
+            &mut entry,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut found,
+        );
         if error != libc::ERANGE || buffer.len() > 1024 * 1024 {
             break;
         }
@@ -107,11 +357,15 @@ fn local_account(uid: u32) -> Option<UserInfo> {
                 .into_owned()
         }
     };
-    Some(UserInfo {
-        name: text(entry.pw_name),
-        home: PathBuf::from(text(entry.pw_dir)),
-        shell: PathBuf::from(text(entry.pw_shell)),
-    })
+    Some((
+        entry.pw_uid,
+        entry.pw_gid,
+        UserInfo {
+            name: text(entry.pw_name),
+            home: PathBuf::from(text(entry.pw_dir)),
+            shell: PathBuf::from(text(entry.pw_shell)),
+        },
+    ))
 }
 
 /// The uid this process acts as.

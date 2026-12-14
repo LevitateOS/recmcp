@@ -5,8 +5,14 @@ speaks MCP on standard input and output, and the library under it. `recmcp` is
 the program in a container. Another program may build on the library with
 operations and pages of its own; the library knows nothing about them.
 
-Not built yet: the protocol and the question, the tools, the container's own
-operations, the pages in a chat. Each answers with an error that says so.
+The tools (`tools.rs`, 18 of them) and the container's own operations
+(`ops/container.rs`: about, processes, files, commands, Containerfile) are
+built. Each tool answers in words first and then as JSON, at most 12 KB; what a
+stranger wrote stands between marked lines. A question is built from checked
+facts only (`recipe info --json`), in the same words for the same state, so a
+second call after the host's answer asks and binds the same thing. `recipe
+install` is called with one `--approve NAME=DIGEST` for every recipe that would
+run, the ones that come along included.
 
 ## What programs and modules share
 
@@ -16,7 +22,7 @@ operations, the pages in a chat. Each answers with an error that says so.
 | `ops::Op` | one operation: name, arguments with their checks, whose rights it needs, the form of its answer, whether it changes something, and `build`, which makes its command |
 | `ops::Kind::Other` | an argument only one set knows: the set brings the check |
 | `ops::Own` | an answer a program makes itself, where no one command gives it |
-| `ops::Context` | what is known beside the ask: the program, `--dev`, who asks, the store, and the recipes the person was asked about with their `sha256` |
+| `ops::Context` | what is known beside the ask: the program, `--dev`, who asks, the store, and the recipes the person was asked about with their `approval` (the digest `--approve NAME=DIGEST` takes) |
 | `wire::Failure` | why something did not happen: `kind`, the command's own words, the command and its exit code |
 | `wire::RunTask`, `RunRecord`, `OutputLine`, `RunEnd` | a run: its task and its files |
 | `run::Look` | one look at a run: the run, its new lines, the number to ask for next |

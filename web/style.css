@@ -193,3 +193,34 @@ html,body{margin:0;min-height:100%}
 @media (prefers-reduced-motion:reduce){
 .rw *,.rw *::before,.rw *::after{animation-duration:0s!important;animation-iteration-count:1!important;transition-duration:0s!important;scroll-behavior:auto!important}
 }
+
+/* ---- The view a host shows (brief 7): the bar of pages, the notice, the size. ---- */
+html{height:auto}
+body{margin:0;min-height:0}
+.rw.view{min-height:0;font-family:var(--font-sans,system-ui,-apple-system,"Segoe UI",sans-serif)}
+.view .m,.view .code{font-family:var(--font-mono,ui-monospace,monospace)}
+.rw.view.grow{max-height:var(--view-max,700px)}
+.rw.view.fill{height:100vh;max-height:none}
+.view .page{flex:1 1 auto;min-height:0;overflow:auto;padding:16px 18px 18px}
+.view h1{font-size:19px}
+.vb{display:flex;align-items:stretch;gap:0 4px;flex-wrap:wrap;flex:none;padding:0 10px;background:var(--band);color:var(--on-band)}
+.vb .id{display:flex;align-items:center;gap:8px;min-width:0;min-height:40px;padding:0 10px 0 4px;font-weight:700}
+.vb .id svg{width:20px;height:20px;flex:none}
+.vb .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.vb nav{display:flex;flex-wrap:wrap}
+.vb nav a{display:flex;align-items:center;gap:6px;min-height:40px;padding:0 8px;white-space:nowrap;border-bottom:3px solid transparent;opacity:.88}
+.vb nav a.on{border-color:currentColor;font-weight:700;opacity:1}
+.vb nav .badge{background:var(--on-band);color:var(--band)}
+.vb .mbtn{display:none;margin-left:auto;background:none;position:relative}
+.vb .mbtn summary{display:flex;align-items:center;min-height:44px;padding:0 6px;cursor:pointer}
+.vb .mbtn .rail{position:absolute;right:0;top:100%;z-index:10;width:200px;padding:6px;background:var(--surface);color:var(--text);border:1px solid var(--rule);border-radius:5px}
+.vb .mbtn .rail a{min-height:44px}
+.vb a:focus-visible,.vb summary:focus-visible{outline-color:var(--on-band)}
+@container (max-width:700px){.vb nav{display:none}.vb .mbtn{display:block}.view .page{padding:14px 12px 16px}}
+.view .status{position:static;flex:none;padding:2px 12px;min-height:30px}
+.view .status .sp{flex:1}
+.view .code.out{max-height:360px}
+.view .veil{height:100%}
+.r.fl{grid-template-columns:minmax(0,1fr) 64px 50px}.r.pr{grid-template-columns:minmax(0,1fr) 100px 90px 90px}
+@container (max-width:760px){.r.pr{grid-template-columns:minmax(0,1fr) auto}.r.br .b{min-height:40px}}
+.rw.view:has(.mbtn[open]){min-height:400px}

@@ -5,13 +5,14 @@ import { ask, change } from "../api.js";
 import { el } from "../kit/dom.js";
 import { panel, button, copyForAgent, say, stack } from "../kit/panel.js";
 import { table } from "../kit/table.js";
-import { before } from "../kit/before.js";
+import { before, clearNotice, notice } from "../kit/before.js";
 import { startRun } from "../kit/run.js";
 import { adminIsOn, go, setBadge, flash } from "../kit/frame.js";
-import { adminLine, changeUnderWay, placesOf, readPlaces, systemName } from "../kit/shell.js";
+import { adminLine, changeUnderWay, placesOf, readPlaces, runsHere, says, systemName } from "../kit/shell.js";
 import {
   bytes,
   counted,
+  cut,
   day,
   installedOn,
   list,
@@ -69,7 +70,7 @@ export const page = {
     };
 
     const upstreamOf = (name) => (upstream || []).find((item) => item.name === name) || null;
-    const nameOf = (name) => titleOf(recipes.get(name)) || name;
+    const nameOf = (name) => cut(titleOf(recipes.get(name)) || name, 80);
 
     const dayOf = (item) => {
       const at = installedOn(item, data);
@@ -124,7 +125,7 @@ export const page = {
     const cannotRun = [];
     const sort = (update, place) => {
       const recipe = recipes.get(update.name);
-      if (recipe && recipe.runs_here === false) cannotRun.push(update);
+      if (recipe && !runsHere(recipe)) cannotRun.push(update);
       else if (Array.isArray(update.changes) && updateAsksMore(update)) leftOut.push(update);
       else (place === "me" ? forMe : forEveryone).push(update);
     };
@@ -153,6 +154,11 @@ export const page = {
       try {
         for (const [place, updates] of [["everyone", forEveryone], ["me", forMe]]) {
           if (!updates.length) continue;
+          if (says.hostAsks) {
+            // The host asks once for the whole call.
+            await startRun("recipe.update", { place, names: updates.map((update) => qualified(data.list, update.name)) }, "Update all?");
+            return;
+          }
           const answer = await change("recipe.update", { place, names: updates.map((update) => qualified(data.list, update.name)) });
           if (answer && answer.run) ids.push(answer.run);
         }
@@ -175,7 +181,7 @@ export const page = {
     };
 
     const content = () => {
-      const root = stack();
+      const root = stack(notice());
 
       if (asking) {
         const { item, place } = asking;
@@ -213,6 +219,8 @@ export const page = {
       let summary;
       if (!meCount && !hereCount && !nextCount) {
         summary = "Nothing is installed from recipes yet.";
+      } else if (says.installedSummary) {
+        summary = `${says.installedSummary(counted(meCount, "program", "programs"), meSize ? bytes(meSize) : "")}${updateCount ? ` ${updateCount} can be updated.` : ""}`;
       } else {
         summary = `${counted(meCount + hereCount, "program", "programs")}: ${meCount} for me, ${hereCount} for everyone.`;
         summary += places.more(nextOnly);
@@ -222,7 +230,7 @@ export const page = {
       if (data.everyoneProblem) {
         heading.append(el("p", { class: "dim" }, `This computer's own software could not be read: ${data.everyoneProblem}`));
       }
-      if (updateCount) {
+      if (updateCount && !says.installedSummary) {
         heading.append(el("p", { class: "dim" },
           `${counted(updateCount, "program", "programs")} can be updated now: the recipes name a newer version.`));
       }
@@ -358,7 +366,8 @@ export const page = {
         const chosen = selection && selection.group === group.key
           ? group.items.findIndex((item) => item.name === selection.name)
           : -1;
-        root.append(el("h2", {}, group.title));
+        const groupTitle = says.installedGroup === "" ? "" : group.title;
+        if (groupTitle) root.append(el("h2", {}, groupTitle));
         root.append(table(columns, rows, {
           label: group.label,
           chosen,
@@ -370,12 +379,15 @@ export const page = {
         }));
       }
 
+      const base = says.baseNote(data.system);
+      if (base) root.append(el("p", { class: "dim" }, base));
+
       // Changes for everyone that were lost and could not be made again.
       root.append(...places.notDone());
 
       if (!groups.length) {
         root.append(panel("Nothing installed from recipes yet", {},
-          el("p", { class: "dim" }, "Everything installed here comes from a recipe. Browse shows what there is to install."),
+          el("p", { class: "dim" }, says.nothingInstalled),
           el("a", { class: "b", href: "#/browse" }, "Browse the catalog")));
       }
 
@@ -395,8 +407,9 @@ export const page = {
           if (item.base) {
             about = places.baseAbout;
           } else {
-            about = recipe ? `${recipe.description || ""}` : "Its recipe is gone: no recipe for it is in the collection or the sources any more.";
-            if (place === "me") about += " It is in your own store: only you have it.";
+            about = recipe ? `${cut(recipe.description || "", 300)}` : "Its recipe is gone: no recipe for it is in the collection or the sources any more.";
+            if (places.onePlace) about += "";
+            else if (place === "me") about += " It is in your own store: only you have it.";
             else about += places.about(place);
             if (blocked.length) {
               about += ` Needed by: ${blocked.join(", ")}. It cannot be removed while ${blocked.length === 1 ? "it is" : "they are"} installed: remove ${blocked.length === 1 ? "it" : "them"} first.`;
@@ -416,8 +429,12 @@ export const page = {
             actionsRow.append(button("Check for updates", { main: true, onPress: () => go(places.basePage) }));
           }
           if (!item.base && !blocked.length) {
-            actionsRow.append(button("Remove…", {
+            actionsRow.append(button(says.hostAsks ? "Remove" : "Remove…", {
               onPress: async () => {
+                if (says.hostAsks) {
+                  await startRun("recipe.remove", { place: placeArg, name: item.name }, `Remove ${name}?`);
+                  return;
+                }
                 asking = { item, place, admin: place === "me" ? "" : await adminLine() };
                 show();
               },
@@ -430,6 +447,10 @@ export const page = {
                 if (updateAsksMore(mark)) {
                   flash(`${name} may use more than before. Read what changes, then press Update.`);
                   go(programPath(item.name));
+                  return;
+                }
+                if (says.hostAsks) {
+                  await startRun("recipe.update", { place: placeArg, names: [qualified(data.list, item.name)] }, `Update ${name}?`);
                   return;
                 }
                 try {
@@ -463,6 +484,7 @@ export const page = {
 
   leave() {
     asking = null;
+    clearNotice();
   },
 
   // Nothing of one person is left for the next.
@@ -471,5 +493,6 @@ export const page = {
     upstreamChecked = false;
     selection = null;
     asking = null;
+    clearNotice();
   },
 };

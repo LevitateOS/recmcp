@@ -40,6 +40,17 @@ export function day(seconds, short = false) {
   }).format(new Date(value * 1000));
 }
 
+// Text a stranger wrote (a recipe, a file, a command) is cut at `limit`
+// characters, and says how much was left out, so that nothing is hidden in
+// silence. Never HTML: callers give it to a text node.
+export function cut(value, limit = 400) {
+  const text = String(value === null || value === undefined ? "" : value);
+  const chars = Array.from(text);
+  if (chars.length <= limit) return text;
+  const rest = chars.length - limit;
+  return `${chars.slice(0, limit).join("")}… (${NUMBER.format(rest)} more ${rest === 1 ? "character" : "characters"} not shown)`;
+}
+
 export const cap = (text) => String(text).charAt(0).toUpperCase() + String(text).slice(1);
 
 // A date and time, from Unix seconds: "13 December 2026 at 09:12".

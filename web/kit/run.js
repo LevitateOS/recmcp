@@ -6,7 +6,8 @@ import { el } from "./dom.js";
 import { button, copyForAgent, facts, panel, problem } from "./panel.js";
 import { percentOf, plan, sequence, stepWords } from "./steps.js";
 import { flash, go, setStatus } from "./frame.js";
-import { INTERNAL_NOTE, ownBack, ownResult, ownSpeaker, wentWhere } from "./shell.js";
+import { INTERNAL_NOTE, afterRun, ownBack, ownResult, ownSpeaker, runAbout, says, toAgent, wentWhere } from "./shell.js";
+import { askTheAgent, clearNotice, notStarted, nothingChanged, waitingForAnswer } from "./before.js";
 import { cap, eventLine, isInternal, list as namesList, plain, refusalText, unqualified } from "./words.js";
 import * as api from "../api.js";
 
@@ -42,14 +43,35 @@ export function leave() {
 }
 
 // Start a change and go to its run. True once it started; otherwise the
-// reason is said in the status line.
-export async function startRun(op, args) {
+// reason is said, in the status line, or where the host asks the person, on
+// the page. `about` is the question's title for a host that cannot ask
+// ("Install python?").
+export async function startRun(op, args, about) {
+  // Clearing up and fetching lists ask nobody (PLAN 3.3); the rest does.
+  const hostAsks = says.hostAsks;
+  const asks = hostAsks && !/^recipe\.(cleanup|cleanup-logs|refresh)$/.test(op);
+  if (asks) waitingForAnswer();
   try {
     const answer = await api.change(op, args);
-    if (answer && answer.run) go(`/run/${answer.run}`);
-    return true;
+    if (answer && answer.run) {
+      if (hostAsks) clearNotice();
+      go(`/run/${answer.run}`);
+      return true;
+    }
+    if (hostAsks) {
+      if (answer && (answer.declined || answer.answer === "no")) nothingChanged();
+      else notStarted("The change did not start.");
+    }
+    return false;
   } catch (failure) {
-    flash(refusalText(failure));
+    if (!hostAsks) {
+      flash(refusalText(failure));
+      return false;
+    }
+    if (failure && (failure.kind === "declined" || failure.kind === "cancelled")) nothingChanged();
+    else if (failure && failure.kind === "ask-agent") {
+      askTheAgent({ title: about || "Ask the agent", sentence: refusalText(failure), sent: failure.sent === true, send: toAgent });
+    } else notStarted(refusalText(failure));
     return false;
   }
 }
@@ -185,6 +207,7 @@ function drawRun(id, { record, several, group }) {
   const heading = el(several ? "h2" : "h1", {}, words);
   const command = el("p", { class: "m dim" }, (record && record.command) || "");
   command.hidden = !(record && record.command);
+  const about = runAbout(record);
 
   const stopButton = button("Stop");
   const stopNote = el("span", { class: "dim" });
@@ -195,7 +218,7 @@ function drawRun(id, { record, several, group }) {
     "div",
     { class: "row", style: "gap:16px" },
     tile,
-    el("div", { style: "flex:1 1 300px;min-width:0" }, heading, command),
+    el("div", { style: "flex:1 1 300px;min-width:0" }, heading, about ? el("p", { class: "dim" }, about) : null, command),
     stopBox,
   );
   block.append(head);
@@ -795,6 +818,7 @@ function drawRun(id, { record, several, group }) {
     refresh();
     result.replaceChildren(resultOf(end, asked));
     if (!several) setStatus(endStatus(end, ok));
+    afterRun(record, end);
     window.dispatchEvent(new CustomEvent("run-end", { detail: { id, end } }));
   }
 

@@ -10,7 +10,7 @@ use super::{
     bad_request, failed, tool, Answer, Argument, Call, Context, Keep, Kind, Op, Place, Prepared,
     Read, Schema, Single, Who, READ_LIMIT, UPSTREAM_LIMIT,
 };
-use crate::wire::{EventSink, Failure, RunTask};
+use crate::wire::{EventSink, Failure, RunTask, Shell};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -89,6 +89,36 @@ pub static OPS: &[Op] = &[
         who: Who::Person,
         answer: Answer::Text,
         changes: false,
+        build,
+    },
+    Op {
+        name: "recipe.info",
+        arguments: &[NAME],
+        who: Who::Person,
+        answer: Answer::Json,
+        changes: false,
+        build,
+    },
+    Op {
+        name: "recipe.install-many",
+        arguments: &[NAMES, KEEP],
+        who: Who::Person,
+        answer: Answer::Run {
+            events: EventSink::Stderr,
+            stoppable: true,
+        },
+        changes: true,
+        build,
+    },
+    Op {
+        name: "recipe.remove-many",
+        arguments: &[NAMES, Argument::new("only_program", Kind::Flag).optional()],
+        who: Who::Person,
+        answer: Answer::Run {
+            events: EventSink::Stderr,
+            stoppable: true,
+        },
+        changes: true,
         build,
     },
     Op {
@@ -259,6 +289,16 @@ impl Programs {
     }
 }
 
+/// The `recipe` program this context runs.
+pub fn program(context: &Context) -> PathBuf {
+    Programs::read(context).recipe
+}
+
+/// The store whose sources are read, where one is named.
+pub fn store(context: &Context) -> Option<PathBuf> {
+    Programs::read(context).store
+}
+
 /// The arguments that only make sense together.
 fn check_together(call: &Call) -> Result<(), Failure> {
     // `keep` is about the person's own material; Recipe refuses it with
@@ -275,8 +315,13 @@ fn check_together(call: &Call) -> Result<(), Failure> {
                 "`recipe.source-add` takes `address` or `folder`, one of the two.",
             ))
         }
-        "recipe.update" if call.texts("names").is_empty() => {
-            Err(bad_request("`recipe.update` needs at least one name."))
+        "recipe.update" | "recipe.install-many" | "recipe.remove-many"
+            if call.texts("names").is_empty() =>
+        {
+            Err(bad_request(format!(
+                "`{}` needs at least one name.",
+                call.name()
+            )))
         }
         _ => Ok(()),
     }
@@ -347,6 +392,64 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             Single::RecipeText,
             READ_LIMIT,
         ),
+        "recipe.info" => read(
+            &programs.recipe,
+            with_store(words(&["info", name, "--json"]), programs),
+            Single::Json(JSON_SCHEMA),
+            READ_LIMIT,
+        ),
+        // One Recipe command for all the names: it installs each on its own and
+        // says how each ended.
+        "recipe.install-many" => {
+            let names = call.texts("names");
+            let mut arguments = vec!["install".to_string()];
+            arguments.extend(names.iter().map(|name| name.to_string()));
+            arguments.push("--machine-events".to_string());
+            // The result on standard output: `outcomes`, one entry per name.
+            arguments.push("--json".to_string());
+            arguments.extend(keep);
+            arguments.extend(seen);
+            arguments.push("--stop-on-stdin-close".to_string());
+            run(
+                call,
+                programs,
+                arguments,
+                format!("Installing {}", names.join(", ")),
+                EventSink::Stderr,
+                true,
+            )
+        }
+        // Recipe removes one program per command: a shell goes through them in
+        // one run, in its own process group, and ends with 1 when one failed.
+        "recipe.remove-many" => {
+            let names = call.texts("names");
+            let mut script = String::from("status=0\n");
+            for name in &names {
+                script.push_str(&sh_quote(&programs.recipe.display().to_string()));
+                script.push_str(&format!(" remove {} --machine-events", sh_quote(name)));
+                if call.flag("only_program") {
+                    script.push_str(" --keep");
+                }
+                script.push_str(" || status=1\n");
+            }
+            script.push_str("exit $status\n");
+            let mut prepared = run(
+                call,
+                programs,
+                Vec::new(),
+                format!("Removing {}", names.join(", ")),
+                EventSink::Stderr,
+                true,
+            );
+            if let Prepared::Run(task) = &mut prepared {
+                task.command = vec!["/bin/sh".to_string(), "-c".to_string(), script, "sh".to_string()];
+                task.shell = Some(Shell {
+                    folder: PathBuf::from("/"),
+                    input: None,
+                });
+            }
+            prepared
+        }
         "recipe.install" => {
             let mut arguments = system(everyone, &["install", name, "--machine-events"]);
             arguments.extend(keep);
@@ -394,6 +497,9 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             let mut arguments = system(everyone, &["update"]);
             arguments.extend(names.iter().map(|name| name.to_string()));
             arguments.push("--machine-events".to_string());
+            if !everyone {
+                arguments.push("--json".to_string());
+            }
             arguments.extend(keep);
             arguments.extend(seen);
             arguments.push("--stop-on-stdin-close".to_string());
@@ -516,12 +622,15 @@ fn with_store(mut arguments: Vec<String>, programs: &Programs) -> Vec<String> {
     arguments
 }
 
-/// `--recipe-sha256 NAME=DIGEST` for each recipe the person was asked about.
+/// `--approve NAME=DIGEST` for each recipe the person was asked about: the
+/// `approval` of `recipe info --json`, which covers the recipe, its pins, its
+/// base and its modules. Recipe starts nothing when a recipe that would run has
+/// another digest, or is not named.
 fn seen(context: &Context) -> Vec<String> {
     context
         .digests
         .iter()
-        .flat_map(|(name, digest)| ["--recipe-sha256".to_string(), format!("{name}={digest}")])
+        .flat_map(|(name, digest)| ["--approve".to_string(), format!("{name}={digest}")])
         .collect()
 }
 
@@ -533,6 +642,11 @@ fn system(everyone: bool, arguments: &[&str]) -> Vec<String> {
     }
     words.extend(arguments.iter().map(|word| (*word).to_string()));
     words
+}
+
+/// One word for `sh`: in single quotes.
+fn sh_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\\''"))
 }
 
 fn words(arguments: &[&str]) -> Vec<String> {

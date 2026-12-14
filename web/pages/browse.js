@@ -7,9 +7,12 @@ import { el } from "../kit/dom.js";
 import { button, stack } from "../kit/panel.js";
 import { startRun } from "../kit/run.js";
 import { go, flash } from "../kit/frame.js";
-import { placesOf, readPlaces } from "../kit/shell.js";
+import { notice, clearNotice } from "../kit/before.js";
+import { placesOf, readPlaces, runsHere, says, unrunnable } from "../kit/shell.js";
 import {
   categoryTitle,
+  counted,
+  cut,
   marksOf,
   mePackages,
   originName,
@@ -17,7 +20,6 @@ import {
   qualified,
   systemOnly,
   titleOf,
-  unavailableLine,
   updateAsksMore,
 } from "../kit/words.js";
 
@@ -26,6 +28,7 @@ const SOURCE_FILTER = "browse.source";
 // What the person typed and chose here, kept while the page is read again.
 let search = "";
 let category = "";
+let showAll = false;
 
 function rememberSource(name) {
   try {
@@ -82,7 +85,8 @@ export const page = {
 
     const start = (op, name, place) => {
       const named = qualified(data.list, name);
-      return startRun(op, op === "recipe.install" ? { place, name: named } : { place, names: [named] });
+      const about = `${op === "recipe.install" ? "Install" : "Update"} ${titleOf(recipes.find((recipe) => recipe.name === name) || { name })}?`;
+      return startRun(op, op === "recipe.install" ? { place, name: named } : { place, names: [named] }, about);
     };
 
     const fromRow = (name, place) => {
@@ -98,25 +102,29 @@ export const page = {
     let origin = rememberedSource();
     if (origin && !origins.some((each) => each.name === origin)) origin = "";
 
+    const held = (name) => meHeld.has(name) || computerHeld.has(name) || nextHeld.has(name);
     const listRoot = el("section", { class: "panel rows" });
+    const footer = el("p", { class: "dim" });
 
-    const title = el("h1", {}, "All software");
-    const subtitle = el("p", { class: "dim" }, "Each one is installed from a recipe you can read.");
-    const root = stack();
+    const title = el("h1", {}, says.browseTitle);
+    const subtitle = el("p", { class: "dim" }, says.header);
+    const root = stack(notice());
 
     const paint = () => {
       const from = origins.find((each) => each.name === origin);
-      title.textContent = search ? `Search: ${search}` : category ? categoryTitle(category) : "All software";
-      let words = "Each one is installed from a recipe you can read.";
+      title.textContent = search ? `Search: ${search}` : category ? categoryTitle(category) : says.browseTitle;
+      let words = says.header;
       if (search && category) words = `Only in ${categoryTitle(category)}. ${words}`;
       if (from) words = `Only what ${originName(from)} has. ${words}`;
       subtitle.textContent = words;
 
       listRoot.replaceChildren();
+      footer.replaceChildren();
       const needle = search.toLowerCase();
       const shownRecipes = recipes.filter((recipe) => {
         if (category && recipe.about && recipe.about.category !== category) return false;
         if (origin && recipe.source !== origin) return false;
+        if (says.onlyRunnable && !showAll && !runsHere(recipe) && !held(recipe.name)) return false;
         if (!needle) return true;
         return [recipe.name, titleOf(recipe), recipe.description || ""]
           .some((text) => String(text).toLowerCase().includes(needle));
@@ -132,17 +140,17 @@ export const page = {
       for (const recipe of shownRecipes) {
         const name = recipe.name;
         const found = updateFor(name);
-        const held = meHeld.has(name) || computerHeld.has(name) || nextHeld.has(name);
-        const unavailable = recipe.runs_here === false ? unavailableLine(recipe) : "";
+        const isHeld = held(name);
+        const unavailable = runsHere(recipe) ? "" : unrunnable(recipe) || says.unavailable;
         const from = origins.find((each) => each.name === recipe.source);
 
         const words = el("div", {},
-          el("a", { href: `#${programPath(name)}` }, el("strong", {}, titleOf(recipe))),
-          el("p", {}, recipe.description || ""));
+          el("a", { href: `#${programPath(name)}` }, el("strong", {}, cut(titleOf(recipe), 80))),
+          el("p", {}, cut(recipe.description || "", 300)));
         if (recipe.about && /^proprietary/i.test(String(recipe.about.license || ""))) {
           words.append(el("p", { class: "warn" }, "Proprietary software"));
         }
-        if (unavailable && !held) words.append(el("p", { class: "dim" }, unavailable));
+        if (unavailable && !held(name)) words.append(el("p", { class: "dim" }, cut(unavailable, 300)));
 
         const where = el("div", { class: "dim hp" });
         where.append(categoryTitle(recipe.about && recipe.about.category));
@@ -153,9 +161,9 @@ export const page = {
         const end = el("span", { class: "end" });
         if (found) {
           end.append(button("Update", { onPress: () => fromRow(name, found.place) }));
-        } else if (!held && unavailable) {
+        } else if (!isHeld && unavailable) {
           end.append(el("span", { class: "dim" }, "Not available"));
-        } else if (!held) {
+        } else if (!isHeld) {
           const place = installPlace(name);
           if (place) end.append(button("Install", { onPress: () => start("recipe.install", name, place) }));
         } else if (nextHeld.has(name) && !meHeld.has(name) && !computerHeld.has(name)) {
@@ -170,6 +178,16 @@ export const page = {
           where,
           el("span", { class: "dim hp" }, recipe.version || ""),
           end));
+      }
+      if (says.onlyRunnable) {
+        const hidden = recipes.filter((recipe) => !runsHere(recipe) && !held(recipe.name)).length;
+        const here = recipes.length - hidden;
+        footer.append(`${counted(here, "program runs", "programs run")} here. `);
+        if (hidden || showAll) {
+          if (!showAll) footer.append(`${counted(hidden, "more recipe cannot", "more recipes cannot")} run in this container. `);
+          footer.append(el("button", { class: "l", type: "button", onclick: () => { showAll = !showAll; paint(); } },
+            showAll ? "Show only what runs here" : "Show all, with the reason for each"));
+        }
       }
     };
 
@@ -200,6 +218,7 @@ export const page = {
       sourceBox.append(el("option", { value: each.name }, `From ${originName(each)}`));
     }
     sourceBox.value = origin;
+    const sourceChoice = says.loneSource || origins.filter((each) => recipes.some((recipe) => recipe.source === each.name)).length > 1;
 
     const kindBox = el("select", {
       class: "f grow",
@@ -220,15 +239,21 @@ export const page = {
     paint();
 
     root.append(el("div", { class: "hd" }, el("div", {}, title, subtitle)));
-    root.append(el("div", { class: "row" }, searchBox, sourceBox, kindBox));
-    root.append(listRoot);
+    root.append(el("div", { class: "row" }, searchBox, sourceChoice ? sourceBox : null, kindBox));
+    root.append(listRoot, footer);
     return root;
+  },
+
+  leave() {
+    clearNotice();
   },
 
   // Nothing of one person is left for the next.
   forget() {
     search = "";
     category = "";
+    showAll = false;
+    clearNotice();
     rememberSource("");
   },
 };

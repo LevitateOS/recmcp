@@ -303,6 +303,10 @@ fn run(task: &RunTask, root: bool, dir: &Path, begun: Begun) {
     let typed = task.shell.as_ref().and_then(|shell| shell.input.clone());
     if let Some(Shell { folder, .. }) = &task.shell {
         command.current_dir(folder).process_group(0);
+        // What the account installed is found first.
+        if let Some(path) = with_account_programs() {
+            command.env("PATH", path);
+        }
         command.stdin(if typed.is_some() {
             Stdio::piped()
         } else {
@@ -356,19 +360,25 @@ fn run(task: &RunTask, root: bool, dir: &Path, begun: Begun) {
         });
     }
 
-    let events_on_stdout = task.events == EventSink::Stdout;
+    // A command line of the agent's is text, however its output looks: what
+    // it prints is never taken for Recipe's events.
+    let commandline = task.shell.is_some();
+    let events_on_stdout = task.events == EventSink::Stdout && !commandline;
     let stdout = child.stdout.take().expect("stdout was piped");
     let stderr = child.stderr.take().expect("stderr was piped");
     let out_sink = sink.clone();
     let out = thread::spawn(move || {
-        if events_on_stdout {
+        if commandline {
+            pump(stdout, &out_sink, false);
+            None
+        } else if events_on_stdout {
             pump(stdout, &out_sink, true);
             None
         } else {
             read_answer(stdout, &out_sink)
         }
     });
-    let err = thread::spawn(move || pump(stderr, &sink, !events_on_stdout));
+    let err = thread::spawn(move || pump(stderr, &sink, !events_on_stdout && !commandline));
 
     let status = child.wait();
     // What a command line left running still belongs to the run, and Stop must
@@ -384,6 +394,20 @@ fn run(task: &RunTask, root: bool, dir: &Path, begun: Begun) {
         Err(_) => (None, None),
     };
     write_end(dir, root, code, signal, answer);
+}
+
+/// `PATH` with the account's own programs (`~/.local/share/recipe/profile/bin`)
+/// in front, where they are not yet.
+fn with_account_programs() -> Option<std::ffi::OsString> {
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+    let mine = PathBuf::from(home).join(".local/share/recipe/profile/bin");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut folders: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    if folders.contains(&mine) {
+        folders.retain(|folder| folder != &mine);
+    }
+    folders.insert(0, mine);
+    std::env::join_paths(folders).ok()
 }
 
 /// Ask a command line and everything it started to end, and make it end when

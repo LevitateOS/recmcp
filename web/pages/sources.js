@@ -4,11 +4,11 @@
 import { ask } from "../api.js";
 import { el } from "../kit/dom.js";
 import { panel, button, head, stack, copyForAgent } from "../kit/panel.js";
-import { before } from "../kit/before.js";
+import { before, clearNotice, notice } from "../kit/before.js";
 import { startRun } from "../kit/run.js";
 import { go } from "../kit/frame.js";
-import { removeSourceCommand } from "../kit/shell.js";
-import { counted, day, originName } from "../kit/words.js";
+import { removeSourceCommand, says } from "../kit/shell.js";
+import { counted, cut, day, originName } from "../kit/words.js";
 
 // Browse's filter, kept in the tab so that "Show its recipes" arrives filtered.
 const SOURCE_FILTER = "browse.source";
@@ -20,8 +20,8 @@ let folder = "";
 let asking = null;
 
 function originState(origin) {
-  if (origin.problem) return origin.problem;
-  if (origin.kind !== "remote") return "A folder on this computer, read as it is";
+  if (origin.problem) return cut(origin.problem, 300);
+  if (origin.kind !== "remote") return says.folderOwn;
   if (!origin.checked) return "Its list was never fetched";
   const fetched = new Date(origin.checked * 1000);
   if (fetched.toDateString() === new Date().toDateString()) {
@@ -78,16 +78,16 @@ export const page = {
         const value = box.value.trim();
         if (!value || add.disabled) return;
         add.disabled = true;
-        await startRun("recipe.source-add", { [field]: value });
+        await startRun("recipe.source-add", { [field]: value }, `Add the source ${cut(value, 60)}?`);
         if (add.isConnected) add.disabled = !box.value.trim();
       });
       return form;
     };
 
-    const root = stack();
+    const root = stack(notice());
 
     const render = () => {
-      root.replaceChildren();
+      root.replaceChildren(notice());
 
       if (asking) {
         const origin = origins.find((each) => each.name === asking) || { name: asking };
@@ -112,7 +112,7 @@ export const page = {
 
       root.append(head(
         "Sources",
-        "Where recipes come from: repositories whose list is fetched, and folders on this computer. Nothing is installed from a source until you ask.",
+        says.sourcesHead,
         [button("Fetch all again", { onPress: () => startRun("recipe.refresh", {}) }),
           button("Add a source…", { onPress: () => { adding = !adding; render(); } })]));
 
@@ -120,12 +120,12 @@ export const page = {
         root.append(panel("Add a source", {},
           el("p", { class: "dim" }, "A repository of recipes is fetched and its list read again when it changes. A folder is read as it is; Recipe can read recipes of your own from one."),
           addForm("The address of a repository of recipes", "https://…", address, (value) => { address = value; }, "Add this address", "address"),
-          addForm("A folder on this computer", "/home/you/my-recipes", folder, (value) => { folder = value; }, "Add this folder", "folder"),
-          el("p", { class: "dim" }, "The folder must be one this computer can read. Recipe reads its .rhai files, one recipe for each.")));
+          addForm(says.folderLabel, says.folderPlaceholder, folder, (value) => { folder = value; }, "Add this folder", "folder"),
+          el("p", { class: "dim" }, says.folderNote)));
       }
 
       const own = origins.find((origin) => origin.name === "local");
-      if (own && own.path) {
+      if (says.ownRecipes && own && own.path) {
         root.append(panel("Use your own recipes, and your own agent", {},
           el("p", {}, "An agent that writes or fixes recipes must be pointed at the recipes root: the folder whose recipes Recipe really reads. Copy for agent gives it that folder and how a recipe is written."),
           el("div", { class: "row" },
@@ -142,7 +142,7 @@ export const page = {
         const twin = origins.some((other) => other !== origin && originName(other) === title);
         const body = el("div", { style: "flex: 1 1 340px;min-width:0" },
           el("h2", {}, twin ? `${title} (${origin.name})` : title),
-          el("p", { class: "dim m" }, origin.kind === "remote" ? origin.address : origin.path),
+          el("p", { class: "dim m" }, cut(origin.kind === "remote" ? origin.address : origin.path, 200)),
           el("p", { class: origin.problem ? "warn" : "" },
             `${counted(recipesHere, "recipe", "recipes")}. ${originState(origin)}.`));
         const actions = [];
@@ -158,8 +158,9 @@ export const page = {
           actions.push(button("Fetch again", { onPress: () => startRun("recipe.refresh", { source: origin.name }) }));
         }
         if (origin.name !== "local" && origin.name !== "image" && origin.kind !== "release") {
-          actions.push(button("Remove…", {
+          actions.push(button(says.hostAsks ? "Remove" : "Remove…", {
             onPress: () => {
+              if (says.hostAsks) return startRun("recipe.source-remove", { name: origin.name }, `Remove the source ${cut(originName(origin), 60)}?`);
               asking = origin.name;
               render();
             },
@@ -180,7 +181,7 @@ export const page = {
           const file = String(problem.path || "").split("/").pop();
           body.append(el("div", { class: "row", style: "align-items:flex-start" },
             el("span", { class: "m", style: "min-width:130px" }, file),
-            el("span", { style: "flex:1 1 240px" }, problem.problem || "")));
+            el("span", { style: "flex:1 1 240px" }, cut(problem.problem || "", 300))));
         }
         root.append(body);
       }
@@ -198,6 +199,7 @@ export const page = {
 
   leave() {
     asking = null;
+    clearNotice();
   },
 
   // Nothing of one person is left for the next.
@@ -206,5 +208,6 @@ export const page = {
     address = "";
     folder = "";
     asking = null;
+    clearNotice();
   },
 };

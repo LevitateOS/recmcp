@@ -2,7 +2,7 @@
 //! agent in a chat and for the person beside it.
 
 use clap::{Parser, Subcommand};
-use recmcp::{account, mcp, ops, run, Surface};
+use recmcp::{account, mcp, ops, run, web, Surface};
 
 /// The container's ordinary account: whose software this is, and who runs
 /// everything here.
@@ -49,16 +49,27 @@ struct Cli {
 enum Command {
     /// One change: reads its task on standard input, makes its folder and detaches.
     Run,
+
+    /// Print the document of the pages, or what is wrong with their files.
+    #[command(hide = true)]
+    View,
 }
 
 fn main() -> anyhow::Result<()> {
+    // Before anything else, for every process of this program.
+    account::keep_to_itself()?;
     let cli = Cli::parse();
     recmcp::remember_program()?;
     match cli.command {
         Some(Command::Run) => run::main(run::Whose::default()),
+        Some(Command::View) => {
+            let document = web::document(&SURFACE).map_err(anyhow::Error::msg)?;
+            print!("{document}");
+            Ok(())
+        }
         None => {
             if account::euid() == 0 && !cli.dev {
-                account::become_account(ACCOUNT, &cli.pass_env)?;
+                account::become_account(ACCOUNT)?;
             }
             mcp::serve(
                 SURFACE,

@@ -193,9 +193,11 @@ pub struct Context {
     pub by: By,
     /// The store whose sources are read and changed ([`Surface::store`]).
     pub store: Option<&'static str>,
-    /// The recipes the person was asked about, each with the `sha256` of its
-    /// text: Recipe starts nothing when one of them has changed since. Empty
-    /// where nobody was asked.
+    /// The recipes the person was asked about, each with its `approval` of
+    /// `recipe info --json` (not the recipe file's `sha256`): they become
+    /// `--approve NAME=DIGEST`, and Recipe starts nothing when one of them,
+    /// or a recipe it needs, has changed or is not named. Empty where nobody
+    /// was asked.
     pub digests: Vec<(String, String)>,
 }
 
@@ -489,7 +491,7 @@ fn check_value(op: &'static Op, argument: &Argument, value: &Value) -> Result<Va
 const MOST_NAMES: usize = 200;
 
 /// A recipe name: `[a-z0-9._-]{1,128}`, optionally after `SOURCE:`.
-fn qualified_name(text: &str) -> Option<String> {
+pub fn qualified_name(text: &str) -> Option<String> {
     match text.split_once(':') {
         Some((source, name)) => {
             plain_name(source)?;
@@ -564,7 +566,10 @@ pub enum Prepared {
 /// Inside this library only `ask.rs` takes it, after the question.
 pub fn prepare(op: &'static Op, args: &Value, context: &Context) -> Result<Prepared, Failure> {
     let call = check(op, args, context.by)?;
-    let prepared = (op.build)(&call, context)?;
+    let mut prepared = (op.build)(&call, context)?;
+    if let Prepared::Read(read) = &mut prepared {
+        read.changes = call.op.changes;
+    }
     // The table says how a row answers. A row that says a run and names no
     // change, or the other way round, is a fault in its set.
     let run_in_table = matches!(call.op.answer, Answer::Run { .. });
@@ -589,6 +594,9 @@ pub struct Read {
     /// `recipe.upstream`). The limit is for all the commands of the answer
     /// together, not for each.
     pub seconds: u64,
+    /// The operation changes something: [`Read::read`] refuses it, and only
+    /// [`Read::carry_out_unasked`] does it. Set by [`prepare`] from the table.
+    changes: bool,
     work: Work,
 }
 
@@ -648,6 +656,7 @@ impl Read {
     pub fn one(reading: Single, command: Vec<String>, limit: Duration) -> Read {
         Read {
             seconds: limit.as_secs(),
+            changes: false,
             work: Work::Solo {
                 reading,
                 commands: vec![command],
@@ -660,6 +669,7 @@ impl Read {
     pub fn two(reading: Single, first: Vec<String>, then: Vec<String>) -> Read {
         Read {
             seconds: READ_LIMIT.as_secs(),
+            changes: false,
             work: Work::Solo {
                 reading,
                 commands: vec![first, then],
@@ -672,6 +682,7 @@ impl Read {
     pub fn own(own: impl Own + 'static) -> Read {
         Read {
             seconds: READ_LIMIT.as_secs(),
+            changes: false,
             work: Work::Own(Box::new(own)),
         }
     }
@@ -682,6 +693,28 @@ impl Read {
     /// a refusal (exit 21), the class `permission` (exit 13) and a timeout
     /// carry the `kind` of [`Failure`].
     pub fn read(&self) -> Result<Value, Failure> {
+        if self.changes {
+            return Err(failed(
+                "This operation changes something, so it is not a read. It is carried out only after a question.",
+            ));
+        }
+        self.run_it()
+    }
+
+    /// Whether the operation changes something.
+    pub fn changes(&self) -> bool {
+        self.changes
+    }
+
+    /// Carry out a change that is not a run, with no question asked here.
+    /// Only `ask::Allowed::carry_out` may call this (the question was asked and
+    /// answered), and recweb's root helper, after its own question page. Nothing
+    /// else may.
+    pub fn carry_out_unasked(&self) -> Result<Value, Failure> {
+        self.run_it()
+    }
+
+    fn run_it(&self) -> Result<Value, Failure> {
         let limit = Duration::from_secs(self.seconds.max(1));
         let ctx = Ctx {
             deadline: Instant::now() + limit,

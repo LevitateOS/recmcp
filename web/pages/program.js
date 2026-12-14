@@ -5,14 +5,15 @@
 import { ask } from "../api.js";
 import { el } from "../kit/dom.js";
 import { panel, facts, button, copyForAgent, stack } from "../kit/panel.js";
-import { before } from "../kit/before.js";
+import { before, clearNotice, notice } from "../kit/before.js";
 import { startRun } from "../kit/run.js";
 import { flash } from "../kit/frame.js";
-import { adminLine, placesOf, readPlaces } from "../kit/shell.js";
+import { adminLine, openAddress, placesOf, readPlaces, runsHere, says, unrunnable } from "../kit/shell.js";
 import {
   bytes,
   categoryTitle,
   counted,
+  cut,
   day,
   installedOn,
   listOf,
@@ -26,7 +27,6 @@ import {
   removeCommand,
   systemOnly,
   titleOf,
-  unavailableLine,
 } from "../kit/words.js";
 
 const LIST_FIELDS = ["network", "inputs", "outputs"];
@@ -37,7 +37,8 @@ function namesIn(value) {
 }
 
 // The home page a recipe names, as a link only when it is http or https; it
-// comes from outside and may be anything.
+// comes from outside and may be anything. The link says its own address, cut
+// when it is long, and where the host must open it, it asks first.
 function homepageLink(address) {
   let url;
   try {
@@ -46,7 +47,20 @@ function homepageLink(address) {
     return null;
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-  return el("a", { class: "l", href: url.href, rel: "noreferrer noopener", target: "_blank" }, url.hostname);
+  const shown = openAddress ? cut(`${url.host}${url.pathname === "/" ? "" : url.pathname}`, 60) : url.hostname;
+  const link = el("a", { class: "l", href: url.href, rel: "noreferrer noopener", target: "_blank", title: url.href }, shown);
+  if (!openAddress) return link;
+  link.addEventListener("click", async (event) => {
+    event.preventDefault();
+    let opened = false;
+    try {
+      opened = Boolean(await openAddress(url.href));
+    } catch {
+      opened = false;
+    }
+    if (!opened) link.textContent = `${shown} (your host did not open it: ${cut(url.href, 120)})`;
+  });
+  return [link, says.linkNote];
 }
 
 function hostOf(address) {
@@ -152,7 +166,7 @@ export const page = {
     const freePlaces = () => {
       const free = [];
       if (!meItem && !onlySystem) free.push("me");
-      if (!hereItem && !nextItem) free.push("everyone");
+      if (!places.onePlace && !hereItem && !nextItem) free.push("everyone");
       return free;
     };
 
@@ -183,8 +197,9 @@ export const page = {
 
     const keepArg = (place) => (place === "me" && keepChoice !== null ? keepChoice : undefined);
 
-    const runInstall = (place) => startRun("recipe.install", { place, name: named, keep: keepArg(place) });
-    const runUpdate = (place) => startRun("recipe.update", { place, names: [named], keep: keepArg(place) });
+    const shownName = () => titleOf(recipe) || name;
+    const runInstall = (place) => startRun("recipe.install", { place, name: named, keep: keepArg(place) }, `Install ${shownName()}?`);
+    const runUpdate = (place) => startRun("recipe.update", { place, names: [named], keep: keepArg(place) }, `Update ${shownName()}?`);
     const runStep = (thePlace, step) => {
       if (step === "download") return startRun("recipe.download", { name: named });
       if (step === "build") return startRun("recipe.build", { name: named, keep: keepArg(thePlace) });
@@ -220,6 +235,15 @@ export const page = {
       place === "me"
         ? "For me: into your own folder. It works at once, for you only. No password."
         : places.put(onlySystem);
+
+    const askRemove = async (place, version) => {
+      if (says.hostAsks) {
+        await startRun("recipe.remove", { place: place === "me" ? "me" : "everyone", name }, `Remove ${shownName()}?`);
+        return;
+      }
+      asking = { place, version, admin: place === "me" ? "" : await adminLine() };
+      show();
+    };
 
     const render = () => {
       if (asking && asking.cleanup) {
@@ -297,7 +321,7 @@ export const page = {
     const whatItMayUse = () => {
       const needs = (recipe && recipe.needs) || {};
       const body = panel("What it may use", {},
-        el("p", { class: "dim" }, "What the recipe allows while it runs. The sandbox refuses anything else."));
+        el("p", { class: "dim" }, says.use));
       const rows = [];
       // A host the newer recipe adds is marked, as the warning above names it.
       const fresh = [meUpdate, systemUpdate]
@@ -312,9 +336,9 @@ export const page = {
       rows.push(["Network", needs.network && needs.network.length ? [...network, ". Nothing else."] : "none"]);
       if (needs.network_max_bytes) rows.push(["Download", `up to ${bytes(needs.network_max_bytes)}`]);
       if (needs.memory_mib) rows.push(["Memory", `up to ${bytes(needs.memory_mib * 1048576)}`]);
-      rows.push(["Disk", needs.storage_max_bytes ? `up to ${bytes(needs.storage_max_bytes)} while it builds` : "the standard limit"]);
+      if (!says.compactUse) rows.push(["Disk", needs.storage_max_bytes ? `up to ${bytes(needs.storage_max_bytes)} while it builds` : "the standard limit"]);
       if (needs.timeout_secs) rows.push(["Time", `up to ${timeWords(needs.timeout_secs)}`]);
-      rows.push(["Your files", "none while it is built"]);
+      rows.push(["Your files", says.compactUse ? "none" : "none while it is built"]);
       body.append(facts(rows));
       return body;
     };
@@ -341,9 +365,9 @@ export const page = {
         rows.push(["Licence", proprietary ? `${about.license} (proprietary, not free software)` : about.license]);
       }
       if (about.homepage) {
-        rows.push(["Home page", homepageLink(about.homepage) || String(about.homepage)]);
+        rows.push(["Home page", homepageLink(about.homepage) || cut(String(about.homepage), 120)]);
       }
-      if (about.details) rows.push(["About", about.details]);
+      if (about.details) rows.push(["About", cut(about.details, 800)]);
       if (!recipe || (!about.details && !about.homepage && !about.license)) {
         rows.push(["About", "This recipe says nothing about itself yet."]);
       }
@@ -563,7 +587,7 @@ export const page = {
         codeProblem ? el("p", {}, codeProblem) : "",
         el("p", { class: "dim" }, origin ? `From ${originName(origin)}. ` : "",
           "This is the file Recipe runs for it. You can read it here; it cannot be changed from this window."),
-        el("pre", { class: "code", tabindex: "0", "aria-label": "The recipe" }, code || ""),
+        el("pre", { class: "code", tabindex: "0", "aria-label": "The recipe" }, cut(code || "", 12000)),
         el("div", { class: "row" }, button("Close", { onPress: () => { code = null; codeProblem = ""; show(); } })));
     };
 
@@ -573,18 +597,18 @@ export const page = {
       if (recipe.about && recipe.about.category) line.push(categoryTitle(recipe.about.category));
       if (origin) line.push(`from ${originName(origin)}`);
       const prose = el("div", { style: "flex: 1 1 360px" },
-        el("h1", {}, titleOf(recipe)),
-        el("p", {}, recipe.description || ""),
+        el("h1", {}, cut(titleOf(recipe), 80)),
+        el("p", {}, cut(recipe.description || "", 300)),
         el("p", { class: "dim" }, line.join(" · ")));
       if (recipe.about && /^proprietary/i.test(String(recipe.about.license || ""))) {
         prose.append(el("p", { class: "warn" }, `Proprietary software. Its licence: ${recipe.about.license}.`));
       }
-      if (recipe.runs_here === false) {
-        prose.append(el("p", {}, `Not available on this system. ${unavailableLine(recipe)}`));
+      if (!runsHere(recipe)) {
+        prose.append(el("p", {}, cut(`${says.unavailable} ${unrunnable(recipe)}`.trim(), 400)));
       }
 
       const free = freePlaces();
-      const available = recipe.runs_here !== false;
+      const available = runsHere(recipe);
       const actions = el("div", { class: "row" });
 
       let chosen = chosenPlace;
@@ -624,24 +648,23 @@ export const page = {
         const blockers = each.place === "me" ? [] : neededBy();
         if (blockers.length) continue;
         const where = places.where(each.place);
-        actions.append(button(`Remove${held.length > 1 ? ` ${where}` : "…"}`, {
-          onPress: async () => {
-            asking = { place: each.place, version: each.item.version, admin: each.place === "me" ? "" : await adminLine() };
-            show();
-          },
+        actions.append(button(`Remove${held.length > 1 ? ` ${where}` : says.hostAsks ? "" : "…"}`, {
+          onPress: () => askRemove(each.place, each.item.version),
         }));
       }
       if (!held.length && recipe.state && recipe.state !== "none") {
         actions.append(button("Remove", {
           onPress: () => {
+            if (says.hostAsks) return startRun("recipe.cleanup", { name: named }, `Remove what is left of ${shownName()}?`);
             asking = { cleanup: true };
             show();
           },
         }));
       }
 
-      let note = free.length && available ? "Install starts at once" : "Update starts at once";
-      if (!available && !held.length) note = "Not available on this system";
+      let note = free.length && available ? says.installNote : "Update starts at once";
+      if (says.hostAsks && !(free.length && available)) note = says.installNote;
+      if (!available && !held.length) note = says.unavailable.replace(/\.$/, "");
       else if (held.length && !held.some((each) => updateOf(each.place))) note = "Installed";
 
       const column = el("div", { class: "side" },
@@ -657,12 +680,12 @@ export const page = {
     const renderPage = () => {
       if (!recipe) return receipt();
 
-      const root = stack();
+      const root = stack(notice());
       root.append(el("a", { class: "back", href: "#/browse" }, "‹ All software"));
       root.append(header());
 
       const free = freePlaces();
-      if (free.length && recipe.runs_here !== false && chosenPlace) {
+      if (!places.onePlace && free.length && runsHere(recipe) && chosenPlace) {
         root.append(el("p", { class: "dim" }, placeSentence(chosenPlace)));
       }
 
@@ -674,7 +697,7 @@ export const page = {
       }
 
       root.append(el("div", { class: "wide" },
-        stack(statePanel(), whereItIs(), whatItMayUse()),
+        stack(statePanel(), places.onePlace ? null : whereItIs(), whatItMayUse()),
         stack(whatComesWithIt(), recipePanel())));
       if (openSteps) root.append(stepsPanel());
       const shownCode = codePanel();
@@ -684,7 +707,7 @@ export const page = {
 
     // Installed software outlives its recipe: what its receipt says, and Remove.
     const receipt = () => {
-      const root = stack();
+      const root = stack(notice());
       if (!held.length) {
         root.append(el("a", { class: "back", href: "#/browse" }, "‹ All software"));
         root.append(panel(`There is no program called ${name}`, { tone: "wrong" },
@@ -699,7 +722,7 @@ export const page = {
           el("h1", {}, name),
           el("p", {}, "Its recipe is gone: no recipe for it is in the collection or in the sources any more. This page says what its receipt says."),
           el("p", { class: "dim" }, held.length ? `Version ${held[0].item.version}` : ""))));
-      root.append(whereItIs());
+      if (!places.onePlace) root.append(whereItIs());
 
       for (const each of held) {
         if (each.item.base) continue;
@@ -718,12 +741,7 @@ export const page = {
       const actions = el("div", { class: "row" });
       for (const each of held) {
         if (each.item.base) continue;
-        actions.append(button("Remove…", {
-          onPress: async () => {
-            asking = { place: each.place, version: each.item.version, admin: each.place === "me" ? "" : await adminLine() };
-            show();
-          },
-        }));
+        actions.append(button("Remove…", { onPress: () => askRemove(each.place, each.item.version) }));
       }
       root.append(panel("Remove", {}, el("p", { class: "dim" }, "The program is removed; its recipe is not needed for that."), actions));
       return root;
@@ -745,10 +763,14 @@ export const page = {
 
   leave() {
     asking = null;
+    clearNotice();
   },
 
   // Nothing of one person is left for the next.
-  forget: forgetView,
+  forget() {
+    forgetView();
+    clearNotice();
+  },
 };
 
 function timeWords(seconds) {
