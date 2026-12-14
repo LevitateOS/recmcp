@@ -1,0 +1,195 @@
+/* The desktop apps' kit (tools/gui/kit) in HTML. Colours are distro.toml's [look.*] values. */
+.rw{--surface:#1E1314;--raised:#2A1B1D;--sunken:#140C0D;--text:#F2EEE4;--dim:#D0BEBE;--mute:#A89294;--rule:#4F383B;--hair:#3A2729;--accent:#E4C0BE;--on-accent:#1E1314;--band:#6D282E;--on-band:#F2EEE4;--ok:#A9CF9A;--warn:#F0B866;--bad:#F0A497}
+.rw.emberos.light{--surface:#E6DBDA;--raised:#EFE6E5;--sunken:#D9CBC9;--text:#241416;--dim:#543E40;--mute:#62494C;--rule:#C2AFAF;--hair:#D1C2C1;--accent:#6D282E;--on-accent:#F2EEE4;--ok:#2F6B3F;--warn:#7F5200;--bad:#A32821}
+.rw.levitateos{--surface:#14221A;--raised:#1D2D24;--sunken:#0D1711;--dim:#BAC5B7;--mute:#9AA89D;--rule:#3A4B40;--hair:#2A3B31;--accent:#C7D9BA;--on-accent:#14221A;--band:#214438}
+.rw.acornos{--surface:#1F1711;--raised:#2B2019;--sunken:#150F0A;--dim:#CDBFAE;--mute:#A89886;--rule:#4D3D30;--hair:#382B21;--accent:#E4CBA6;--on-accent:#1F1711;--band:#644532}
+.rw.levitateos.light{--surface:#DDE2D2;--raised:#E8ECDF;--sunken:#CFD6C3;--text:#14221A;--dim:#465047;--mute:#5C6459;--rule:#AEB8A4;--hair:#C6CDB9;--accent:#214438;--on-accent:#F2EEE4;--ok:#2F6B3F;--warn:#7F5200;--bad:#B22F27}
+.rw.acornos.light{--surface:#E6DFCF;--raised:#EFE9DB;--sunken:#D9D1BE;--text:#241A12;--dim:#54483C;--mute:#6B5D4F;--rule:#C2B8A2;--hair:#D0C7B3;--accent:#644532;--on-accent:#F2EEE4;--ok:#2F6B3F;--warn:#7F5200;--bad:#B22F27}
+.rw.light{color-scheme:light}
+.rw,.rw *{box-sizing:border-box}
+.rw{--tint:color-mix(in srgb,var(--text) 8%,var(--surface));--open:#D99A2B;--wrong:#C23B33;--ready:#4FA866;color-scheme:dark;container-type:inline-size;min-height:100vh;display:flex;flex-direction:column;background:var(--surface);color:var(--text);font:14px/1.45 "Noto Sans",system-ui,sans-serif}
+.rw h1,.rw h2,.rw h3,.rw p,.rw ul,.rw ol,.rw dl,.rw dd,.rw pre{margin:0}
+.rw h1{font-size:22px;font-weight:600;line-height:1.25}
+.rw h2,.rw h3,.rw strong{font-size:14px;font-weight:700}
+.rw a{color:inherit;text-decoration:none}
+.rw a.l,.rw button.l{color:var(--accent);text-decoration:underline;text-underline-offset:3px}
+.rw button.l{background:none;border:0;padding:0;font:inherit;cursor:pointer}
+.rw :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.m{font-family:"Noto Sans Mono",ui-monospace,monospace;font-size:.94em;font-variant-ligatures:none}
+.dim{color:var(--mute)}.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+.sp{flex:1}.gone{display:none!important}
+
+/* The bar: which computer, who, and what is at hand. */
+.top{display:flex;align-items:center;gap:8px 16px;min-height:48px;padding:6px 18px;background:var(--band);color:var(--on-band)}
+.top svg{width:24px;height:24px;flex:none}
+.top .id{display:flex;align-items:center;gap:10px}
+.top .id b{font-size:16px}
+.top .id span span{margin-left:8px;opacity:.85}
+.top button,.top a.acc{display:inline-flex;align-items:center;gap:8px;min-height:32px;padding:0 13px;border:1px solid color-mix(in srgb,var(--on-band) 55%,transparent);border-radius:4px;background:none;color:inherit;font:inherit;cursor:pointer}
+.top .acc.on{background:var(--on-band);border-color:var(--on-band);color:var(--band);font-weight:600}
+.top .acc i{font-style:normal}.top .acc span{white-space:pre}.top .acc svg{width:15px;height:15px}
+.top a.acc.out{border-color:transparent;padding:0 4px;text-decoration:underline;text-underline-offset:3px}
+
+/* Frame: rail, pages, status line. */
+.body{flex:1;display:flex;min-height:0}
+.rail{flex:none;width:208px;display:flex;flex-direction:column;gap:2px;padding:12px 8px;background:var(--tint)}
+.rail .g{margin:14px 0 5px;padding:0 9px 7px;border-bottom:1px solid var(--rule);font-size:15px;font-weight:700}
+.rail .g:first-child{margin-top:0}
+.rail a{display:flex;align-items:center;justify-content:space-between;min-height:32px;padding:0 10px;border:1px solid transparent;border-radius:5px}
+.rail a.on{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 20%,transparent)}
+.badge{min-width:22px;padding:1px 7px;border-radius:10px;background:var(--accent);color:var(--on-accent);font-size:12px;font-weight:700;text-align:center}
+.mbtn{display:none}
+.page{flex:1;min-width:0;display:flex;flex-direction:column;gap:14px;padding:22px 28px 26px}
+.page>*,.slot>*{max-width:1160px;width:100%}
+.slot{display:flex;flex-direction:column;gap:14px;min-width:0}
+.page:focus{outline:none}
+.status{position:sticky;bottom:0;display:flex;align-items:center;gap:6px 18px;flex-wrap:wrap;min-height:34px;padding:4px 18px;border-top:1px solid var(--hair);background:var(--surface);color:var(--mute);font-size:13px}
+.status button,.status a{display:inline-flex;align-items:center;min-height:24px;padding:0;border:0;background:none;color:var(--text);font:inherit;cursor:pointer}
+
+/* Parts. */
+.b{display:inline-flex;align-items:center;justify-content:center;min-height:30px;padding:0 14px;border:1px solid var(--rule);border-radius:3px;background:linear-gradient(color-mix(in srgb,var(--text) 10%,var(--raised)),color-mix(in srgb,var(--text) 4%,var(--raised)));color:var(--text);font:inherit;white-space:nowrap;cursor:pointer}
+.rw .b.p{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 24%,var(--raised));font-weight:600}
+.b[disabled],.b[aria-disabled=true]{color:var(--mute);background:none;border-color:var(--hair);cursor:default}
+.f{min-height:32px;min-width:0;padding:0 10px;border:1px solid var(--rule);border-radius:3px;background:var(--sunken);color:var(--text);font:inherit}
+.f::placeholder{color:var(--mute);opacity:1}
+.lab{display:flex;flex-direction:column;gap:5px;color:var(--dim)}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.row.foot{justify-content:flex-end}
+.stack{display:flex;flex-direction:column;gap:14px;min-width:0}
+.side{display:flex;flex-direction:column;align-items:flex-end;gap:10px;min-width:0}
+.hd{display:flex;align-items:flex-end;justify-content:space-between;gap:12px 24px;flex-wrap:wrap}
+.hd>div:first-child{flex:1 1 320px}
+.hd p{color:var(--mute);max-width:86ch}
+.panel{display:flex;flex-direction:column;gap:9px;padding:15px 18px;border:1px solid var(--sunken);border-radius:4px;background:var(--raised);min-width:0}
+.rw.light .panel{border-color:var(--rule)}
+.panel.on{border:1.5px solid var(--accent)}.panel.open{border:1.5px dashed var(--open)}.panel.wrong{border:1.5px solid var(--wrong)}.panel.ready{border:1.5px solid var(--ready)}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.wide{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:14px;align-items:start}
+.facts{display:grid;grid-template-columns:104px minmax(0,1fr);gap:7px 14px}
+.facts dd{overflow-wrap:anywhere}
+.rw ul.say{display:flex;flex-direction:column;gap:9px;padding-left:18px}
+.tile{flex:none;display:grid;place-items:center;width:36px;height:36px;border-radius:8px;background:color-mix(in srgb,var(--text) 9%,transparent);color:var(--accent);font-size:16px;font-weight:600}
+.tile.big{width:52px;height:52px;border-radius:11px;font-size:23px}
+.back{align-self:flex-start;color:var(--dim)}
+
+/* Rows in a panel: Browse, Storage. */
+.rows{padding-top:4px;padding-bottom:4px;gap:0}
+.rows>.r{display:grid;align-items:center;gap:4px 16px;padding:9px 0;border-top:1px solid color-mix(in srgb,var(--text) 13%,transparent)}
+.rows>.r:first-child{border-top:0}
+.rows .end{justify-self:end;text-align:right}
+.r.br{grid-template-columns:36px minmax(0,1fr) 190px 90px 104px}
+.r.need{grid-template-columns:minmax(0,1fr) auto}
+.r.st{grid-template-columns:minmax(0,1fr) 90px 180px}
+.rows small,.t small{display:block;font-size:inherit;color:var(--dim)}
+
+/* The table of Installed. */
+.tw{overflow-x:auto;border:1px solid var(--sunken);border-radius:3px;background:var(--raised)}
+.rw.light .tw{border-color:var(--rule)}
+.t{width:100%;border-collapse:collapse}
+.t th,.t td{height:32px;padding:0 9px;text-align:left;font-weight:400;white-space:nowrap}
+.t thead th{height:26px;border-bottom:1px solid var(--rule);border-right:1px solid var(--rule);background:var(--tint)}
+.t thead th:last-child{border-right:0}
+.t tbody tr.sel{background:var(--accent);color:var(--on-accent)}
+.t tbody button{display:block;width:100%;min-height:30px;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.sticky{position:sticky;bottom:34px}
+
+/* Steps. */
+.sm{flex:none;display:grid;place-items:center;width:24px;height:24px;border:1.2px solid var(--mute);border-radius:50%;color:var(--mute);font-size:12px;font-weight:700;line-height:1}
+.sm svg{width:12px;height:12px}
+.sm.run{border:2px solid var(--accent);color:var(--text)}
+.sm.done{border-color:var(--accent);background:var(--accent);color:var(--on-accent)}
+.sm.fail{border-color:var(--wrong);background:var(--wrong);color:#fff}
+.plan{display:grid;grid-template-columns:minmax(90px,1fr) repeat(4,minmax(0,1.15fr));gap:9px 12px;align-items:center}
+.plan span.s,.seq li{display:flex;align-items:center;gap:10px}
+.rw ol.seq{display:flex;flex-direction:column;gap:9px;padding:0;list-style:none}
+.bar{height:6px;border-radius:2px;background:var(--sunken);overflow:hidden}
+.bar i{display:block;height:100%;background:var(--accent)}
+.bar.warn i{background:var(--warn)}
+.code{padding:10px 12px;border:1px solid var(--sunken);border-radius:3px;background:var(--raised);font:13px/1.55 "Noto Sans Mono",ui-monospace,monospace;white-space:pre;overflow-x:auto;font-variant-ligatures:none}
+.code .ln{display:block;min-height:1.55em}
+.code b{font-weight:600}.code i{font-style:normal;color:var(--mute)}.code s{text-decoration:none;color:var(--bad)}.code em{font-style:normal;color:var(--warn)}
+
+/* A column of controls. */
+.col{display:flex;flex-direction:column;align-items:stretch;gap:10px;width:min(430px,100%)}
+
+/* A question over the page, and sign in. */
+.veil{position:absolute;inset:0;display:grid;place-items:start center;padding:130px 16px;background:rgba(0,0,0,.5)}
+.ask{display:flex;flex-direction:column;gap:13px;width:min(470px,100%);padding:20px 22px;border:1px solid var(--rule);border-radius:5px;background:var(--surface);box-shadow:0 14px 44px rgba(0,0,0,.45)}
+.ask h2{font-size:17px;font-weight:600}
+.rel{position:relative}
+.gate{flex:1;display:grid;place-items:start center;padding:120px 16px}
+.gate form{display:flex;flex-direction:column;gap:15px;width:min(370px,100%)}
+.gate .b,.gate .f{min-height:38px}
+
+@container (max-width:1000px){.wide{grid-template-columns:minmax(0,1fr)}}
+@container (max-width:760px){
+.top{padding:8px 14px}.top .id{flex:1}.top .who,.top .acc i{display:none}.top .acc{white-space:nowrap}.top button,.top a.acc{min-height:44px}
+.body{flex-direction:column}.rail{display:none}
+.mbtn{display:block;background:var(--tint)}.mbtn summary{display:flex;align-items:center;min-height:46px;padding:0 14px;font-weight:600;cursor:pointer}
+.mbtn .rail{display:flex;width:auto;padding-top:0}.mbtn .rail a{min-height:44px}
+.page{padding:16px 14px 20px}
+.two{grid-template-columns:minmax(0,1fr)}
+.b,.f{min-height:44px}.col{width:100%}.grow{flex:1 1 auto}
+.hp{display:none!important}.rw .top .pp{display:inline}
+.t th,.t td{height:44px}.t tbody button{min-height:44px}.t th{white-space:normal}
+.r.br{grid-template-columns:36px minmax(0,1fr) auto}.r.st{grid-template-columns:minmax(0,1fr) auto}
+.rows>.r>*{min-width:0;overflow-wrap:anywhere}
+.plan{grid-template-columns:repeat(4,auto)}.plan>:nth-child(5n+1){grid-column:1/-1}
+.status{padding:6px 14px}.status button,.status a{min-height:36px}.sticky{position:static}
+.facts{grid-template-columns:86px minmax(0,1fr)}
+}
+
+/* The live page: what only a page with a keyboard, a socket and a clock needs.
+   Everything above is recweb's design/recweb.css as it is. */
+
+html{background:#1E1314;color-scheme:dark}
+html,body{margin:0;min-height:100%}
+[hidden]{display:none!important}
+
+/* The first thing a keyboard reaches: a way past the bar and the pages. */
+.rw .skiplink{position:absolute;left:8px;top:-60px;z-index:30;padding:8px 14px;border-radius:4px;background:var(--surface);color:var(--text);border:2px solid var(--accent)}
+.rw .skiplink:focus{top:8px}
+/* A heading or page the frame moved the focus to is not a control: no ring. */
+.rw [tabindex="-1"]:focus{outline:none}
+.rw .m{overflow-wrap:anywhere}
+
+/* A question over the page stays over the scroll it was asked from: the frame
+   is a size container, so a fixed veil would belong to it, not the viewport. */
+.rw .veil{position:absolute;left:0;right:0;top:0;height:100vh;z-index:20;overflow:auto;display:grid;place-items:start center;padding:120px 16px;background:rgba(0,0,0,.5)}
+.rw .veil .ask{max-height:calc(100vh - 160px);overflow:auto}
+.rw .ask .err,.rw .gate .err{color:var(--bad);margin:0}
+.rw .ask .row{margin-top:2px}
+.rw .lab .f{width:100%}
+
+/* The bar's controls are buttons here, where the design drew links. */
+.rw .top button.acc.out{border-color:transparent;padding:0 4px;text-decoration:underline;text-underline-offset:3px}
+.rw .top button.acc.run{border-color:color-mix(in srgb,var(--on-band) 55%,transparent)}
+.rw .top button.acc.run span{white-space:nowrap}
+.rw .pp{display:none}
+
+/* A long server name gives way, not the controls: the name is one ellipsized
+   line and the access and sign-out controls keep their width at 390 px. */
+.rw .top .id{min-width:0}
+.rw .top .id>span{min-width:0;overflow:hidden;display:flex;align-items:baseline}
+.rw .top .id b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rw .top .acc{flex:none}
+
+/* A run's own page, or several of them on one. */
+.rw .runblock{display:flex;flex-direction:column;gap:14px}
+.rw .runblock+.runblock{padding-top:14px;border-top:1px solid var(--hair)}
+.rw .runblock .side .dim{max-width:26ch;text-align:right}
+.rw .runblock .steps{display:flex;flex-direction:column;gap:6px}
+.rw .runblock .result:empty{display:none}
+
+/* Output: it scrolls inside its frame, and the newest line stays in view. */
+.rw .code.out{min-height:200px;max-height:52vh;overflow:auto;white-space:pre}
+.rw .code.out .ln{content-visibility:auto;contain-intrinsic-size:auto 1.55em}
+
+/* The status line says what is read and when, and is announced when it changes. */
+.rw .status .said{min-width:12ch}
+.rw .status .said:empty::before{content:""}
+
+/* Nothing moves when the person asked for less motion. */
+@media (prefers-reduced-motion:reduce){
+.rw *,.rw *::before,.rw *::after{animation-duration:0s!important;animation-iteration-count:1!important;transition-duration:0s!important;scroll-behavior:auto!important}
+}

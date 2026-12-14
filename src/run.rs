@@ -1,0 +1,793 @@
+//! One change: its task on standard input, its folder, and its detaching.
+//! Everything it writes outlives this process and the one that started it.
+//!
+//! A run is a folder of four files: `run.json` ([`RunRecord`]), locked while
+//! the run lives; `output.jsonl` ([`OutputLine`]); `end.json` ([`RunEnd`]);
+//! and `control`, a socket on which `stop` is said. No end and no lock means
+//! it was cut off. [`main`] is the process of a run. [`start`], [`list`],
+//! [`read`] and [`stop`] are for whoever asks for runs and looks at them;
+//! there is one list of runs, whichever program started them.
+
+use crate::account::{euid, user_info};
+use crate::ask::Allowed;
+use crate::wire::{
+    EventSink, Failure, FailureKind, ListedRun, NewRun, OutputLine, RunEnd, RunRecord, RunTask,
+    Shell,
+};
+use anyhow::{bail, Context};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// How much of a run's output the folder keeps.
+const OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
+/// How much of a command's standard output is kept as its answer.
+const ANSWER_LIMIT: u64 = 4 * 1024 * 1024;
+/// How many runs a folder keeps.
+const KEPT: usize = 50;
+/// The exit code of a command that could not be started, as a shell gives it.
+const NOT_STARTED: i32 = 127;
+/// How long a command line has between SIGTERM and SIGKILL.
+const SHELL_PATIENCE: Duration = Duration::from_secs(5);
+/// Where root's runs are, which everyone may read.
+pub const ROOT_RUNS: &str = "/var/lib/recmcp-runs";
+
+/// Where a person's own runs are.
+pub fn person_runs_dir() -> PathBuf {
+    state_home().join("recmcp/runs")
+}
+
+/// Whose run this is, where the process that starts it knows better than the
+/// account it runs as.
+#[derive(Debug, Clone, Default)]
+pub struct Whose {
+    /// A run of root's, whatever the account.
+    pub root: bool,
+    /// The person who asked for it; without it, the account's name.
+    pub user: Option<String>,
+    /// Root's folder of runs, when it is not [`ROOT_RUNS`].
+    pub root_runs: Option<PathBuf>,
+}
+
+/// Read the task, make the folder, say what the run is called and detach. What
+/// stands in the way goes to whoever started it as `{"error":"…"}`.
+pub fn main(whose: Whose) -> anyhow::Result<()> {
+    let root = whose.root || euid() == 0;
+    let begun = read_task().and_then(|task| {
+        let dir = make_folder(root, &whose)?;
+        let begun = begin(&task, root, &whose, &dir);
+        if begun.is_err() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok((task, dir, begun?))
+    });
+    let (task, dir, begun) = match begun {
+        Ok(begun) => begun,
+        Err(error) => {
+            println!("{}", json!({ "error": format!("{error:#}") }));
+            std::process::exit(1);
+        }
+    };
+    if begun.parent {
+        println!("{}", json!(NewRun { run: name_of(&dir) }));
+        return Ok(());
+    }
+
+    // The child: its own session, and none of the pipes of whoever asked.
+    unsafe {
+        libc::setsid();
+        let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+        if null >= 0 {
+            libc::dup2(null, 0);
+            libc::dup2(null, 1);
+            libc::dup2(null, 2);
+            if null > 2 {
+                libc::close(null);
+            }
+        }
+    }
+    run(&task, root, &dir, begun);
+    Ok(())
+}
+
+fn read_task() -> anyhow::Result<RunTask> {
+    let mut line = String::new();
+    io::stdin().lock().take(1024 * 1024).read_line(&mut line)?;
+    let task: RunTask =
+        serde_json::from_str(line.trim()).context("the task is not one JSON line")?;
+    if task.command.is_empty() {
+        bail!("the task names no command");
+    }
+    Ok(task)
+}
+
+/// What a run holds from before it is announced.
+struct Begun {
+    /// This is the process that is waited for, not the one that runs.
+    parent: bool,
+    /// The lock lives as long as the run: a reader that can take it knows the
+    /// run was cut off rather than ended.
+    _lock: File,
+    listener: UnixListener,
+    /// The command's standard input and the end that Stop closes.
+    input: Option<(File, File)>,
+}
+
+/// Everything that can go wrong before the command starts.
+fn begin(task: &RunTask, root: bool, whose: &Whose, dir: &Path) -> anyhow::Result<Begun> {
+    let mode = if root { 0o644 } else { 0o600 };
+    create_file(&dir.join("output.jsonl"), mode).context("could not make the run's output")?;
+
+    // The control socket, before anything is announced: a Stop may come at once.
+    let before = unsafe { libc::umask(0o177) };
+    let listener = at_control(dir, UnixListener::bind);
+    unsafe { libc::umask(before) };
+    let listener = listener
+        .with_context(|| format!("could not make the run's socket in {}", dir.display()))?;
+
+    // Standard input of the command is the one thing Stop closes. Both ends
+    // are close-on-exec so that no copy the command did not need keeps it open.
+    let input = if task.stoppable {
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error()).context("could not make a pipe");
+        }
+        Some(unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) })
+    } else {
+        None
+    };
+
+    // `run.json` gets its name once it is whole and locked, so that nobody
+    // ever sees this run without its lock.
+    let user = whose
+        .user
+        .clone()
+        .filter(|name| !name.is_empty())
+        .or_else(|| user_info(euid()).map(|info| info.name))
+        .unwrap_or_else(|| euid().to_string());
+    let record = RunRecord {
+        id: name_of(dir),
+        op: task.op.clone(),
+        args: task.args.clone(),
+        title: task.title.clone(),
+        command: shown(&task.command),
+        user,
+        started: unix_secs(),
+        stoppable: task.stoppable,
+        by: task.by,
+    };
+    let unnamed = dir.join("run.json.new");
+    let mut lock = create_file(&unnamed, mode).context("could not make run.json")?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error()).context("could not lock run.json");
+    }
+    lock.write_all(&serde_json::to_vec(&record)?)
+        .and_then(|()| fs::rename(&unnamed, dir.join("run.json")))
+        .context("could not write run.json")?;
+
+    let child = unsafe { libc::fork() };
+    if child < 0 {
+        return Err(io::Error::last_os_error()).context("could not detach");
+    }
+    Ok(Begun {
+        parent: child > 0,
+        _lock: lock,
+        listener,
+        input,
+    })
+}
+
+fn name_of(dir: &Path) -> String {
+    dir.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// A new folder among the runs, which keep their newest 50. Its mode, and that
+/// of every file in it, does not depend on the umask.
+fn make_folder(root: bool, whose: &Whose) -> anyhow::Result<PathBuf> {
+    let base = if root {
+        match &whose.root_runs {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.clone(),
+            _ => PathBuf::from(ROOT_RUNS),
+        }
+    } else {
+        person_runs_dir()
+    };
+    let mode = if root { 0o755 } else { 0o700 };
+    fs::create_dir_all(&base)
+        .and_then(|()| fs::set_permissions(&base, Permissions::from_mode(mode)))
+        .with_context(|| format!("could not make {}", base.display()))?;
+    prune(&base);
+    let dir = base.join(format!("r-{}-{}", unix_secs(), random_hex(4)?));
+    fs::create_dir(&dir)
+        .and_then(|()| fs::set_permissions(&dir, Permissions::from_mode(mode)))
+        .with_context(|| format!("could not make {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Make room for one more. Only a folder whose `run.json` can be read and whose
+/// lock is not held is removed: a run that is going, or whose record is not
+/// readable, is left alone.
+fn prune(base: &Path) {
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    let mut runs: Vec<(u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| Some((read_record(&entry.path())?.started, entry.path())))
+        .collect();
+    runs.sort_by_key(|run| std::cmp::Reverse(run.0));
+    for (_, path) in runs.into_iter().skip(KEPT - 1) {
+        // `run.json` first: without it a half-removed run is no run any more.
+        if !locked(&path) && fs::remove_file(path.join("run.json")).is_ok() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+pub fn read_record(dir: &Path) -> Option<RunRecord> {
+    serde_json::from_slice(&fs::read(dir.join("run.json")).ok()?).ok()
+}
+
+/// Whether a run is going, and its end when it has one. Neither means that it
+/// was cut off. None when there is no such run, or no longer.
+///
+/// In this order. A run writes its last line, then its end, then lets go of its
+/// lock: so behind a free lock an end that was written is found, and with an
+/// end in hand every line can be read.
+pub fn state(dir: &Path) -> Option<(bool, Option<RunEnd>)> {
+    let locked = locked(dir);
+    let end: Option<RunEnd> = fs::read(dir.join("end.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    if !locked && end.is_none() && !dir.join("run.json").exists() {
+        return None;
+    }
+    Some((locked && end.is_none(), end))
+}
+
+/// Whether a run still holds its `run.json` lock. The test shares its lock, so
+/// that two who test at once do not see each other.
+fn locked(dir: &Path) -> bool {
+    File::open(dir.join("run.json")).is_ok_and(|file| unsafe {
+        libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) != 0
+    })
+}
+
+/// Use a run's `control` socket by a path that is short whatever the folder is
+/// called: a socket's address holds 107 bytes, and a home may be longer.
+pub fn at_control<T>(dir: &Path, then: impl FnOnce(String) -> io::Result<T>) -> io::Result<T> {
+    let dir = File::open(dir)?;
+    then(format!("/proc/self/fd/{}/control", dir.as_raw_fd()))
+}
+
+/// A new file with exactly this mode.
+fn create_file(path: &Path, mode: u32) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(path)?;
+    file.set_permissions(Permissions::from_mode(mode))?;
+    Ok(file)
+}
+
+fn run(task: &RunTask, root: bool, dir: &Path, begun: Begun) {
+    let (stdin, stop) = match begun.input {
+        Some((read, write)) => (Stdio::from(read), Some(write)),
+        None => (Stdio::null(), None),
+    };
+    let sink = Arc::new(Mutex::new(Sink::new(dir.join("output.jsonl"))));
+
+    // In `/`: Recipe takes a file called like a program in the current folder
+    // for the recipe, and a person's home may hold one.
+    let mut command = Command::new(&task.command[0]);
+    command
+        .args(&task.command[1..])
+        .current_dir("/")
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let typed = task.shell.as_ref().and_then(|shell| shell.input.clone());
+    if let Some(Shell { folder, .. }) = &task.shell {
+        command.current_dir(folder).process_group(0);
+        command.stdin(if typed.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            sink.lock().unwrap().text(&format!(
+                "`{}` could not start: {error}",
+                shown(&task.command)
+            ));
+            write_end(dir, root, Some(NOT_STARTED), None, None);
+            return;
+        }
+    };
+
+    // A command line reads what it was given and then the end of it. It may
+    // never read it, so nobody waits for that.
+    if let (Some(text), Some(mut pipe)) = (typed, child.stdin.take()) {
+        thread::spawn(move || pipe.write_all(text.as_bytes()));
+    }
+
+    // Stop: close the command's input, and for a person's own run, ask it to
+    // end, which reaches a command that is not a change through sudo.
+    let pid = Arc::new(AtomicI32::new(child.id() as i32));
+    {
+        let pid = pid.clone();
+        let group = task.shell.is_some();
+        let mut stop = stop;
+        let listener = begun.listener;
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let mut said = [0u8; 4];
+                if stream.read_exact(&mut said).is_ok() && &said == b"stop" {
+                    drop(stop.take());
+                    if group {
+                        end_group(&pid);
+                        continue;
+                    }
+                    let pid = pid.load(Ordering::SeqCst);
+                    if !root && pid > 0 {
+                        unsafe { libc::kill(pid, libc::SIGTERM) };
+                    }
+                }
+            }
+        });
+    }
+
+    let events_on_stdout = task.events == EventSink::Stdout;
+    let stdout = child.stdout.take().expect("stdout was piped");
+    let stderr = child.stderr.take().expect("stderr was piped");
+    let out_sink = sink.clone();
+    let out = thread::spawn(move || {
+        if events_on_stdout {
+            pump(stdout, &out_sink, true);
+            None
+        } else {
+            read_answer(stdout, &out_sink)
+        }
+    });
+    let err = thread::spawn(move || pump(stderr, &sink, !events_on_stdout));
+
+    let status = child.wait();
+    // What a command line left running still belongs to the run, and Stop must
+    // reach it: its group keeps its number until the last of it has ended.
+    if task.shell.is_none() {
+        pid.store(0, Ordering::SeqCst);
+    }
+    let answer = out.join().unwrap_or_default();
+    let _ = err.join();
+    pid.store(0, Ordering::SeqCst);
+    let (code, signal) = match status {
+        Ok(status) => (status.code(), status.signal()),
+        Err(_) => (None, None),
+    };
+    write_end(dir, root, code, signal, answer);
+}
+
+/// Ask a command line and everything it started to end, and make it end when
+/// it has not after [`SHELL_PATIENCE`]. Once all of it has ended the number of
+/// its group may be another's, and nothing is sent.
+fn end_group(pid: &Arc<AtomicI32>) {
+    let send = |signal: i32| {
+        let pid = pid.load(Ordering::SeqCst);
+        if pid > 0 {
+            unsafe { libc::kill(-pid, signal) };
+        }
+        pid > 0
+    };
+    if !send(libc::SIGTERM) {
+        return;
+    }
+    let until = Instant::now() + SHELL_PATIENCE;
+    while Instant::now() < until {
+        if pid.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    send(libc::SIGKILL);
+}
+
+fn write_end(
+    dir: &Path,
+    root: bool,
+    code: Option<i32>,
+    signal: Option<i32>,
+    answer: Option<Value>,
+) {
+    let end = RunEnd {
+        code,
+        signal,
+        ended: unix_secs(),
+        answer,
+    };
+    let temporary = dir.join("end.json.new");
+    let written = create_file(&temporary, if root { 0o644 } else { 0o600 })
+        .and_then(|mut file| file.write_all(&serde_json::to_vec(&end)?));
+    if written.is_ok() {
+        let _ = fs::rename(&temporary, dir.join("end.json"));
+    }
+}
+
+/// One line of a command's output, as `output.jsonl` keeps it.
+struct Sink {
+    file: File,
+    n: u64,
+    bytes: u64,
+    capped: bool,
+}
+
+impl Sink {
+    fn new(path: PathBuf) -> Self {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap_or_else(|_| File::create("/dev/null").expect("/dev/null"));
+        Sink {
+            file,
+            n: 1,
+            bytes: 0,
+            capped: false,
+        }
+    }
+
+    fn write(&mut self, line: OutputLine) {
+        if self.capped {
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec(&line) else {
+            return;
+        };
+        self.bytes += bytes.len() as u64 + 1;
+        if self.bytes > OUTPUT_LIMIT {
+            self.capped = true;
+            let cut = OutputLine::Text {
+                n: self.n,
+                at: unix_secs(),
+                text: "Output stopped here: this run reached 16 MiB.".to_string(),
+            };
+            if let Ok(bytes) = serde_json::to_vec(&cut) {
+                let _ = self.file.write_all(&bytes);
+                let _ = self.file.write_all(b"\n");
+                let _ = self.file.flush();
+            }
+            self.n += 1;
+            return;
+        }
+        let _ = self.file.write_all(&bytes);
+        let _ = self.file.write_all(b"\n");
+        let _ = self.file.flush();
+        self.n += 1;
+    }
+
+    fn text(&mut self, text: &str) {
+        self.write(OutputLine::Text {
+            n: self.n,
+            at: unix_secs(),
+            text: text.to_string(),
+        });
+    }
+}
+
+/// Read one stream, line by line: JSON events when they come there, anything
+/// else as text.
+fn pump(stream: impl Read, sink: &Mutex<Sink>, events: bool) {
+    let mut reader = BufReader::new(stream);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match reader.read_until(b'\n', &mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let text = String::from_utf8_lossy(&buffer);
+        let text = text.trim_end_matches(['\r', '\n']);
+        let mut sink = sink.lock().unwrap();
+        match serde_json::from_str::<Value>(text) {
+            Ok(event) if events && event.is_object() => {
+                let n = sink.n;
+                sink.write(OutputLine::Event {
+                    n,
+                    at: unix_secs(),
+                    event,
+                });
+            }
+            _ => sink.text(text),
+        }
+    }
+}
+
+/// The result the command printed. What is no JSON is output like any other.
+/// All of it is read, whatever its length, so that the command is never left
+/// waiting for its output to be taken.
+fn read_answer(mut stdout: impl Read, sink: &Mutex<Sink>) -> Option<Value> {
+    let mut bytes = Vec::new();
+    let _ = (&mut stdout).take(ANSWER_LIMIT).read_to_end(&mut bytes);
+    let _ = io::copy(&mut stdout, &mut io::sink());
+    let answer = serde_json::from_slice(&bytes).ok();
+    if answer.is_none() {
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            sink.lock().unwrap().text(line);
+        }
+    }
+    answer
+}
+
+// ------------------------------------------------- starting and looking at runs
+
+/// The most lines one [`read`] gives.
+const LINES_PER_READ: usize = 500;
+
+/// What one look at a run gives: the run as it is, its lines from the number
+/// that was asked for, and the number to ask for next. With `more` there are
+/// lines left to ask for, also when the run has ended.
+#[derive(Debug, Clone, Serialize)]
+pub struct Look {
+    pub run: ListedRun,
+    pub lines: Vec<OutputLine>,
+    pub next: u64,
+    pub more: bool,
+}
+
+/// Start a change that outlives this process, and learn its number. Only what
+/// `ask.rs` allowed can be started.
+pub fn start(allowed: Allowed) -> Result<NewRun, Failure> {
+    let task = allowed.into_task()?;
+    let not_started = |why: &dyn std::fmt::Display| {
+        Failure::new(
+            FailureKind::Failed,
+            format!("The change could not start: {why}"),
+        )
+    };
+    let mut command = Command::new(crate::program());
+    command
+        .arg("run")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let line = serde_json::to_string(&task).map_err(|error| not_started(&error))?;
+    let mut child = command.spawn().map_err(|error| not_started(&error))?;
+    let mut stdin = child.stdin.take().expect("stdin was piped");
+    let sent = stdin.write_all(format!("{line}\n").as_bytes());
+    drop(stdin);
+    let mut answer = String::new();
+    let heard = child
+        .stdout
+        .take()
+        .expect("stdout was piped")
+        .read_to_string(&mut answer);
+    let _ = child.wait();
+    sent.map_err(|error| not_started(&error))?;
+    heard.map_err(|error| not_started(&error))?;
+    let answer: Value = serde_json::from_str(answer.trim()).unwrap_or_default();
+    if let Some(why) = answer.get("error").and_then(Value::as_str) {
+        return Err(not_started(&why));
+    }
+    serde_json::from_value(answer).map_err(|_| not_started(&"it did not say what it is called."))
+}
+
+/// The folders runs are read from, with whether root owns them.
+fn folders() -> Vec<(PathBuf, bool)> {
+    let root = (PathBuf::from(ROOT_RUNS), true);
+    if euid() == 0 {
+        vec![root]
+    } else {
+        vec![(person_runs_dir(), false), root]
+    }
+}
+
+/// Whether this can be the number of a run: it becomes a path.
+pub fn valid_run_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.starts_with("r-")
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+fn locate(id: &str) -> Result<(PathBuf, bool), Failure> {
+    if !valid_run_id(id) {
+        return Err(Failure::new(FailureKind::BadRequest, "That is not a run."));
+    }
+    folders()
+        .into_iter()
+        .map(|(dir, root)| (dir.join(id), root))
+        .find(|(dir, _)| dir.join("run.json").is_file())
+        .ok_or_else(gone)
+}
+
+fn gone() -> Failure {
+    Failure::new(
+        FailureKind::Gone,
+        "That run is not here. It may have been removed.",
+    )
+}
+
+/// A run as it is now. None when its record cannot be read, or no longer.
+fn look(dir: &Path) -> Option<ListedRun> {
+    let record = read_record(dir)?;
+    let (running, end) = state(dir)?;
+    Some(ListedRun {
+        record,
+        end,
+        running,
+    })
+}
+
+/// Every run this account may see, newest first.
+pub fn list() -> Vec<ListedRun> {
+    let mut runs: Vec<ListedRun> = folders()
+        .iter()
+        .filter_map(|(dir, _)| fs::read_dir(dir).ok())
+        .flat_map(|entries| entries.flatten())
+        .filter_map(|entry| look(&entry.path()))
+        .collect();
+    runs.sort_by(|a, b| (b.record.started, &b.record.id).cmp(&(a.record.started, &a.record.id)));
+    runs
+}
+
+/// Read a run from its line `from` (the first is 1). When there is nothing new
+/// and the run still goes, wait up to `wait` for a line or the end; `cancelled`
+/// ends the wait, never the run. A run that was cut off has neither
+/// `running` nor an end.
+pub fn read(
+    id: &str,
+    from: u64,
+    wait: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Look, Failure> {
+    let (dir, _) = locate(id)?;
+    let until = Instant::now() + wait;
+    let mut offset = 0;
+    loop {
+        // In this order: behind an end that was written every line can be read.
+        let run = look(&dir).ok_or_else(gone)?;
+        let lines = lines_from(&dir.join("output.jsonl"), &mut offset, from);
+        if !lines.is_empty() || !run.running || cancelled() || Instant::now() >= until {
+            let next = lines.last().map_or(from.max(1), |line| number(line) + 1);
+            let more = lines.len() == LINES_PER_READ;
+            return Ok(Look {
+                run,
+                lines,
+                next,
+                more,
+            });
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// The number of one line of a run.
+fn number(line: &OutputLine) -> u64 {
+    match line {
+        OutputLine::Event { n, .. } | OutputLine::Text { n, .. } => *n,
+    }
+}
+
+/// The whole lines after `offset` from the number `from` on, at most
+/// [`LINES_PER_READ`]. `offset` moves past what needs no second look.
+fn lines_from(output: &Path, offset: &mut u64, from: u64) -> Vec<OutputLine> {
+    let mut lines = Vec::new();
+    let Ok(mut file) = File::open(output) else {
+        return lines;
+    };
+    if file.seek(SeekFrom::Start(*offset)).is_err() {
+        return lines;
+    }
+    let mut reader = BufReader::new(file);
+    let mut buffer = Vec::new();
+    while lines.len() < LINES_PER_READ {
+        buffer.clear();
+        let read = reader.read_until(b'\n', &mut buffer).unwrap_or(0);
+        // Nothing more, or half a line that the run is still writing.
+        if !buffer.ends_with(b"\n") {
+            break;
+        }
+        *offset += read as u64;
+        if let Ok(line) = serde_json::from_slice::<OutputLine>(&buffer) {
+            if number(&line) >= from {
+                lines.push(line);
+            }
+        }
+    }
+    lines
+}
+
+/// Tell a run to stop. That it was told is all this says: how it ended is in
+/// its `end.json`.
+pub fn stop(id: &str) -> Result<(), Failure> {
+    let (dir, root_run) = locate(id)?;
+    let record = read_record(&dir).ok_or_else(gone)?;
+    if !record.stoppable {
+        return Err(Failure::new(
+            FailureKind::Refused,
+            "This run cannot be stopped once it has started.",
+        ));
+    }
+    if root_run && euid() != 0 {
+        return Err(Failure::new(
+            FailureKind::NeedsAdmin,
+            "This run is the administrator's, and only administrator access stops it.",
+        ));
+    }
+    at_control(&dir, UnixStream::connect)
+        .and_then(|mut stream| stream.write_all(b"stop"))
+        .map_err(|_| Failure::new(FailureKind::Gone, "That run has already ended."))
+}
+
+// --------------------------------------------------------------------- helpers
+
+/// Unix seconds now.
+pub fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Random bytes as lowercase hex, from `/dev/urandom`.
+pub fn random_hex(bytes: usize) -> io::Result<String> {
+    let mut buffer = vec![0u8; bytes];
+    File::open("/dev/urandom")?.read_exact(&mut buffer)?;
+    let mut text = String::with_capacity(bytes * 2);
+    for byte in buffer {
+        text.push_str(&format!("{byte:02x}"));
+    }
+    Ok(text)
+}
+
+/// A command as one line, for showing.
+pub fn shown(command: &[String]) -> String {
+    command
+        .iter()
+        .map(|argument| {
+            if argument.is_empty()
+                || argument
+                    .chars()
+                    .any(|c| c.is_whitespace() || "'\"\\$`".contains(c))
+            {
+                format!("'{}'", argument.replace('\'', "'\\''"))
+            } else {
+                argument.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `$XDG_STATE_HOME`, else `$HOME/.local/state`.
+fn state_home() -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_STATE_HOME") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".local/state");
+        }
+    }
+    PathBuf::from(".")
+}

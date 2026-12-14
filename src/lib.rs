@@ -1,0 +1,72 @@
+//! recmcp, the library: the operations, runs and pages of the person's own
+//! software, and the MCP server that offers them to an agent in a chat.
+//!
+//! Two kinds of program are built on it. `recmcp` (`main.rs`) runs in a
+//! container. A program with more to offer hands its own operations and pages
+//! over in a [`Surface`]; the library knows nothing about them.
+//!
+//! | Module | Holds |
+//! | --- | --- |
+//! | [`ops`] | a row of the table ([`ops::Op`]), its checks, how a read runs; the sets [`ops::recipe`] and [`ops::container`] |
+//! | [`wire`] | [`wire::Failure`], and the task, record and lines of a run |
+//! | [`run`] | one change as a process of its own, and looking at runs |
+//! | [`ask`] | the question, and [`ask::Allowed`], the only way to a change |
+//! | [`tools`] | what the agent and the pages may call |
+//! | [`mcp`] | the protocol, and [`mcp::serve`] |
+//! | [`web`] | the files of the pages |
+//! | [`clean`] | strangers' text |
+//! | [`account`] | whose rights this process has |
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+pub mod account;
+pub mod ask;
+pub mod clean;
+pub mod mcp;
+pub mod ops;
+pub mod run;
+pub mod tools;
+pub mod web;
+pub mod wire;
+
+/// What a program hands to the library.
+#[derive(Debug, Clone, Copy)]
+pub struct Surface {
+    /// Its name, as the host shows it. In capitals it begins the variables
+    /// that `--dev` reads, as `RECMCP_RECIPE`.
+    pub program: &'static str,
+    pub version: &'static str,
+    /// Its sets of operations. A name that is in none of them is refused.
+    pub sets: &'static [&'static [ops::Op]],
+    /// Its own files for the pages, beside the library's ([`web`]).
+    pub files: &'static [web::File],
+    /// The store whose sources the catalog is read from; None is the
+    /// account's own, which is Recipe's default.
+    pub store: Option<&'static str>,
+}
+
+/// Where this program is, as it was when it started: after an update the
+/// kernel names the replaced file, which nothing can start any more.
+static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+
+/// The program to start for a run.
+pub fn program() -> &'static Path {
+    PROGRAM.get().expect("main sets it first")
+}
+
+/// The first thing a `main` does: see where this program is.
+pub fn remember_program() -> anyhow::Result<()> {
+    let _ = PROGRAM.set(find_program()?);
+    Ok(())
+}
+
+fn find_program() -> anyhow::Result<PathBuf> {
+    let path = std::env::current_exe()
+        .map_err(|error| anyhow::anyhow!("could not find this program: {error}"))?;
+    Ok(path
+        .to_str()
+        .and_then(|text| text.strip_suffix(" (deleted)"))
+        .map(PathBuf::from)
+        .unwrap_or(path))
+}
