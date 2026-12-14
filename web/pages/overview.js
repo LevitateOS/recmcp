@@ -7,9 +7,9 @@
 import { ask, hello, runs } from "../api.js";
 import { el } from "../kit/dom.js";
 import { go } from "../kit/frame.js";
-import { facts, head, panel, stack } from "../kit/panel.js";
+import { copyForAgent, facts, head, panel, stack } from "../kit/panel.js";
 import { notice } from "../kit/before.js";
-import { bytes, counted, cut, list, mePackages, quiet, updateAsksMore, when } from "../kit/words.js";
+import { bytes, counted, cut, list, mePackages, quiet, updateAsksMore, unqualified, when } from "../kit/words.js";
 
 const IMAGE = "ghcr.io/levitateos/acornoci";
 
@@ -18,10 +18,9 @@ function underWay(run) {
   const parts = [];
   if (run.step) parts.push(String(run.step));
   if (Number.isFinite(Number(run.progress)) && run.progress !== null) {
-    const percent = Math.round(Number(run.progress) * (Number(run.progress) <= 1 ? 100 : 1));
-    parts.push(`${percent}%`);
+    parts.push(`${Number(run.progress)}% of the download`);
   }
-  if (run.by) parts.push(run.by === "agent" ? "Asked by the agent" : run.by === "page" ? "Started from a page" : "");
+  parts.push(run.by === "agent" ? "Asked by the agent" : run.by === "page" ? "Started from a page" : "");
   return parts.filter(Boolean).join(". ");
 }
 
@@ -51,8 +50,12 @@ export const page = {
     const name = cut(about.name || data.hello.container || "This container", 60);
     const programs = mePackages(data.installed);
     const updates = (data.updates && data.updates.updates) || [];
-    const going = data.seen.filter((run) => run && !run.end);
-    const failed = data.seen.filter((run) => run && run.end && run.end.code !== 0 && run.end.code !== 143 && run.end.signal === undefined).slice(0, 3);
+    const going = data.seen.filter((run) => run && run.running);
+    // Runs that did not work, the last one of each name. A command that ends with a number is the agent's to look at.
+    const failed = data.seen
+      .filter((run, at) => run && run.end && run.op !== "command.run" && run.end.code !== 0 && run.end.code !== 143 && run.end.signal === undefined
+        && !data.seen.slice(0, at).some((later) => later.title === run.title && later.end))
+      .slice(0, 3);
     const root = stack(notice());
 
     const sub = [about.system ? `${cut(about.system, 60)} in a container.` : "A container.", programs.length
@@ -69,7 +72,7 @@ export const page = {
       needs.append(row(`${counted(updates.length, "program", "programs")} can be updated`, small, link("Show", "/installed")));
     }
     for (const run of failed) {
-      needs.append(row(`${cut(run.title || run.op || run.id, 80)} did not finish`, "Open it to see why.", link("Open", `/run/${run.id}`)));
+      needs.append(row(`${cut(unqualified(run.title) || run.op || run.id, 80)} did not work`, "Open it to see why.", link("Open", `/run/${run.id}`)));
     }
     if (needs.childNodes.length > 1) root.append(needs);
     else root.append(panel("Needs a look", {}, el("p", { class: "dim" }, "Nothing needs a look.")));
@@ -78,7 +81,7 @@ export const page = {
       const body = el("section", { class: "panel rows" }, el("h2", {}, "Runs under way"));
       for (const run of going) {
         const small = underWay(run);
-        body.append(row(cut(run.title || run.op || run.id, 100), small, link("Open", `/run/${run.id}`)));
+        body.append(row(cut(unqualified(run.title) || run.op || run.id, 100), small, link("Open", `/run/${run.id}`)));
       }
       root.append(body);
     }
@@ -107,7 +110,7 @@ export const page = {
         const version = entry.what === "remove" ? entry.from : entry.to;
         return [when(entry.at).replace(/^.* at /, ""), `${verb} ${cut(entry.package, 60)}${version ? ` ${cut(version, 30)}` : ""}`];
       })));
-      right.append(el("button", { class: "l", type: "button", onclick: () => go("/storage") }, "All of it"));
+      right.append(el("button", { class: "l", type: "button", style: "align-self:flex-start", onclick: () => go("/storage") }, "All of it"));
     } else {
       right.append(el("p", { class: "dim" }, "Nothing has been done yet."));
     }
@@ -120,12 +123,14 @@ export const page = {
       `docker pull ${image}`,
       `docker rm -f ${host}`,
       `docker run -d --init --restart unless-stopped --name ${host} \\`,
-      `  --hostname ${host} -v ${host}-home:/var/home/acorn ${image} sleep infinity`,
+      `  --hostname ${host} -v ${host}-home:/var/home/acorn \\`,
+      `  ${image} sleep infinity`,
     ];
     root.append(panel("What only you can do", {},
       el("p", { class: "dim" }, "A newer AcornOCI is a newer image. Run these on your computer. Software and files stay in the volume."),
       el("pre", { class: "code", tabindex: "0", "aria-label": "Commands to run on your computer" },
-        ...commands.map((line) => el("span", { class: "ln" }, line)))));
+        ...commands.map((line) => el("span", { class: "ln" }, line))),
+      el("div", { class: "row" }, copyForAgent(() => `${commands.join("\n")}\n`, "Copy"))));
     return root;
   },
 

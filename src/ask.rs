@@ -35,8 +35,21 @@ const MOST_PASSES: usize = 64;
 
 /// The changes that need no question: they delete what Recipe can fetch or
 /// make again, or fetch a source's list. Every other one is asked about, also
-/// one that nobody thought of here.
+/// one that nobody thought of here, and so is a cleanup of one program
+/// ([`unasked`]).
 const UNASKED: &[&str] = &["recipe.cleanup", "recipe.cleanup-logs", "recipe.refresh"];
+
+/// Whether a change goes on without a question. `recipe cleanup NAME` runs the
+/// recipe's own `cleanup` function, which may start programs and reach the
+/// network, so with a name it is asked about; without one no recipe runs.
+fn unasked(binding: &Binding) -> bool {
+    UNASKED.contains(&binding.op.name)
+        && !(binding.op.name == "recipe.cleanup"
+            && binding
+                .args
+                .get("name")
+                .is_some_and(|name| !name.is_null()))
+}
 
 /// What a pass is good for: the agent's tool, and the operation behind it.
 const PASSABLE: &[(&str, &str)] = &[
@@ -87,7 +100,7 @@ pub struct Binding {
     pub args: Value,
     /// Each recipe that would run, with its `approval` digest as `recipe info
     /// --json` gave it when the question was made. Recipe is given them
-    /// ([`crate::ops::Context::digests`]) and starts nothing when one differs.
+    /// ([`crate::ops::Context::approvals`]) and starts nothing when one differs.
     pub approvals: Vec<(String, String)>,
     /// The pass the caller sent along, for `run_command` and `write_file`.
     /// Anything else than a good one means that the person is asked.
@@ -143,7 +156,14 @@ impl Allowed {
     /// The task of its run.
     pub(crate) fn into_task(self) -> Result<RunTask, Failure> {
         match self.prepared {
-            Prepared::Run(task) => Ok(task),
+            Prepared::Run(mut task) => {
+                task.confirmed_by = match self.confirmed_by {
+                    ConfirmedBy::Person => Some("person".to_string()),
+                    ConfirmedBy::Host => Some("host".to_string()),
+                    ConfirmedBy::Nobody => None,
+                };
+                Ok(task)
+            }
             Prepared::Read(_) => Err(Failure::new(
                 FailureKind::Failed,
                 "This change is not a run.",
@@ -192,7 +212,7 @@ pub fn need(
         return Err(ops::needs_admin(caller.options.admin_at.as_deref()).into());
     }
     let mut context = Context::new(caller.surface, caller.options.dev, caller.side.by());
-    context.digests = binding.approvals.clone();
+    context.approvals = binding.approvals.clone();
     let prepared = ops::prepare(op, &binding.args, &context)?;
     let allowed = |confirmed_by, new_pass| {
         // The last look before it starts: the host may have taken the call
@@ -207,7 +227,7 @@ pub fn need(
         })
     };
 
-    if UNASKED.contains(&op.name) {
+    if unasked(&binding) {
         return allowed(ConfirmedBy::Nobody, None);
     }
     let answers = host.answers();
@@ -306,6 +326,10 @@ fn wish(binding: &Binding) -> String {
         }
         "recipe.download" => format!("Run `recipe download {names}` in {here}."),
         "recipe.build" => format!("Run `recipe build {names}` in {here}."),
+        "recipe.cleanup" => match one("what") {
+            Some(what) => format!("Run `recipe cleanup {names} --{what}` in {here}."),
+            None => format!("Run `recipe cleanup {names}` in {here}."),
+        },
         "recipe.remove-image" => format!("Run `recipe runtime remove` in {here}."),
         "recipe.source-add" => format!(
             "Add the recipe source {} in {here}.",
@@ -358,7 +382,7 @@ impl Asked {
                 "command.run" => {
                     "Write the command to a file with `write_file`, and run that file."
                 }
-                _ => "Ask for less in one call.",
+                _ => "Ask for less in one call. What cannot be asked for in less, the person can do in a terminal of this system.",
             };
             return Err(Stop::Failed(Failure::new(
                 FailureKind::Refused,

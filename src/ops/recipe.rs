@@ -10,7 +10,7 @@ use super::{
     bad_request, failed, tool, Answer, Argument, Call, Context, Keep, Kind, Op, Place, Prepared,
     Read, Schema, Single, Who, READ_LIMIT, UPSTREAM_LIMIT,
 };
-use crate::wire::{EventSink, Failure, RunTask, Shell};
+use crate::wire::{EventSink, Failure, RunTask};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -229,8 +229,22 @@ pub static OPS: &[Op] = &[
     },
 ];
 
+/// The branch a source's list is on, as Recipe's `--branch`.
+fn check_branch(_: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
+    let plain = |text: &str| {
+        (1..=128).contains(&text.len())
+            && !text.starts_with('-')
+            && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._/-".contains(&byte))
+    };
+    match value.as_str() {
+        Some(text) if plain(text) => Ok(Value::String(text.to_string())),
+        _ => Err(bad_request(format!("`{}` is not a branch.", argument.name))),
+    }
+}
+
 const ADD_ARGUMENTS: &[Argument] = &[
     Argument::new("address", Kind::Address).optional(),
+    Argument::new("branch", Kind::Other(check_branch)).optional(),
     Argument::new("folder", Kind::Folder).optional(),
 ];
 const REMOVE_ARGUMENTS: &[Argument] = &[Argument::new("name", Kind::Source)];
@@ -314,6 +328,9 @@ fn check_together(call: &Call) -> Result<(), Failure> {
             Err(bad_request(
                 "`recipe.source-add` takes `address` or `folder`, one of the two.",
             ))
+        }
+        "recipe.source-add" if call.text("folder").is_some() && call.text("branch").is_some() => {
+            Err(bad_request("`branch` goes with `address`; a folder has none."))
         }
         "recipe.update" | "recipe.install-many" | "recipe.remove-many"
             if call.texts("names").is_empty() =>
@@ -419,36 +436,25 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
                 true,
             )
         }
-        // Recipe removes one program per command: a shell goes through them in
-        // one run, in its own process group, and ends with 1 when one failed.
+        // One Recipe command here too, with one outcome per name.
         "recipe.remove-many" => {
             let names = call.texts("names");
-            let mut script = String::from("status=0\n");
-            for name in &names {
-                script.push_str(&sh_quote(&programs.recipe.display().to_string()));
-                script.push_str(&format!(" remove {} --machine-events", sh_quote(name)));
-                if call.flag("only_program") {
-                    script.push_str(" --keep");
-                }
-                script.push_str(" || status=1\n");
+            let mut arguments = vec!["remove".to_string()];
+            arguments.extend(names.iter().map(|name| name.to_string()));
+            arguments.push("--machine-events".to_string());
+            arguments.push("--json".to_string());
+            if call.flag("only_program") {
+                arguments.push("--keep".to_string());
             }
-            script.push_str("exit $status\n");
-            let mut prepared = run(
+            arguments.push("--stop-on-stdin-close".to_string());
+            run(
                 call,
                 programs,
-                Vec::new(),
+                arguments,
                 format!("Removing {}", names.join(", ")),
                 EventSink::Stderr,
                 true,
-            );
-            if let Prepared::Run(task) = &mut prepared {
-                task.command = vec!["/bin/sh".to_string(), "-c".to_string(), script, "sh".to_string()];
-                task.shell = Some(Shell {
-                    folder: PathBuf::from("/"),
-                    input: None,
-                });
-            }
-            prepared
+            )
         }
         "recipe.install" => {
             let mut arguments = system(everyone, &["install", name, "--machine-events"]);
@@ -547,6 +553,7 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
                 Some("build") => arguments.push("--build".to_string()),
                 _ => {}
             }
+            arguments.extend(seen);
             arguments.push("--stop-on-stdin-close".to_string());
             run(call, programs, arguments, title, EventSink::Stderr, true)
         }
@@ -580,7 +587,13 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
         "recipe.source-add" => {
             let mut arguments = vec!["source".to_string(), "add".to_string()];
             match (call.text("address"), call.text("folder")) {
-                (Some(address), None) => arguments.push(address.to_string()),
+                (Some(address), None) => {
+                    arguments.push(address.to_string());
+                    if let Some(branch) = call.text("branch") {
+                        arguments.push("--branch".to_string());
+                        arguments.push(branch.to_string());
+                    }
+                }
                 (None, Some(folder)) => {
                     arguments.push("--path".to_string());
                     arguments.push(folder.to_string());
@@ -628,7 +641,7 @@ fn with_store(mut arguments: Vec<String>, programs: &Programs) -> Vec<String> {
 /// another digest, or is not named.
 fn seen(context: &Context) -> Vec<String> {
     context
-        .digests
+        .approvals
         .iter()
         .flat_map(|(name, digest)| ["--approve".to_string(), format!("{name}={digest}")])
         .collect()
@@ -642,11 +655,6 @@ fn system(everyone: bool, arguments: &[&str]) -> Vec<String> {
     }
     words.extend(arguments.iter().map(|word| (*word).to_string()));
     words
-}
-
-/// One word for `sh`: in single quotes.
-fn sh_quote(word: &str) -> String {
-    format!("'{}'", word.replace('\'', "'\\''"))
 }
 
 fn words(arguments: &[&str]) -> Vec<String> {
@@ -686,6 +694,7 @@ fn run(
         stoppable,
         by: call.by(),
         shell: None,
+        confirmed_by: None,
     })
 }
 

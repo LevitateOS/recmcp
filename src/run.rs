@@ -166,6 +166,7 @@ fn begin(task: &RunTask, root: bool, whose: &Whose, dir: &Path) -> anyhow::Resul
         started: unix_secs(),
         stoppable: task.stoppable,
         by: task.by,
+        confirmed_by: task.confirmed_by.clone(),
     };
     let unnamed = dir.join("run.json.new");
     let mut lock = create_file(&unnamed, mode).context("could not make run.json")?;

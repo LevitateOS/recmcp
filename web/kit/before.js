@@ -103,9 +103,9 @@ export function nothingChanged() {
 }
 
 // A change that did not start, and why.
-export function notStarted(text) {
+export function notStarted(text, title = "Nothing was started") {
   put(
-    panel("Nothing was started", { tone: "wrong" },
+    panel(title, { tone: "wrong" },
       el("p", {}, text),
       el("div", { class: "row" }, button("Close", { onPress: clearNotice }))),
   );

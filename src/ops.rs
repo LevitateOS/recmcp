@@ -198,7 +198,7 @@ pub struct Context {
     /// `--approve NAME=DIGEST`, and Recipe starts nothing when one of them,
     /// or a recipe it needs, has changed or is not named. Empty where nobody
     /// was asked.
-    pub digests: Vec<(String, String)>,
+    pub approvals: Vec<(String, String)>,
 }
 
 impl Context {
@@ -208,7 +208,7 @@ impl Context {
             dev,
             by,
             store: surface.store,
-            digests: Vec::new(),
+            approvals: Vec::new(),
         }
     }
 

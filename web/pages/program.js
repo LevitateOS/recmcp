@@ -338,6 +338,9 @@ export const page = {
       if (needs.memory_mib) rows.push(["Memory", `up to ${bytes(needs.memory_mib * 1048576)}`]);
       if (!says.compactUse) rows.push(["Disk", needs.storage_max_bytes ? `up to ${bytes(needs.storage_max_bytes)} while it builds` : "the standard limit"]);
       if (needs.timeout_secs) rows.push(["Time", `up to ${timeWords(needs.timeout_secs)}`]);
+      if (says.compactUse && recipe && recipe.runs_in) {
+        rows.push(["Runs", recipe.runs_in === "ginux" ? "programs while it installs, in Ginux" : "no program while it installs"]);
+      }
       rows.push(["Your files", says.compactUse ? "none" : "none while it is built"]);
       body.append(facts(rows));
       return body;
@@ -352,7 +355,7 @@ export const page = {
       if (about.after_install === "restart") rows.push(["Afterwards", "The computer must be restarted."]);
       else if (about.after_install === "log-in-again") rows.push(["Afterwards", "You must log in again."]);
       if ((recipe && recipe.deps || []).length) {
-        rows.push(["Needs", `${shownNames(recipe.deps)}, installed with it`]);
+        rows.push(["Needs", `${shownNames(recipe.deps)}, ${says.needed}`]);
       }
       const buildOnly = (recipe && recipe.build_deps || []).filter((each) => !(recipe.deps || []).includes(each));
       if (buildOnly.length) rows.push(["To build it", shownNames(buildOnly)]);
@@ -566,7 +569,9 @@ export const page = {
         [button("Clean up", { off: onDisk() === 0, onPress: () => runCleanup("") })]));
 
       const body = panel("One step at a time", {});
-      body.append(el("p", { class: "dim" }, "Download, Build and Clean up work in your own store: Recipe does not yet do these steps for everyone from here."));
+      if (!places.onePlace) {
+        body.append(el("p", { class: "dim" }, "Download, Build and Clean up work in your own store: Recipe does not yet do these steps for everyone from here."));
+      }
       for (const row of rows) body.append(row);
       const box = el("input", {
         type: "checkbox",
@@ -595,7 +600,7 @@ export const page = {
       const origin = originOf(recipe.source);
       const line = [`Version ${recipe.version} in the recipe`];
       if (recipe.about && recipe.about.category) line.push(categoryTitle(recipe.about.category));
-      if (origin) line.push(`from ${originName(origin)}`);
+      if (origin) line.push(cut(`from ${originName(origin)}${says.originNote(origin)}`, 160));
       const prose = el("div", { style: "flex: 1 1 360px" },
         el("h1", {}, cut(titleOf(recipe), 80)),
         el("p", {}, cut(recipe.description || "", 300)),

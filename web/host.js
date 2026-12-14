@@ -154,8 +154,21 @@ export async function callTool(name, args, options = {}) {
 // These three answer true when the host did it and false when it did not (it
 // refused, kept silent for too long, or has no such thing); they never throw.
 // The fixed sentence of a refusal, into the chat as the person's own message.
-export const sendMessage = (text) =>
-  yes(request("ui/message", { role: "user", content: { type: "text", text: String(text) } }, { timeout: MESSAGE_MS }));
+export async function sendMessage(text) {
+  const block = { type: "text", text: String(text) };
+  // The specification's text shows one block, its types and the official
+  // library want a list. A host that does not know one form has delivered
+  // nothing. One that says no for another reason is not asked twice.
+  for (const content of [[block], block]) {
+    try {
+      const result = await request("ui/message", { role: "user", content }, { timeout: MESSAGE_MS });
+      return !(isObject(result) && result.isError === true);
+    } catch (error) {
+      if (!(error instanceof HostError) || ![-32602, -32603].includes(error.code)) return false;
+    }
+  }
+  return false;
+}
 
 // What the model should know the next time it is asked.
 export const updateContext = (text) =>

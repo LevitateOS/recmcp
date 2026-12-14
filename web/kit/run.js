@@ -47,9 +47,10 @@ export function leave() {
 // the page. `about` is the question's title for a host that cannot ask
 // ("Install python?").
 export async function startRun(op, args, about) {
-  // Clearing up and fetching lists ask nobody (PLAN 3.3); the rest does.
+  // Clearing up and fetching lists ask nobody (PLAN 3.3); the rest does, and so
+  // does clearing up after one program, whose recipe may do something then.
   const hostAsks = says.hostAsks;
-  const asks = hostAsks && !/^recipe\.(cleanup|cleanup-logs|refresh)$/.test(op);
+  const asks = hostAsks && (!/^recipe\.(cleanup|cleanup-logs|refresh)$/.test(op) || Boolean(args && args.name));
   if (asks) waitingForAnswer();
   try {
     const answer = await api.change(op, args);
@@ -71,7 +72,7 @@ export async function startRun(op, args, about) {
     if (failure && (failure.kind === "declined" || failure.kind === "cancelled")) nothingChanged();
     else if (failure && failure.kind === "ask-agent") {
       askTheAgent({ title: about || "Ask the agent", sentence: refusalText(failure), sent: failure.sent === true, send: toAgent });
-    } else notStarted(refusalText(failure));
+    } else notStarted(refusalText(failure), failure && failure.title);
     return false;
   }
 }
@@ -206,7 +207,7 @@ function drawRun(id, { record, several, group }) {
   const tile = el("span", { class: "tile", "aria-hidden": "true" }, letter(words));
   const heading = el(several ? "h2" : "h1", {}, words);
   const command = el("p", { class: "m dim" }, (record && record.command) || "");
-  command.hidden = !(record && record.command);
+  command.hidden = !(record && record.command) || !says.commandInHead;
   const about = runAbout(record);
 
   const stopButton = button("Stop");
@@ -247,6 +248,8 @@ function drawRun(id, { record, several, group }) {
   block.append(result, progressPanel);
 
   const out = el("pre", { class: "code out", tabindex: "0", "aria-label": "Output" });
+  // Where the head has no room for the command, it is the first line here.
+  if (command.hidden && record && record.command) out.append(el("span", { class: "ln dim" }, `$ ${record.command}`));
   const earlier = el("p", { class: "dim" });
   earlier.hidden = true;
   const outHead = el("div", { class: "row" }, el("h2", {}, "Output"), el("span", { class: "sp" }), copyForAgent(() => agentText()));

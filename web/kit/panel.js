@@ -108,13 +108,14 @@ function agentText(error) {
 // The problem panel of a page that failed, with "Try again".
 export function problem(error, again) {
   const kind = error && typeof error === "object" ? error.kind : undefined;
-  const title = TITLES[kind] || "That did not work";
+  const own = error && typeof error === "object" && typeof error.title === "string" ? error.title : "";
+  const title = own || TITLES[kind] || "That did not work";
   const tone = kind === "cancelled" ? "plain" : "wrong";
   const text = textOf(error);
 
   const children = [];
   if (kind !== "cancelled" && text && text !== title) children.push(el("p", {}, text));
-  if (kind === "gone") {
+  if (kind === "gone" && !own) {
     children.push(el("p", { class: "dim" }, "It may be restarting. Wait a moment, then try again."));
   }
   if (kind === "bad-password") {
@@ -140,8 +141,8 @@ export function problem(error, again) {
 
 // "Copy for agent": copies text and does nothing else. The person pastes it
 // into the agent of their own choice; these pages never contact one.
-export function copyForAgent(textOf) {
-  const node = button("Copy for agent");
+export function copyForAgent(textOf, label = "Copy for agent") {
+  const node = button(label);
   let timer = 0;
   node.addEventListener("click", async () => {
     let text = "";
@@ -158,7 +159,7 @@ export function copyForAgent(textOf) {
     }
     clearTimeout(timer);
     timer = setTimeout(() => {
-      if (node.isConnected) node.textContent = "Copy for agent";
+      if (node.isConnected) node.textContent = label;
     }, 2000);
   });
   return node;
@@ -166,9 +167,14 @@ export function copyForAgent(textOf) {
 
 async function copyText(text) {
   if (navigator.clipboard && navigator.clipboard.writeText) {
-    await navigator.clipboard.writeText(text);
-    return;
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Not allowed in this frame: the older way below may be.
+    }
   }
+  const before = document.activeElement;
   const area = el("textarea", { style: "position:fixed;left:-2000px;top:0", "aria-hidden": "true" });
   area.value = text;
   document.body.append(area);
@@ -177,5 +183,7 @@ async function copyText(text) {
     if (!document.execCommand("copy")) throw new Error("copy was refused");
   } finally {
     area.remove();
+    // Selecting took the keyboard's place on the page.
+    if (before && before.focus) before.focus({ preventScroll: true });
   }
 }

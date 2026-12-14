@@ -15,7 +15,8 @@ use crate::account::{euid, user_info};
 use crate::run;
 use crate::wire::{EventSink, Failure, FailureKind, RunTask, Shell};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::fmt;
 use std::fs::File;
@@ -163,7 +164,7 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             }
             Prepared::Run(RunTask {
                 op: "command.run".to_string(),
-                // The input is not kept in the run's record.
+                // The input stood in the question, and is not kept in the record.
                 args: json!({"command": command, "folder": folder}),
                 title: format!("Command: {}", first_line(&command, 60)),
                 command: vec!["/bin/sh".to_string(), "-c".to_string(), command, "sh".to_string()],
@@ -174,6 +175,7 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
                     folder,
                     input: call.text("input").map(str::to_string),
                 }),
+                confirmed_by: None,
             })
         }
         "image.containerfile" => own(Box::new(Containerfile {
@@ -378,6 +380,30 @@ fn account_name() -> String {
         .unwrap_or_else(|| euid().to_string())
 }
 
+/// Whether `path` was given to the container from outside, and is not a folder
+/// of the image: something is mounted there.
+fn mounted(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    text.lines().any(|line| line.split(' ').nth(4).is_some_and(|at| Path::new(at) == path))
+}
+
+/// Whether this account can make a file in `folder`: `yes`, `read-only` when
+/// nobody can, because it is mounted so, or `no`.
+fn write_in(folder: &Path) -> &'static str {
+    let Ok(folder) = CString::new(folder.as_os_str().as_bytes()) else {
+        return "no";
+    };
+    if unsafe { libc::access(folder.as_ptr(), libc::W_OK | libc::X_OK) } == 0 {
+        "yes"
+    } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EROFS) {
+        "read-only"
+    } else {
+        "no"
+    }
+}
+
 fn free_bytes(path: &Path) -> Option<u64> {
     let path = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -398,6 +424,8 @@ impl Own for About {
         let mut folders = Map::new();
         folders.insert("home".to_string(), json!(home));
         if work.is_dir() {
+            folders.insert("work_mounted".to_string(), json!(mounted(&work)));
+            folders.insert("work_write".to_string(), json!(write_in(&work)));
             folders.insert("work".to_string(), json!(work));
         }
         folders.insert(
@@ -631,6 +659,25 @@ fn failure_of(errno: i32, at: &Path) -> Failure {
     Failure::new(FailureKind::Failed, text)
 }
 
+/// Why no file can be made where `at` would be.
+fn no_write(errno: i32, at: &Path) -> Failure {
+    let folder = at.parent().unwrap_or(at).display();
+    let why = match errno {
+        libc::EACCES | libc::EPERM => format!("The account {} may not write in {folder}", account_name()),
+        libc::EROFS => format!("{folder} is read-only here"),
+        _ => return failure_of(errno, at),
+    };
+    let about_work = if at.starts_with("/work") {
+        " `container` with `what` set to `about` says why, and what the person can do about it."
+    } else {
+        ""
+    };
+    Failure::new(
+        FailureKind::Refused,
+        format!("{why}. Nothing was written. Write in {} instead.{about_work}", home_dir().display()),
+    )
+}
+
 fn stat_fd(fd: i32) -> Result<libc::stat, i32> {
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut stat) } == 0 {
@@ -812,6 +859,8 @@ fn list_folder(fd: &OwnedFd, at: &Path) -> Result<Value, Failure> {
         let mut entry = Map::new();
         entry.insert("name".to_string(), json!(shown));
         entry.insert("kind".to_string(), json!(kind_name(stat.st_mode)));
+        // When it last changed, in Unix seconds.
+        entry.insert("mtime".to_string(), json!(stat.st_mtime));
         match stat.st_mode & libc::S_IFMT {
             libc::S_IFREG => {
                 entry.insert("size".to_string(), json!(stat.st_size));
@@ -1050,6 +1099,9 @@ fn stat_at(dir: &OwnedFd, name: &CString) -> Option<libc::stat> {
 /// that no question is asked for a write that would be refused.
 pub fn write_plan(path: &str, expect: Option<&str>) -> Result<WritePlan, Failure> {
     let (dir, name, at) = open_parent(path)?;
+    if unsafe { libc::faccessat(dir.as_raw_fd(), c".".as_ptr(), libc::W_OK | libc::X_OK, 0) } != 0 {
+        return Err(no_write(errno(), &at));
+    }
     let c_name = name_c(&name)?;
     let Some(stat) = stat_at(&dir, &c_name) else {
         return Ok(WritePlan { at, replaces: None });
@@ -1166,7 +1218,7 @@ impl Own for Write {
             )
         };
         if fd < 0 {
-            return Err(failure_of(errno(), &at));
+            return Err(no_write(errno(), &at));
         }
         let mut file = unsafe { File::from_raw_fd(fd) };
         let unlink = |dir: &OwnedFd| unsafe {
@@ -1315,7 +1367,7 @@ impl Own for Containerfile {
             let source = package["source"].as_str().filter(|source| plain_name(source));
             if package["source"].is_null() {
                 unproven.push(format!(
-                    "Recipe does not say which source {name} came from. Its line installs the recipe of that name from the sources the new image has, which may be another one."
+                    "{name} was installed from a folder, which the new image does not have. Its line installs the recipe of that name from the sources of the new image, if one has it, and that may be another one."
                 ));
             }
             programs.push((name.to_string(), version, source.map(str::to_string)));
@@ -1338,11 +1390,35 @@ impl Own for Containerfile {
             },
         };
         let name = container_name();
+        // A source the new image does not have is added there first.
+        let mut adding = Vec::new();
+        if programs.iter().any(|(_, _, source)| source.as_deref().is_some_and(|source| source != "levitate")) {
+            let sources = ctx
+                .run_words(&with_store(vec![self.recipe.display().to_string(), "source".into(), "list".into(), "--json".into()]))
+                .ok()
+                .and_then(|out| serde_json::from_str::<Value>(out.stdout.trim()).ok())
+                .unwrap_or(Value::Null);
+            for wanted in programs.iter().filter_map(|(_, _, source)| source.as_deref()).filter(|source| *source != "levitate").collect::<BTreeSet<_>>() {
+                let found = sources["sources"].as_array().into_iter().flatten().find(|source| source["name"].as_str() == Some(wanted));
+                let one = |key: &str| {
+                    found
+                        .and_then(|source| source[key].as_str())
+                        .filter(|text| !text.starts_with('-') && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"./:_-{}".contains(&byte)))
+                };
+                match (one("files"), one("branch")) {
+                    (Some(files), Some(branch)) => adding.push(format!("RUN recipe source add '{files}' --branch {branch}\n")),
+                    _ => unproven.push(format!(
+                        "The source {wanted} is not in a new image, and this program cannot say how to add it there. Add a line `RUN recipe source add ADDRESS` before the programs from it."
+                    )),
+                }
+            }
+        }
         let mut text = format!(
             "# Made by recmcp from the container {} on {}.\nFROM {from}\nUSER acorn\n# Versions are those of the source on the day of the build, not fixed ones.\n",
             first_line(&name, 60),
             today()
         );
+        text.extend(adding);
         let width = programs.iter().map(|(name, _, _)| name.len()).max().unwrap_or(0);
         for (program, version, source) in &programs {
             let target = match source {
@@ -1401,68 +1477,10 @@ fn today() -> String {
     format!("{day} {} {year}", MONTHS[(month - 1) as usize])
 }
 
-// ------------------------------------------------------------------- SHA-256
-
-const K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
-
 /// The SHA-256 of some bytes, as 64 lowercase hexadecimal digits.
 pub fn sha256_hex(data: &[u8]) -> String {
-    let mut state: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let mut padded = data.to_vec();
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
-    for block in padded.chunks(64) {
-        let mut w = [0u32; 64];
-        for (index, word) in block.chunks(4).enumerate() {
-            w[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-        for index in 16..64 {
-            let s0 = w[index - 15].rotate_right(7) ^ w[index - 15].rotate_right(18) ^ (w[index - 15] >> 3);
-            let s1 = w[index - 2].rotate_right(17) ^ w[index - 2].rotate_right(19) ^ (w[index - 2] >> 10);
-            w[index] = w[index - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[index - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
-        for index in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let choice = (e & f) ^ (!e & g);
-            let one = h
-                .wrapping_add(s1)
-                .wrapping_add(choice)
-                .wrapping_add(K[index])
-                .wrapping_add(w[index]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let majority = (a & b) ^ (a & c) ^ (b & c);
-            let two = s0.wrapping_add(majority);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(one);
-            d = c;
-            c = b;
-            b = a;
-            a = one.wrapping_add(two);
-        }
-        for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-            *slot = slot.wrapping_add(value);
-        }
-    }
-    state.iter().map(|word| format!("{word:08x}")).collect()
+    Sha256::digest(data)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
-

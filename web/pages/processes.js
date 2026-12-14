@@ -7,13 +7,13 @@ import { el } from "../kit/dom.js";
 import { flash, readAgain } from "../kit/frame.js";
 import { button, stack } from "../kit/panel.js";
 import { notice } from "../kit/before.js";
-import { counted, cut, quiet, refusalText } from "../kit/words.js";
+import { counted, cut, quiet, refusalText, unqualified } from "../kit/words.js";
 
 // A run the agent or a page started: its title is the command it runs.
 function runLine(entry) {
   const who = entry.by === "agent" ? "asked by the agent" : entry.by === "page" ? "started from a page" : "";
   return el("div", { class: "r pr" },
-    el("div", { style: "overflow-wrap:anywhere" }, el("strong", { class: "m" }, cut(entry.title || entry.run, 200)),
+    el("div", { style: "overflow-wrap:anywhere" }, el("strong", { class: "m" }, cut((String(entry.title || "").startsWith("Command:") ? entry.title : unqualified(entry.title)) || entry.run, 200)),
       el("small", {}, `run ${cut(entry.run, 40)}${who ? `, ${who}` : ""}`)),
     el("span", { class: "dim hp" }, ""),
     el("span", { class: "dim hp" }, ""),

@@ -19,6 +19,9 @@ let from = 1;
 let started = null;
 let said = "";
 
+// A small text file is not "1 KiB".
+const sizeOf = (size) => (Number(size) < 1024 ? `${Number(size) || 0} B` : bytes(size));
+
 const join = (base, name) => `${base.replace(/\/+$/, "")}/${name}`;
 const parentOf = (path) => {
   const up = path.replace(/\/+$/, "").replace(/\/[^/]*$/, "");
@@ -122,7 +125,7 @@ export const page = {
       const small = entry.leads_to ? el("small", {}, `leads to ${cut(entry.leads_to, 120)}`) : null;
       rows.append(el("div", { class: "r fl" },
         el("div", { style: "overflow-wrap:anywhere" }, first, small),
-        el("span", { class: "dim" }, dir || entry.size === undefined ? "" : bytes(entry.size)),
+        el("span", { class: "dim" }, dir || entry.size === undefined ? "" : sizeOf(entry.size)),
         el("span", { class: "dim end" }, stamp(entry.mtime))));
     }
     if (data.listing.more) {
@@ -171,7 +174,7 @@ export const page = {
       } else if (data.file) {
         side.append(panel("This is not a text file", {}, el("p", {}, cut(data.file.binary ? `It holds more than text (${bytes(data.file.size)}), so it is not shown here.` : data.file.leads_to ? `It is a link that leads to ${data.file.leads_to}.` : data.file.what || "It is something else, so it is not shown here.", 300))));
       }
-      root.append(el("div", { class: "wide", style: "grid-template-columns:minmax(0,1fr) minmax(0,1.3fr)" }, rows, side));
+      root.append(el("div", { class: "wide files" }, rows, side));
     }
     root.append(el("p", { class: "dim" }, `To look at, not to change.${folder.startsWith("/work")
       ? " /work is a folder of your computer, because the container was started with it." : ""}`));

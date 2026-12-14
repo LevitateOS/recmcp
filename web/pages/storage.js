@@ -149,6 +149,8 @@ export const page = {
       // Each program of a kind that is removed one at a time.
       if (["downloaded", "built", "kept", "unfinished"].includes(name)) {
         for (const program of programs) {
+          // What a run of this moment is working in has no program's name yet.
+          if (String(program.name).startsWith(".")) continue;
           const what = name === "downloaded" ? { name: named(program.name), what: "downloads" }
             : name === "kept" ? { name: named(program.name) }
             : { name: named(program.name), what: "build" };

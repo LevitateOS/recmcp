@@ -1,18 +1,110 @@
 # recmcp
 
-Software for a person, installed and run by an agent in a chat: a server that
-speaks MCP on standard input and output, and the library under it. `recmcp` is
-the program in a container. Another program may build on the library with
-operations and pages of its own; the library knows nothing about them.
+Software for a person, installed and run by an agent in a chat. recmcp is a
+server that speaks [MCP](https://modelcontextprotocol.io) on standard input and
+output, the pages it shows in the chat, and the library under both. `recmcp` is
+the program in the AcornOCI container. Another program may build on the library
+with operations and pages of its own; the library knows nothing about them.
 
-The tools (`tools.rs`, 18 of them) and the container's own operations
-(`ops/container.rs`: about, processes, files, commands, Containerfile) are
-built. Each tool answers in words first and then as JSON, at most 12 KB; what a
-stranger wrote stands between marked lines. A question is built from checked
-facts only (`recipe info --json`), in the same words for the same state, so a
-second call after the host's answer asks and binds the same thing. `recipe
-install` is called with one `--approve NAME=DIGEST` for every recipe that would
-run, the ones that come along included.
+Recipe does all the work on software, and recmcp decides nothing about it. What
+recmcp adds is the question to the person before something changes, the runs that
+outlive a connection, and the words for an agent.
+
+## What an agent can do
+
+18 tools, in `src/tools.rs`. Each answers in words first and then as JSON, at
+most 12 KB.
+
+| Tools | What they do |
+| --- | --- |
+| `find_recipes`, `read_recipe`, `installed` | what there is, what a recipe may use, what is installed and what has an update |
+| `install`, `update`, `remove`, `change_sources`, `clean_up` | changes, carried out by `recipe` |
+| `run_command`, `read_file`, `write_file`, `container` | work in the container as its ordinary account |
+| `run_status`, `stop_run` | follow a run, or stop it |
+| `containerfile` | the text of a Containerfile with the same programs; it builds nothing |
+| `show` | opens a page for the person |
+| `page_read`, `page_change` | for the pages only |
+
+Both generations of the protocol work: 2026-07-28, where every request stands
+alone, and 2025-11-25 and 2025-06-18, which begin with `initialize`.
+
+## The question
+
+`src/ask.rs` decides which changes need a yes, and it is the only place that can
+allow one. Nothing needs a yes to read, to stop a run, to fetch a source's list
+again, or to delete downloads, build material and logs. Everything else does,
+and so does `clean_up` with a `name`, because the cleanup of that recipe runs
+then.
+
+- A question is made of checked facts (`recipe info --json`): every program with
+  its version and its source, every other recipe that runs because it is needed,
+  the limit of the download, the hosts, whether programs start while it
+  installs, what is new compared with the installed version, and the command.
+  Characters nobody can see are spelled out. A question over about 2 KB is refused.
+- Only the choice that says yes is a yes. A no, silence for ten minutes and an
+  answer that cannot be read are a no.
+- A yes is for one call, once. `recipe` gets `--approve NAME=DIGEST` for every
+  recipe that would run, so a recipe that changed after the question starts
+  nothing.
+- For `run_command` and `write_file` the person can allow every call for one
+  hour. The agent then gets a pass, which is good for these two and ends with
+  the process.
+- Where the host cannot show a question, its own approval is the only check for
+  the agent's tools, and the answer says so. With `--strict` they are refused
+  there. A page changes nothing there: it gives the agent a sentence instead.
+
+What a stranger wrote (descriptions, file contents, output) stands between
+marked lines that say where it is from. A command that the person allowed can do
+all that the account can, and reach the network: the question says that too.
+
+## Running it
+
+```
+recmcp [--strict] [--pass-env NAME]...
+```
+
+Started as root in the container, it becomes the account `acorn` before it reads
+a request. Of its environment it passes on the proxies and what `--pass-env` names.
+
+In a container made with `--cap-drop=ALL` it cannot become that account: start it
+there with `exec -i -u acorn`. A folder of yours at `/work` can be written with
+Podman without root when the container was made with
+`--userns=keep-id:uid=1000,gid=1000`; without that it can only be read, and the
+tools say so.
+
+Outside a container, `--dev` stays the account it was started as, and takes
+another `recipe` from `RECMCP_RECIPE` and another store from
+`RECMCP_RECIPE_STORE`:
+
+```
+HOME=/tmp/try RECMCP_RECIPE=target/release/recipe target/release/recmcp --dev
+```
+
+A static program for the container, on a computer without a musl compiler:
+
+```
+CC_x86_64_unknown_linux_musl=gcc cargo build --release -p recmcp --target x86_64-unknown-linux-musl
+```
+
+## Runs
+
+Each change and each command is a run. `recmcp run` reads one task on standard
+input, makes its folder, says its number and detaches, so a run goes on when the
+host or the server has ended. Its folder is under `~/.local/state/recmcp/runs/`,
+root's under `/var/lib/recmcp-runs/`; `src/run.rs` says what is in it. There is
+one list of runs, whichever program started them.
+
+## Pages
+
+`web/` holds plain ES modules, without a framework. `src/web.rs` joins them into
+one document, `ui://recmcp/app`, which a host shows in a sandbox: it reaches
+nothing but the host, and the host calls the tools for it. `recmcp view` prints
+it.
+
+`web::SHARED` is the same in every program that has these pages. Those files
+reach what is different through three modules each program brings itself, with
+the same exports: `api.js`, `kit/frame.js` and `kit/shell.js`. A program with
+runs it draws itself says so with `drawOwn` of `kit/run.js`.
 
 ## What programs and modules share
 
@@ -22,9 +114,9 @@ run, the ones that come along included.
 | `ops::Op` | one operation: name, arguments with their checks, whose rights it needs, the form of its answer, whether it changes something, and `build`, which makes its command |
 | `ops::Kind::Other` | an argument only one set knows: the set brings the check |
 | `ops::Own` | an answer a program makes itself, where no one command gives it |
-| `ops::Context` | what is known beside the ask: the program, `--dev`, who asks, the store, and the recipes the person was asked about with their `approval` (the digest `--approve NAME=DIGEST` takes) |
+| `ops::Context` | what is known beside the ask: the program, `--dev`, who asks, the store, and the `approvals` of the recipes the person was asked about |
 | `wire::Failure` | why something did not happen: `kind`, the command's own words, the command and its exit code |
-| `wire::RunTask`, `RunRecord`, `OutputLine`, `RunEnd` | a run: its task and its files |
+| `wire::RunTask`, `RunRecord`, `OutputLine`, `RunEnd` | a run: its task and its files. `confirmed_by` is `person` or `host` |
 | `run::Look` | one look at a run: the run, its new lines, the number to ask for next |
 | `wire::By` | who asked for a run: `agent`, `page` or `browser` |
 | `tools::Tool`, `Caller`, `Side`, `Reply` | a tool, who calls it, and its answer in words and as JSON |
@@ -43,27 +135,6 @@ match allowed.carry_out()? {
 ```
 
 Only `ask.rs` can make an `Allowed`, and `run::start` takes nothing else.
-
-## Runs
-
-`recmcp run` reads one task on standard input, makes its folder, says its number
-and detaches. A run goes on when the program that started it has ended. Its
-folder is under `~/.local/state/recmcp/runs/`, root's under
-`/var/lib/recmcp-runs/`; `src/run.rs` says what is in it. There is one list of
-runs, whichever program started them.
-
-## Pages
-
-`web/` holds plain ES modules, without a framework. `web::SHARED` is the same in
-every program. Those files reach what is different through three modules each
-program brings itself, with the same exports: `api.js`, `kit/frame.js` and
-`kit/shell.js`. A program with runs it draws itself says so with `drawOwn` of
-`kit/run.js`.
-
-## Trying it
-
-`--dev` takes another `recipe` from `RECMCP_RECIPE` and another store from
-`RECMCP_RECIPE_STORE`, and stays the account it was started as.
 
 ## Licence
 

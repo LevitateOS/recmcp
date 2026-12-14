@@ -408,6 +408,8 @@ export const page = {
             about = places.baseAbout;
           } else {
             about = recipe ? `${cut(recipe.description || "", 300)}` : "Its recipe is gone: no recipe for it is in the collection or the sources any more.";
+            // A description has no full stop of its own.
+            if (about && !/[.!?…]$/.test(about)) about += ".";
             if (places.onePlace) about += "";
             else if (place === "me") about += " It is in your own store: only you have it.";
             else about += places.about(place);

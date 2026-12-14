@@ -2,15 +2,16 @@
 // it, and what it leaves out. recmcp writes the text; the engine is the
 // person's.
 
-import { ask, change, hello } from "../api.js";
+import { ask, hello } from "../api.js";
 import { el } from "../kit/dom.js";
 import { go } from "../kit/frame.js";
 import { button, copyForAgent, head, panel, stack } from "../kit/panel.js";
 import { notice } from "../kit/before.js";
-import { cut, quiet, refusalText } from "../kit/words.js";
+import { toAgent } from "../kit/shell.js";
+import { cut, quiet } from "../kit/words.js";
 
-let wrote = "";
-let problem = "";
+// What became of the sentence for the agent: "", "taken" or "refused".
+let said = "";
 
 // A comment is dim; everything else is as written.
 function codeLine(text) {
@@ -38,28 +39,27 @@ export const page = {
 
     const code = el("pre", { class: "code", tabindex: "0", "aria-label": "Containerfile" },
       ...text.split("\n").filter((line, index, all) => line !== "" || index < all.length - 1).map((line) => codeLine(cut(line, 300))));
-    const row = el("div", { class: "row" }, copyForAgent(() => text));
-    row.firstChild.textContent = "Copy";
-    row.firstChild.className = "b p";
+    const row = el("div", { class: "row" }, copyForAgent(() => text, "Copy"));
+    row.firstChild.classList.add("p");
+    // A page may not write files. The agent may, and the person is asked then.
+    const sentence = `Write the Containerfile to /work/Containerfile in ${data.container || "this container"}.`;
     if (data.work) {
       row.append(button("Write to /work/Containerfile", {
         onPress: async () => {
-          wrote = "";
-          problem = "";
-          try {
-            // The host asks the person before the file is written.
-            await change("files.write", { path: "/work/Containerfile", text });
-            wrote = "It is written to /work/Containerfile.";
-          } catch (error) {
-            problem = refusalText(error);
-          }
+          said = (await toAgent(sentence)) ? "taken" : "refused";
           go("/image");
         },
       }));
     }
     const first = panel("Containerfile", {}, code, row);
-    if (wrote) first.append(el("p", { role: "status" }, wrote));
-    if (problem) first.append(el("p", { class: "warn", role: "status" }, cut(problem, 300)));
+    if (said === "taken") {
+      first.append(el("p", { role: "status" }, "It is in the chat. The agent writes the file, and you are asked first."));
+    } else if (said === "refused") {
+      first.append(
+        el("p", { role: "status" }, "Your chat window did not take it. Copy this and paste it into the chat:"),
+        el("pre", { class: "code", tabindex: "0" }, el("span", { class: "ln" }, sentence)),
+        el("div", { class: "row" }, copyForAgent(() => sentence)));
+    }
     root.append(first);
 
     if (file.build_command) {
@@ -79,7 +79,6 @@ export const page = {
 
   leave() {},
   forget() {
-    wrote = "";
-    problem = "";
+    said = "";
   },
 };

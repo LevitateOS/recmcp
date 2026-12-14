@@ -87,6 +87,8 @@ type Out = Result<Reply, Stop>;
 const TEXT_MAX: usize = 12_000;
 /// What a run's lines may take of an answer.
 const LINES_MAX: usize = 6_000;
+/// What one line of a run may take of it.
+const LINE_SHOWN: usize = 400;
 /// How long a question may be, with a margin under the 2 KB `ask.rs` allows.
 const QUESTION_MAX: usize = 1_900;
 /// How many recipes `find_recipes` gives at a time.
@@ -144,7 +146,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "find_recipes",
         title: "Find programs",
-        description: "Searches the recipes that can run in this container, 20 at a time, by words and category. Without words it lists them all in order. `all` also lists those that cannot run here, with the reason. Continue with `after` set to the last name you got.",
+        description: "Searches the recipes that can be installed in this container, 20 at a time, by words and category. Without words it lists them all in order. `all` also lists those that cannot, with the reason. Continue with `after` set to the last name you got.",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -157,7 +159,7 @@ pub static TOOLS: &[Tool] = &[
                 json!({
                     "words": text_schema("Words to look for in the name, the description and the commands. Every word must be there."),
                     "category": text_schema("Only this category."),
-                    "all": {"type": "boolean", "description": "Also the recipes that cannot run here, with Recipe's reason."},
+                    "all": {"type": "boolean", "description": "Also the recipes that cannot be installed here, with the reason."},
                     "after": text_schema("Continue after this recipe name.")
                 }),
                 &[],
@@ -373,6 +375,7 @@ pub static TOOLS: &[Tool] = &[
                 json!({
                     "action": {"type": "string", "enum": ["add", "remove", "refresh"]},
                     "address": text_schema("For `add`: a repository on github.com or gitlab.com, or the address its files are fetched from."),
+                    "branch": text_schema("For `add` with an `address`: the branch its list of recipes is on. Without it: main."),
                     "folder": text_schema("For `add`: a folder of recipes on this computer, as an absolute path."),
                     "name": text_schema("For `remove`: the source. For `refresh`: only this source.")
                 }),
@@ -385,7 +388,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "clean_up",
         title: "Clean up",
-        description: "Deletes downloads, build leftovers or old logs. Recipe fetches or makes the first two again when they are needed. `name` limits it to one program.",
+        description: "Deletes downloads, build leftovers or old logs. Recipe fetches or makes the first two again when they are needed. `name` limits it to one program, and then the person is asked, because the cleanup of the recipe itself runs too.",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -408,7 +411,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "run_command",
         title: "Run a command",
-        description: "Runs a command line (`sh -c`) as the container's ordinary account, in `folder` (/work if it exists, else the home). The person is asked for every command, or once for all commands for one hour: then you get a `pass`, which you send with your next commands and files. Waits up to `wait_secs` (default 20) and then goes on as a run.",
+        description: "Runs a command line (`sh -c`) as the container's ordinary account, in `folder` (/work if it exists, else the home). The person sees the whole command and its `input`, and is asked for every one, or once for all commands for one hour: then you get a `pass`, which you send with your next commands and files. Waits up to `wait_secs` (default 20) and then goes on as a run.",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -774,9 +777,8 @@ struct Facts {
     name: String,
     version: String,
     source: String,
-    /// `folder`, `remote` or ``.
-    source_kind: String,
-    source_path: String,
+    /// The source in words for a person: LevitateOS's, or that it is not.
+    from: String,
     approval: String,
     sha256: String,
     /// `deps` and `build_deps`, as names.
@@ -786,9 +788,12 @@ struct Facts {
     memory_mib: Option<u64>,
     timeout_secs: Option<u64>,
     in_ginux: bool,
-    runs_here: bool,
+    /// The programs it starts may reach any address, as Recipe says.
+    any_address: bool,
     /// Why not, in Recipe's words, when it cannot run here or for this account.
     why_not: Option<String>,
+    /// See [`system_part`].
+    system_part: bool,
     programs: Vec<String>,
     keeps: Vec<String>,
     details: String,
@@ -803,6 +808,8 @@ struct Facts {
 struct World {
     entries: Vec<Value>,
     sources: Vec<Value>,
+    /// Recipe files that Recipe could not read, as `path` and `problem`.
+    problems: Vec<Value>,
 }
 
 fn world(caller: &Caller) -> Result<World, Stop> {
@@ -810,6 +817,7 @@ fn world(caller: &Caller) -> Result<World, Stop> {
     Ok(World {
         entries: list["recipes"].as_array().cloned().unwrap_or_default(),
         sources: list["sources"].as_array().cloned().unwrap_or_default(),
+        problems: list["problems"].as_array().cloned().unwrap_or_default(),
     })
 }
 
@@ -828,6 +836,11 @@ impl World {
             .filter(|entry| source.is_none_or(|source| entry["source"].as_str() == Some(source)))
             .collect();
         match found.as_slice() {
+            [] if self.problem_of(name).is_some() => {
+                let mut text = format!("There is a recipe file for `{}`, and Recipe cannot read it.\n", word(name, 80));
+                text.push_str(&clean::quoted("Recipe", &self.problem_of(name).unwrap_or_default(), 1_000));
+                Err(refused(text))
+            }
             [] => Err(refused(format!(
                 "There is no recipe called `{}`. `find_recipes` searches by words.",
                 word(wanted, 80)
@@ -851,12 +864,20 @@ impl World {
         }
     }
 
-    fn source_kind(&self, name: &str) -> (String, String) {
+    /// Why the recipe file of this name cannot be read, where there is one.
+    fn problem_of(&self, name: &str) -> Option<String> {
+        let file = format!("/{name}.rhai");
+        self.problems
+            .iter()
+            .find(|problem| text_of(problem, "path").ends_with(&file))
+            .map(|problem| format!("{}: {}", text_of(problem, "path"), text_of(problem, "problem")))
+    }
+
+    fn source(&self, name: &str) -> &Value {
         self.sources
             .iter()
             .find(|source| source["name"].as_str() == Some(name))
-            .map(|source| (text_of(source, "kind"), text_of(source, "path")))
-            .unwrap_or_default()
+            .unwrap_or(&Value::Null)
     }
 
     fn installed(&self) -> BTreeMap<String, String> {
@@ -873,32 +894,50 @@ impl World {
     }
 }
 
+/// Why a recipe of the list cannot run here or for this account, in Recipe's
+/// words.
+fn why_not(entry: &Value) -> Option<String> {
+    let reason = match (entry["account_reason"].as_str(), entry["runs_here"].as_bool()) {
+        (Some(reason), _) => reason,
+        (None, Some(true)) => return None,
+        _ => entry["not_runnable_reason"].as_str().unwrap_or("it says that it cannot"),
+    };
+    Some(reason.lines().next().unwrap_or(reason).to_string())
+}
+
+/// Whether a recipe has results and none of them is a package. Recipe puts
+/// only a package in place for one account, so such a recipe, made for the
+/// system or for other recipes, would run, say that it is done, and leave
+/// nothing. One that another recipe needs is fine.
+fn system_part(entry: &Value) -> bool {
+    entry["needs"]["outputs"]
+        .as_object()
+        .is_some_and(|outputs| !outputs.is_empty() && !outputs.contains_key("package"))
+}
+
+const SYSTEM_PART: &str = "it is made for a whole system or for other recipes, and puts no program in place for this account";
+
+/// Whether `install` can give this account the program.
+fn can_have(entry: &Value) -> bool {
+    why_not(entry).is_none() && !system_part(entry)
+}
+
 /// Everything Recipe says about one recipe, which an approval is made from.
 fn facts_of(caller: &Caller, world: &World, entry: &Value) -> Result<Facts, Stop> {
     let name = text_of(entry, "name");
     let source = text_of(entry, "source");
     let qualified = if source.is_empty() { name.clone() } else { format!("{source}:{name}") };
-    let info = match read(caller, "recipe.info", json!({"name": qualified})) {
-        Ok(info) => info,
-        Err(Stop::Failed(_)) if qualified != name => read(caller, "recipe.info", json!({"name": name}))?,
-        Err(other) => return Err(other),
-    };
+    let info = read(caller, "recipe.info", json!({"name": qualified}))?;
     let about = &info["about"];
     let needs = &info["needs"];
-    let (source_kind, source_path) = world.source_kind(&source);
+    let from = source_words(world.source(&source));
     let mut deps = texts_of(&info, "deps");
     deps.extend(texts_of(&info, "build_deps"));
-    let why_not = info["account_reason"]
-        .as_str()
-        .or_else(|| info["not_runnable_reason"].as_str())
-        .filter(|_| info["account_reason"].is_string() || info["runs_here"].as_bool() == Some(false))
-        .map(|reason| reason.lines().next().unwrap_or(reason).to_string());
     Ok(Facts {
         name: text_of(&info, "name"),
         version: text_of(&info, "version"),
         source,
-        source_kind,
-        source_path,
+        from,
         approval: text_of(&info, "approval"),
         sha256: text_of(&info, "sha256"),
         needs: deps,
@@ -907,8 +946,9 @@ fn facts_of(caller: &Caller, world: &World, entry: &Value) -> Result<Facts, Stop
         memory_mib: needs["memory_mib"].as_u64(),
         timeout_secs: needs["timeout_secs"].as_u64(),
         in_ginux: info["runs_in"].as_str() == Some("ginux"),
-        runs_here: info["runs_here"].as_bool().unwrap_or(false),
-        why_not,
+        any_address: info["network_note"].is_string(),
+        why_not: why_not(&info),
+        system_part: system_part(&info),
         programs: texts_of(&about["adds"], "programs"),
         keeps: texts_of(about, "keeps"),
         details: text_of(about, "details"),
@@ -920,14 +960,20 @@ fn facts_of(caller: &Caller, world: &World, entry: &Value) -> Result<Facts, Stop
     })
 }
 
+/// A name that was asked for, and the source it is looked for in first when it
+/// names none.
+type Wanted = (String, Option<String>);
+
 /// The named recipes and everything they need, each read once: the named ones
-/// first in the order given, then what they need. The approvals cover all of
-/// them, because Recipe asks for every recipe that would run.
-fn gather(caller: &Caller, world: &World, wanted: &[String]) -> Result<Vec<Facts>, Stop> {
+/// first in the order given, and how many those are; then what they need. The
+/// approvals cover all of them, because Recipe asks for every recipe that
+/// would run.
+fn gather(caller: &Caller, world: &World, wanted: &[Wanted]) -> Result<(Vec<Facts>, usize), Stop> {
     let mut found: Vec<Facts> = Vec::new();
+    let mut named = 0;
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut queue: VecDeque<(String, Option<String>)> = wanted.iter().map(|name| (name.clone(), None)).collect();
-    while let Some((wanted, prefer)) = queue.pop_front() {
+    let mut queue: VecDeque<(Wanted, bool)> = wanted.iter().map(|one| (one.clone(), true)).collect();
+    while let Some(((wanted, prefer), is_named)) = queue.pop_front() {
         let entry = world.pick(&wanted, prefer.as_deref())?;
         let key = (text_of(entry, "source"), text_of(entry, "name"));
         if !seen.insert(key) {
@@ -938,64 +984,126 @@ fn gather(caller: &Caller, world: &World, wanted: &[String]) -> Result<Vec<Facts
         }
         let facts = facts_of(caller, world, entry)?;
         for need in &facts.needs {
-            queue.push_back((need.clone(), Some(facts.source.clone())));
+            queue.push_back(((need.clone(), Some(facts.source.clone())), false));
         }
+        named += usize::from(is_named);
         found.push(facts);
     }
-    Ok(found)
+    Ok((found, named))
 }
 
 /// Refuse what cannot run here, with Recipe's own reason.
 fn runnable(facts: &[Facts], named: usize) -> Result<(), Stop> {
     for (index, each) in facts.iter().enumerate() {
-        let installed = each.installed_version.is_some();
-        if (index < named || !installed) && (!each.runs_here || each.why_not.is_some()) {
-            let why = each
-                .why_not
-                .clone()
-                .unwrap_or_else(|| "Recipe says it cannot run here.".to_string());
-            let who = if index < named {
-                format!("`{}`", word(&each.name, 80))
-            } else {
-                format!("`{}`, which the programs you asked for need,", word(&each.name, 80))
-            };
+        if index < named && each.why_not.is_none() && each.system_part {
             return Err(refused(format!(
-                "Nothing was changed. {who} cannot run in this container. Recipe says: {}. `find_recipes` lists what can.",
-                word(&why, 300).trim_end_matches('.')
+                "Nothing was changed. `{}` cannot be installed here: {SYSTEM_PART}. `find_recipes` lists what can.",
+                word(&each.name, 80)
             )));
         }
+        let Some(why) = &each.why_not else {
+            continue;
+        };
+        let why = format!("Recipe says: {}", sentence(why, 300));
+        let who = if index < named {
+            format!("`{}`", word(&each.name, 80))
+        } else {
+            format!("`{}`, which the programs you asked for need,", word(&each.name, 80))
+        };
+        return Err(refused(format!(
+            "Nothing was changed. {who} cannot run in this container. {why} `find_recipes` lists what can."
+        )));
     }
     Ok(())
 }
 
-fn source_words(each: &Facts) -> String {
-    if each.source == "levitate" {
-        "LevitateOS's source".to_string()
-    } else if each.source_kind == "folder" {
-        format!(
-            "the folder {} (not from LevitateOS)",
-            word(&each.source_path, 120)
-        )
-    } else if each.source.is_empty() {
-        "a recipe file on this computer (not from LevitateOS)".to_string()
+/// Where LevitateOS's recipes are. A source is LevitateOS's when its files come
+/// from there, whatever it is called: a folder and a stranger's source can be
+/// called `levitate` too.
+const LEVITATE: (&str, &str) = (
+    "https://raw.githubusercontent.com/LevitateOS/recipes/{rev}/{path}",
+    "master",
+);
+
+fn is_levitate(source: &Value) -> bool {
+    (source["files"].as_str(), source["branch"].as_str()) == (Some(LEVITATE.0), Some(LEVITATE.1))
+}
+
+/// A source as a question says it: whether it is LevitateOS's, first.
+fn source_words(source: &Value) -> String {
+    if is_levitate(source) {
+        return "from LevitateOS's source".to_string();
+    }
+    let name = plain_word(&text_of(source, "name"), 60);
+    match (source["files"].as_str(), source["path"].as_str()) {
+        (Some(files), _) => format!("not from LevitateOS, but from the source {name} at {}", clean::visible(files)),
+        (None, Some(path)) => format!("not from LevitateOS, but from the folder {}", clean::visible(path)),
+        (None, None) if name.is_empty() => "not from LevitateOS, but from a recipe file on this computer".to_string(),
+        (None, None) => format!("not from LevitateOS, but from {name}"),
+    }
+}
+
+/// A stranger's version, host or name for a question. Nothing that could be
+/// read as a sentence of ours fits through: no blank, no comma, no bracket.
+fn plain_word(text: &str, most: usize) -> String {
+    text.chars()
+        .take(most)
+        .map(|c| if c.is_ascii_alphanumeric() || "._+~:@/-*[]".contains(c) { c } else { '?' })
+        .collect()
+}
+
+/// Somebody else's sentence, with one full stop at its end.
+fn sentence(text: &str, most: usize) -> String {
+    format!("{}.", word(text, most).trim_end_matches(['.', ' ']))
+}
+
+/// Text that is not ours in a question: as it is when it is one line, and with
+/// a mark before each line when there are more, so that a line of it cannot
+/// pass for the question's own.
+fn marked(text: &str) -> String {
+    if text.contains('\n') {
+        text.lines().map(|line| format!("| {line}")).collect::<Vec<_>>().join("\n")
     } else {
-        format!("the source {} (not LevitateOS's)", word(&each.source, 60))
+        text.to_string()
     }
 }
 
 /// `host:443` is `host`; another port stays.
 fn host_words(host: &str) -> String {
-    word(host.strip_suffix(":443").unwrap_or(host), 80)
+    plain_word(host.strip_suffix(":443").unwrap_or(host), 260)
 }
 
 fn change_words(change: &Value) -> String {
-    let field = word(&text_of(change, "field"), 40);
-    let before = word(&text_of(change, "before"), 80);
-    let after = word(&text_of(change, "after"), 80);
+    let field = plain_word(&text_of(change, "field"), 40);
+    // Lists of hosts, inputs and outputs, and amounts with their unit.
+    let list = |key: &str| {
+        text_of(change, key)
+            .split(", ")
+            .map(|one| one.split(' ').map(host_words).collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+    };
+    let (before, after) = (list("before"), list("after"));
+    let only = |one: &[String], other: &[String]| -> String {
+        join_and(&one.iter().filter(|each| !other.contains(each)).cloned().collect::<Vec<_>>())
+    };
+    let name = match field.as_str() {
+        "network" => "the hosts it reaches",
+        "network_max_bytes" => "the size of its download",
+        "memory_mib" => "its memory",
+        "timeout_secs" => "its time",
+        "storage_max_bytes" => "its space while it installs",
+        "storage_max_objects" => "its number of files while it installs",
+        other => other,
+    };
+    let amount = |text: &str| match text.split_once(' ') {
+        Some((number, "bytes")) => number.parse().map_or(text.to_string(), bytes_words),
+        Some((number, "s")) => number.parse().map_or(text.to_string(), seconds_words),
+        _ => text.to_string(),
+    };
     match change["kind"].as_str() {
-        Some("added") => format!("{field}: now also {}", host_words(&after)),
-        Some("removed") => format!("{field}: no longer {}", host_words(&before)),
-        _ => format!("{field}: {before} became {after}"),
+        Some("added") => format!("{name}: now also {}", only(&after, &before)),
+        Some("removed") => format!("{name}: no longer {}", only(&before, &after)),
+        _ => format!("{name}: {} became {}", amount(&before.join(", ")), amount(&after.join(", "))),
     }
 }
 
@@ -1043,9 +1151,9 @@ impl Verb {
 }
 
 fn fit(text: String) -> Result<String, Stop> {
-    if text.len() > QUESTION_MAX {
+    if clean::visible(&text).len() > QUESTION_MAX {
         return Err(refused(
-            "Nothing was changed. The question for this would be longer than the 2 KB a question may be. Ask for fewer programs at once.",
+            "Nothing was changed. The question for this would be longer than the 2 KB a person can check before saying yes. Ask for fewer programs at once, or run a file instead of a long command. What cannot be asked for in less, the person can do in a terminal of this container.",
         ));
     }
     Ok(text)
@@ -1068,89 +1176,89 @@ fn approvals_of(facts: &[Facts]) -> Vec<(String, String)> {
     approvals.into_iter().collect()
 }
 
+/// What each update of the installed programs newly asks for, by name: None
+/// where Recipe does not know what the installed version asked for.
+type New = BTreeMap<String, Option<Vec<String>>>;
+
+fn new_in(updates: &Value) -> New {
+    updates["updates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|update| {
+            let list = update["changes"].as_array().map(|list| list.iter().map(change_words).collect());
+            (text_of(update, "name"), list)
+        })
+        .collect()
+}
+
 /// The question of an install, update, download or build, from the facts of
-/// every recipe that would run. `changes` is what each update newly asks for.
-fn fetch_question(
-    verb: Verb,
-    facts: &[Facts],
-    named: usize,
-    from: &BTreeMap<String, String>,
-    changes: &BTreeMap<String, Vec<String>>,
-    command: &str,
-) -> Result<Question, Stop> {
+/// every recipe that would run. `new` is what each newer recipe newly asks for.
+fn fetch_question(verb: Verb, facts: &[Facts], named: usize, new: &New, command: &str) -> Result<Question, Stop> {
     let mut text = format!("{} in the container {}:\n", verb.word(), mcp::system());
     for each in &facts[..named] {
-        let version = word(&each.version, 40);
-        let name = word(&each.name, 80);
-        let line = match from.get(&each.name) {
-            Some(old) if verb == Verb::Update => {
-                format!("{name} {} to {version}, from {}", word(old, 40), source_words(each))
-            }
-            _ => format!("{name} {version}, from {}", source_words(each)),
+        let version = plain_word(&each.version, 60);
+        let versions = match &each.installed_version {
+            Some(old) if *old != each.version => format!("{} to {version}", plain_word(old, 60)),
+            _ => version,
         };
-        text.push_str(&line);
-        text.push('\n');
+        text.push_str(&format!("{} {versions}, {}\n", plain_word(&each.name, 130), each.from));
     }
-    let along: Vec<&Facts> = facts[named..]
+    // Recipe runs what a program needs as well, also when it is installed.
+    let along: Vec<String> = facts[named..]
         .iter()
-        .filter(|each| each.installed_version.is_none())
+        .map(|each| {
+            let one = format!("{} {}", plain_word(&each.name, 130), plain_word(&each.version, 60));
+            if facts[..named].iter().any(|main| main.from == each.from) {
+                one
+            } else {
+                format!("{one} ({})", each.from)
+            }
+        })
         .collect();
-    if !along.is_empty() {
-        let mut list: Vec<String> = along
-            .iter()
-            .take(8)
-            .map(|each| format!("{} {}", word(&each.name, 60), word(&each.version, 30)))
-            .collect();
-        if along.len() > 8 {
-            list.push(format!("and {} more", along.len() - 8));
-        }
-        text.push_str(&format!("Also installed, because they are needed: {}.\n", list.join(", ")));
-    }
-    // What runs: the named ones and what is installed along with them.
-    let running: Vec<&Facts> = facts[..named].iter().chain(along.iter().copied()).collect();
-    let mut hosts: BTreeSet<String> = BTreeSet::new();
-    let mut total = 0u64;
-    for each in &running {
-        hosts.extend(each.hosts.iter().map(|host| host_words(host)));
-        total = total.saturating_add(each.download_max.unwrap_or(0));
-    }
-    if hosts.is_empty() {
-        text.push_str("Downloads nothing.\n");
+    if along.is_empty() {
+        text.push_str("No other recipe runs for it.\n");
     } else {
-        let mut list: Vec<String> = hosts.iter().take(6).cloned().collect();
-        if hosts.len() > 6 {
-            list.push(format!("{} more hosts", hosts.len() - 6));
-        }
-        text.push_str(&format!(
-            "Downloads at most {}, from {}.\n",
-            bytes_words(total),
-            join_and(&list)
-        ));
+        text.push_str(&format!("These recipes run too, because they are needed: {}.\n", along.join(", ")));
     }
-    let ginux: Vec<String> = running
-        .iter()
-        .filter(|each| each.in_ginux)
-        .map(|each| word(&each.name, 60))
-        .collect();
+    let mut hosts: BTreeSet<String> = BTreeSet::new();
+    let mut total = Some(0u64);
+    for each in facts.iter().filter(|each| !each.hosts.is_empty()) {
+        hosts.extend(each.hosts.iter().map(|host| host_words(host)));
+        // Recipe writes 0 where the recipe names no limit of its own.
+        total = match (total, each.download_max.filter(|max| *max > 0)) {
+            (Some(total), Some(max)) => Some(total.saturating_add(max)),
+            _ => None,
+        };
+    }
+    let list = join_and(&hosts.into_iter().collect::<Vec<_>>());
+    match total {
+        _ if list.is_empty() => text.push_str("Downloads nothing.\n"),
+        Some(total) => text.push_str(&format!("Downloads at most {}, from {list}.\n", bytes_words(total))),
+        None => text.push_str(&format!("Downloads from {list}. It names no limit.\n")),
+    }
+    let ginux: Vec<String> = facts.iter().filter(|each| each.in_ginux).map(|each| plain_word(&each.name, 130)).collect();
     if ginux.is_empty() {
         text.push_str("Starts no program while installing.\n");
     } else {
-        text.push_str(&format!(
-            "Starts programs while installing, in Ginux: {}.\n",
-            ginux.join(", ")
-        ));
+        text.push_str(&format!("Starts programs while installing, in Ginux: {}.", ginux.join(", ")));
+        text.push_str(if facts.iter().any(|each| each.any_address) {
+            " These can reach any address on the internet.\n"
+        } else {
+            "\n"
+        });
     }
-    for each in &facts[..named] {
-        if let Some(list) = changes.get(&each.name).filter(|list| !list.is_empty()) {
-            text.push_str(&format!(
-                "New in {} compared with the installed one: {}.\n",
-                word(&each.name, 60),
-                list.iter().take(4).cloned().collect::<Vec<_>>().join("; ")
-            ));
+    for each in facts {
+        let name = plain_word(&each.name, 130);
+        match new.get(&each.name) {
+            Some(Some(list)) if !list.is_empty() => {
+                text.push_str(&format!("New in {name} compared with the installed one: {}.\n", list.join("; ")));
+            }
+            Some(None) => {
+                text.push_str(&format!("What is new in {name} compared with the installed one is not known.\n"));
+            }
+            _ => {}
         }
-    }
-    if along.is_empty() {
-        text.push_str("Nothing else comes with it.\n");
     }
     text.push_str(&format!("Command: {command}"));
     let yes = verb.word();
@@ -1165,27 +1273,28 @@ fn join_and(list: &[String]) -> String {
     }
 }
 
+/// `--keep` or `--no-keep`, as a page asked for it, for the command that is shown.
+fn keep_shown(args: &Value) -> &'static str {
+    match args.get("keep").and_then(Value::as_bool) {
+        Some(true) => " --keep",
+        Some(false) => " --no-keep",
+        None => "",
+    }
+}
+
 /// Install, download or build: from the named recipes.
 fn plan_fetch(caller: &Caller, op: &'static Op, verb: Verb, args: Value, wanted: Vec<String>) -> Result<Plan, Stop> {
     let world = world(caller)?;
-    let facts = gather(caller, &world, &wanted)?;
-    let named = wanted.len().min(facts.len());
+    let asked: Vec<Wanted> = wanted.iter().map(|name| (name.clone(), None)).collect();
+    let (facts, named) = gather(caller, &world, &asked)?;
     runnable(&facts, named)?;
     // Updates the named ones would be: what they newly ask for.
-    let updates = read(caller, "recipe.updates", json!({"place": "me"})).unwrap_or(Value::Null);
-    let mut changes: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut from: BTreeMap<String, String> = BTreeMap::new();
-    for update in updates["updates"].as_array().into_iter().flatten() {
-        let name = text_of(update, "name");
-        if let Some(list) = update["changes"].as_array() {
-            changes.insert(name.clone(), list.iter().map(change_words).collect());
-        }
-        from.insert(name, text_of(update, "from"));
-    }
+    let updates = read(caller, "recipe.updates", json!({"place": "me"}))?;
+    let new = new_in(&updates);
     if verb == Verb::Install
         && facts[..named]
             .iter()
-            .all(|each| each.installed_version.as_deref() == Some(each.version.as_str()) && !from.contains_key(&each.name))
+            .all(|each| each.installed_version.as_deref() == Some(each.version.as_str()) && !new.contains_key(&each.name))
     {
         let list: Vec<String> = facts[..named]
             .iter()
@@ -1204,8 +1313,8 @@ fn plan_fetch(caller: &Caller, op: &'static Op, verb: Verb, args: Value, wanted:
             left_out: Vec::new(),
         });
     }
-    let command = format!("recipe {} {}", verb.command(), wanted.join(" "));
-    let question = fetch_question(verb, &facts, named, &from, &changes, &command)?;
+    let command = format!("recipe {} {}{}", verb.command(), wanted.join(" "), keep_shown(&args));
+    let question = fetch_question(verb, &facts, named, &new, &command)?;
     Ok(Plan {
         op,
         args,
@@ -1221,25 +1330,21 @@ fn plan_fetch(caller: &Caller, op: &'static Op, verb: Verb, args: Value, wanted:
 fn plan_update(caller: &Caller, op: &'static Op, named: Vec<String>, extra: Option<&Value>) -> Result<Plan, Stop> {
     let updates = read(caller, "recipe.updates", json!({"place": "me"}))?;
     let all = updates["updates"].as_array().cloned().unwrap_or_default();
+    let new = new_in(&updates);
     let mut left_out: Vec<Value> = Vec::new();
     let mut chosen: Vec<String> = Vec::new();
     if named.is_empty() {
-        for update in &all {
-            let name = text_of(update, "name");
-            let known = update["changes_known"].as_bool() != Some(false);
-            let changes: Vec<String> = update["changes"].as_array().map(|list| list.iter().map(change_words).collect()).unwrap_or_default();
-            if known && changes.is_empty() {
-                chosen.push(name);
-            } else if !known {
-                left_out.push(json!({"name": name, "why": "Recipe has no record of what the installed version asked for, so what is new is not known. Ask for it by name to include it."}));
-            } else {
-                left_out.push(json!({"name": name, "why": format!("Its newer recipe asks for more: {}. Ask for it by name to include it.", changes.iter().take(3).cloned().collect::<Vec<_>>().join("; "))}));
+        for (name, new) in &new {
+            match new {
+                Some(list) if list.is_empty() => chosen.push(name.clone()),
+                Some(list) => left_out.push(json!({"name": name, "why": format!("Its newer recipe asks for more: {}. Ask for it by name to include it.", list.join("; "))})),
+                None => left_out.push(json!({"name": name, "why": "Recipe has no record of what the installed version asked for, so what is new is not known. Ask for it by name to include it."})),
             }
         }
     } else {
         for name in &named {
             let plain = name.rsplit(':').next().unwrap_or(name);
-            if all.iter().any(|update| update["name"].as_str() == Some(plain)) {
+            if new.contains_key(plain) {
                 chosen.push(plain.to_string());
             } else {
                 left_out.push(json!({"name": plain, "why": "It has no update here: it is not installed, or its recipe is as new as the installed one."}));
@@ -1249,38 +1354,48 @@ fn plan_update(caller: &Caller, op: &'static Op, named: Vec<String>, extra: Opti
     chosen.sort();
     chosen.dedup();
     let mut args = json!({"place": "me", "names": chosen});
-    if let Some(extra) = extra {
-        if let Some(keep) = extra.get("keep") {
-            args["keep"] = keep.clone();
-        }
+    if let Some(keep) = extra.and_then(|extra| extra.get("keep")) {
+        args["keep"] = keep.clone();
     }
     if chosen.is_empty() {
         let why = if left_out.is_empty() {
-            "Nothing to update: every program is as new as its recipe.".to_string()
+            "Nothing to update: every program is as new as its recipe."
         } else {
-            "Nothing to update that asks for nothing new.".to_string()
+            "Nothing was updated, and nobody was asked."
         };
-        return Ok(Plan { op, args, question: None, approvals: Vec::new(), programs: Vec::new(), nothing: Some(why), left_out });
+        return Ok(Plan { op, args, question: None, approvals: Vec::new(), programs: Vec::new(), nothing: Some(why.to_string()), left_out });
     }
     let world = world(caller)?;
-    let facts = gather(caller, &world, &chosen)?;
-    let named_count = chosen.len().min(facts.len());
-    runnable(&facts, named_count)?;
-    let mut changes: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut from: BTreeMap<String, String> = BTreeMap::new();
-    for update in &all {
-        let name = text_of(update, "name");
-        changes.insert(name.clone(), update["changes"].as_array().map(|list| list.iter().map(change_words).collect()).unwrap_or_default());
-        from.insert(name, text_of(update, "from"));
-    }
-    let command = format!("recipe update {}", chosen.join(" "));
-    let question = fetch_question(Verb::Update, &facts, named_count, &from, &changes, &command)?;
+    // Recipe updates a program from the source its own list of updates names,
+    // or else from the file it was installed from.
+    let installed = read(caller, "recipe.installed", json!({"place": "me"}))?;
+    let source_of_file = |name: &str| {
+        let file = installed["packages"].as_array()?.iter().find(|package| package["name"].as_str() == Some(name))?["recipe"].as_str()?;
+        let entry = world.entries.iter().find(|entry| entry["path"].as_str() == Some(file))?;
+        entry["source"].as_str().map(str::to_string)
+    };
+    let asked: Vec<Wanted> = chosen
+        .iter()
+        .map(|name| {
+            let source = all
+                .iter()
+                .find(|update| update["name"].as_str() == Some(name))
+                .and_then(|update| update["source"].as_str())
+                .map(str::to_string)
+                .or_else(|| source_of_file(name));
+            (name.clone(), source)
+        })
+        .collect();
+    let (facts, named) = gather(caller, &world, &asked)?;
+    runnable(&facts, named)?;
+    let command = format!("recipe update {}{}", chosen.join(" "), keep_shown(&args));
+    let question = fetch_question(Verb::Update, &facts, named, &new, &command)?;
     Ok(Plan {
         op,
         args,
         question: Some(question),
         approvals: approvals_of(&facts),
-        programs: facts[..named_count].iter().map(|each| (each.name.clone(), each.version.clone())).collect(),
+        programs: facts[..named].iter().map(|each| (each.name.clone(), each.version.clone())).collect(),
         nothing: None,
         left_out,
     })
@@ -1291,7 +1406,8 @@ fn plan_remove(caller: &Caller, op: &'static Op, args: Value, wanted: Vec<String
     let installed = world.installed();
     let mut text = format!("Remove from the container {}:\n", mcp::system());
     let mut programs = Vec::new();
-    let mut stays: Vec<String> = Vec::new();
+    let mut stays: BTreeSet<String> = BTreeSet::new();
+    let mut unknown: Vec<String> = Vec::new();
     for name in &wanted {
         let plain = name.rsplit(':').next().unwrap_or(name);
         let Some(version) = installed.get(plain) else {
@@ -1300,35 +1416,31 @@ fn plan_remove(caller: &Caller, op: &'static Op, args: Value, wanted: Vec<String
                 word(plain, 80)
             )));
         };
-        text.push_str(&format!("{} {}\n", word(plain, 80), word(version, 40)));
+        if programs.iter().any(|(known, _)| known == plain) {
+            continue;
+        }
+        text.push_str(&format!("{} {}\n", plain_word(plain, 130), plain_word(version, 60)));
         programs.push((plain.to_string(), version.clone()));
-        let kept = world
-            .pick(plain, None)
-            .ok()
-            .and_then(|entry| facts_of(caller, &world, entry).ok())
-            .map(|facts| facts.keeps);
-        match kept {
-            Some(list) => stays.extend(list.iter().map(|keep| word(keep, 80))),
-            None => text.push_str(&format!("Recipe could not say which folders {} keeps.\n", word(plain, 60))),
+        match world.pick(name, None) {
+            Ok(entry) => stays.extend(texts_of(&entry["about"], "keeps").iter().map(|keep| word(keep, 200))),
+            Err(_) => unknown.push(plain_word(plain, 130)),
         }
     }
-    stays.sort();
-    stays.dedup();
-    if stays.is_empty() {
-        text.push_str("No folder of it stays.\n");
-    } else {
-        text.push_str(&format!("Folders that stay: {}.\n", stays.iter().take(6).cloned().collect::<Vec<_>>().join(", ")));
+    let several = programs.len() > 1;
+    let stays: Vec<String> = stays.into_iter().collect();
+    if !stays.is_empty() {
+        text.push_str(&format!("{} that these stay: {}.\n", if several { "Their recipes say" } else { "Its recipe says" }, stays.join(", ")));
     }
-    text.push_str(if only_program {
-        "Its downloads and build material stay.\n"
-    } else {
-        "Its downloads and build material go too.\n"
+    if !unknown.is_empty() {
+        text.push_str(&format!("The folders that stay are not known for: {}.\n", unknown.join(", ")));
+    }
+    text.push_str(match (only_program, several) {
+        (true, false) => "Its downloads and build material stay.\n",
+        (true, true) => "Their downloads and build material stay.\n",
+        (false, false) => "Its downloads and build material go too. What it wrote in the home folder stays.\n",
+        (false, true) => "Their downloads and build material go too. What they wrote in the home folder stays.\n",
     });
-    text.push_str(&format!(
-        "Command: recipe remove {}{}",
-        wanted.iter().map(|name| name.rsplit(':').next().unwrap_or(name)).collect::<Vec<_>>().join(" "),
-        if only_program { " --keep" } else { "" }
-    ));
+    text.push_str(&format!("Command: recipe remove {}{}", wanted.join(" "), if only_program { " --keep" } else { "" }));
     Ok(Plan {
         op,
         args,
@@ -1338,6 +1450,33 @@ fn plan_remove(caller: &Caller, op: &'static Op, args: Value, wanted: Vec<String
         nothing: None,
         left_out: Vec::new(),
     })
+}
+
+/// Deleting the downloads or the build material of one program. The recipe may
+/// have a cleanup function of its own, which Recipe runs then.
+fn plan_cleanup(caller: &Caller, op: &'static Op, args: Value) -> Result<Plan, Stop> {
+    let name = text_of(&args, "name");
+    let world = world(caller)?;
+    let facts = facts_of(caller, &world, world.pick(&name, None)?)?;
+    let (part, flag) = match args["what"].as_str() {
+        Some("downloads") => ("downloads", " --downloads"),
+        Some("build") => ("build material", " --build"),
+        _ => ("downloads and build material", ""),
+    };
+    let hosts: Vec<String> = facts.hosts.iter().map(|host| host_words(host)).collect();
+    let text = format!(
+        "Delete the {part} of a program in the container {}:\n{} {}, {}\nA recipe may have a cleanup of its own, and that runs with it. This one may reach {}{}.\nCommand: recipe cleanup {name}{flag}",
+        mcp::system(),
+        plain_word(&facts.name, 130),
+        plain_word(&facts.version, 60),
+        facts.from,
+        if hosts.is_empty() { "no host".to_string() } else { join_and(&hosts) },
+        if facts.in_ginux { ", and start programs in Ginux" } else { "" },
+    );
+    let mut plan = plan_simple(op, args, text, "Delete them", "Do not delete them")?;
+    // The yes is for the recipe as it is now, as with an install.
+    plan.approvals = approvals_of(&[facts]);
+    Ok(plan)
 }
 
 /// A plain question for the operations that are not about programs.
@@ -1353,13 +1492,24 @@ fn plan_simple(op: &'static Op, args: Value, text: String, yes: &str, no: &str) 
     })
 }
 
-fn plan_source(caller: &Caller, op: &'static Op, args: Value) -> Result<Plan, Stop> {
+fn plan_source(op: &'static Op, args: Value) -> Result<Plan, Stop> {
     let here = mcp::system();
-    let one = |key: &str| args.get(key).and_then(Value::as_str).map(|text| word(text, 300));
+    let one = |key: &str| args.get(key).and_then(Value::as_str).map(clean::visible);
     match op.name {
         "recipe.source-add" => {
             let (what, command) = match (one("address"), one("folder")) {
-                (Some(address), None) => (format!("Address: {address}"), format!("recipe source add {address}")),
+                (Some(address), None) => {
+                    // A letter of another alphabet can look like one of these,
+                    // and some letters cannot be seen at all.
+                    let plain = args["address"].as_str().is_some_and(|raw| raw.bytes().all(|byte| byte.is_ascii_graphic()));
+                    if !plain {
+                        return Err(bad("The address has characters that are not plain ASCII letters, digits and signs, and the person could take it for another one. Write it in its `xn--` form."));
+                    }
+                    match one("branch") {
+                        Some(branch) => (format!("Address: {address}\nBranch: {branch}"), format!("recipe source add {address} --branch {branch}")),
+                        None => (format!("Address: {address}"), format!("recipe source add {address}")),
+                    }
+                }
                 (None, Some(folder)) => (format!("Folder: {folder}"), format!("recipe source add --path {folder}")),
                 _ => return Err(bad("`add` needs an `address` or a `folder`, one of the two.")),
             };
@@ -1373,7 +1523,6 @@ fn plan_source(caller: &Caller, op: &'static Op, args: Value) -> Result<Plan, St
         }
         "recipe.source-remove" => {
             let name = one("name").unwrap_or_default();
-            let _ = caller;
             plan_simple(
                 op,
                 args,
@@ -1388,13 +1537,6 @@ fn plan_source(caller: &Caller, op: &'static Op, args: Value) -> Result<Plan, St
 
 /// The plan of any change of the table that a tool or a page may ask for.
 fn plan_op(caller: &Caller, op: &'static Op, args: &Value) -> Result<Plan, Stop> {
-    let one = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
-    let many = |key: &str| -> Vec<String> {
-        args.get(key)
-            .and_then(Value::as_array)
-            .map(|list| list.iter().filter_map(Value::as_str).map(str::to_string).collect())
-            .unwrap_or_default()
-    };
     if args.get("place").and_then(Value::as_str) == Some("everyone") {
         return Err(ops::needs_admin(caller.options.admin_at.as_deref()).into());
     }
@@ -1409,7 +1551,7 @@ fn plan_op(caller: &Caller, op: &'static Op, args: &Value) -> Result<Plan, Stop>
         "recipe.update" => plan_update(caller, op, texts_of(&args, "names"), Some(&args)),
         "recipe.remove" => plan_remove(caller, op, args.clone(), vec![text_of(&args, "name")], args["only_program"].as_bool() == Some(true)),
         "recipe.remove-many" => plan_remove(caller, op, args.clone(), texts_of(&args, "names"), args["only_program"].as_bool() == Some(true)),
-        "recipe.source-add" | "recipe.source-remove" => plan_source(caller, op, args),
+        "recipe.source-add" | "recipe.source-remove" => plan_source(op, args),
         "recipe.remove-image" => plan_simple(
             op,
             args,
@@ -1417,6 +1559,7 @@ fn plan_op(caller: &Caller, op: &'static Op, args: &Value) -> Result<Plan, Stop>
             "Delete it",
             "Do not delete it",
         ),
+        "recipe.cleanup" if args["name"].is_string() => plan_cleanup(caller, op, args),
         "recipe.cleanup" | "recipe.cleanup-logs" | "recipe.refresh" => Ok(Plan {
             op,
             args,
@@ -1426,13 +1569,10 @@ fn plan_op(caller: &Caller, op: &'static Op, args: &Value) -> Result<Plan, Stop>
             nothing: None,
             left_out: Vec::new(),
         }),
-        other => {
-            let _ = (one("name"), many("names"));
-            Err(bad(format!(
-                "`{}` is not a change a page may ask for here.",
-                word(other, 60)
-            )))
-        }
+        other => Err(bad(format!(
+            "`{}` is not a change a page may ask for here.",
+            word(other, 60)
+        ))),
     }
 }
 
@@ -1488,18 +1628,28 @@ fn quick(caller: &Caller, id: &str) -> Result<Option<Value>, Stop> {
     if facts["state"] == "finished" {
         return Ok(Some(facts));
     }
-    Err(Stop::Failed(Failure::new(
-        FailureKind::Failed,
-        format!("{} Run {id} has the details.", why_it_failed(&look.run)),
-    )))
+    let (ours, mut theirs) = why_it_failed(&look.run);
+    if theirs.is_empty() {
+        // Nothing but its last lines says why.
+        let lines = run::read(id, 0, Duration::ZERO, &|| false)?.lines;
+        let said: Vec<String> = lines.iter().filter_map(|line| render_line(line, true)).map(|(_, text)| text).collect();
+        theirs = said[said.len().saturating_sub(3)..].join("\n");
+    }
+    let mut text = format!("{ours} Run {id} has the details.");
+    if !theirs.is_empty() {
+        text.push('\n');
+        text.push_str(&clean::quoted("Recipe's errors", &theirs, 1_000));
+    }
+    Err(Stop::Failed(Failure::new(FailureKind::Failed, text)))
 }
 
-/// What went wrong with a run that did not finish, in words.
-fn why_it_failed(listed: &ListedRun) -> String {
+/// What went wrong with a run that did not finish: in words of ours, and what
+/// Recipe said about each program, which may repeat a recipe's own words.
+fn why_it_failed(listed: &ListedRun) -> (String, String) {
     let answer = listed.end.as_ref().and_then(|end| end.answer.as_ref());
     if let Some(answer) = answer {
         if answer["failure"]["kind"].as_str() == Some("not_approved") {
-            return "The recipe changed after the person was asked, so Recipe started nothing and nothing was installed. Ask again with the same call.".to_string();
+            return ("The recipe changed after the person was asked, so Recipe started nothing and nothing was changed. Ask again with the same call.".to_string(), String::new());
         }
         let failures: Vec<String> = answer["outcomes"]
             .as_array()
@@ -1509,14 +1659,15 @@ fn why_it_failed(listed: &ListedRun) -> String {
             .map(|outcome| format!("{}: {}", word(&text_of(outcome, "name"), 80), word(&text_of(outcome, "error"), 300)))
             .collect();
         if !failures.is_empty() {
-            return format!("Not done. {}", failures.join(" "));
+            return ("Not everything was done.".to_string(), failures.join("\n"));
         }
     }
-    match listed.end.as_ref() {
+    let ours = match listed.end.as_ref() {
         Some(end) if end.signal.is_some() => "It was stopped.".to_string(),
         Some(end) => format!("It ended with exit code {}.", end.code.unwrap_or(-1)),
         None => "It was cut off.".to_string(),
-    }
+    };
+    (ours, String::new())
 }
 
 /// The answer of install, update and remove after a run began.
@@ -1542,7 +1693,7 @@ fn started_reply(
         doc.line(said);
     }
     if ended.is_some() {
-        doc.line("It has already finished. `run_status` with this run says how it went.");
+        doc.line("It has already finished, and it went well.");
     } else {
         doc.line(format!("Next: `run_status` with run=\"{id}\" and wait_secs=45."));
     }
@@ -1627,11 +1778,11 @@ fn remove(arguments: &Value, caller: &Caller) -> Out {
 }
 
 fn change_sources(arguments: &Value, caller: &Caller) -> Out {
-    let a = args(arguments, "change_sources", &["action", "address", "folder", "name"])?;
+    let a = args(arguments, "change_sources", &["action", "address", "branch", "folder", "name"])?;
     let (op, change) = match a.need("action")? {
         "add" => {
             let mut change = Map::new();
-            for key in ["address", "folder"] {
+            for key in ["address", "branch", "folder"] {
                 if let Some(text) = a.text(key)? {
                     change.insert(key.to_string(), json!(text));
                 }
@@ -1687,7 +1838,7 @@ fn run_only(caller: &Caller, started: Started, present: &str) -> Out {
         doc.line(said);
     }
     doc.line(if ended.is_some() {
-        "It has already finished.".to_string()
+        "It has already finished, and it went well.".to_string()
     } else {
         format!("Next: `run_status` with run=\"{id}\" and wait_secs=45.")
     });
@@ -1702,20 +1853,21 @@ fn run_command(arguments: &Value, caller: &Caller) -> Out {
     let wait = a.number("wait_secs", 0, 45)?.unwrap_or(20);
     let mut change = Map::new();
     change.insert("command".to_string(), json!(command));
-    if let Some(folder) = a.text("folder")? {
-        change.insert("folder".to_string(), json!(folder));
-    }
+    // The folder in the question is the one it starts in, also when none was
+    // named and /work comes or goes before the answer.
+    let folder = match a.text("folder")? {
+        Some(folder) => folder.to_string(),
+        None => container::default_folder().display().to_string(),
+    };
+    change.insert("folder".to_string(), json!(folder));
     if let Some(input) = a.text("input")? {
         change.insert("input".to_string(), json!(input));
     }
     let op = op_named(caller, "command.run")?;
     let change = Value::Object(change);
     // The same checks as the run's, before anybody is asked.
-    let checked = ops::check(op, &change, By::Agent)?;
-    let folder = checked
-        .text("folder")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(container::default_folder);
+    ops::check(op, &change, By::Agent)?;
+    let folder = std::path::PathBuf::from(folder);
     if !folder.is_dir() {
         return Err(bad(format!(
             "The folder {} is not here. Leave `folder` out, or name one that exists.",
@@ -1727,21 +1879,22 @@ fn run_command(arguments: &Value, caller: &Caller) -> Out {
         "Run in the container {}, as {}, in {}:\n{}\n",
         mcp::system(),
         account_name(),
-        word(&folder.display().to_string(), 200),
-        command
+        clean::visible(&folder.display().to_string()),
+        marked(&command)
     );
-    let work = std::path::Path::new("/work");
-    if work.is_dir() && !folder.starts_with(work) && !home.starts_with(work) {
-        text.push_str(&format!(
-            "It can read and change everything in {} and /work, and reach the network.",
-            word(&home.display().to_string(), 120)
-        ));
-    } else {
-        text.push_str(&format!(
-            "It can read and change everything in {}, and reach the network.",
-            word(&home.display().to_string(), 120)
-        ));
+    if let Some(input) = a.text("input")? {
+        text.push_str(&if input.is_empty() {
+            "It is given nothing to read.\n".to_string()
+        } else {
+            format!("It is given this to read:\n{}\n", input.lines().map(|line| format!("| {line}")).collect::<Vec<_>>().join("\n"))
+        });
     }
+    let work = std::path::Path::new("/work");
+    let and_work = if work.is_dir() && !home.starts_with(work) { " and /work" } else { "" };
+    text.push_str(&format!(
+        "It can read and change everything in {}{and_work}, and reach the network.",
+        word(&home.display().to_string(), 120)
+    ));
     let plan = Plan {
         op,
         args: change,
@@ -1774,6 +1927,36 @@ fn account_name() -> String {
         .unwrap_or_else(|| crate::account::euid().to_string())
 }
 
+/// The text of a file for the question: whole when it is short, else its
+/// beginning and how much of it is not shown.
+fn file_shown(text: &str) -> String {
+    const SHOWN: usize = 900;
+    const LINES: usize = 30;
+    if text.is_empty() {
+        return "It will be empty.".to_string();
+    }
+    let mut shown = String::new();
+    let mut read = 0;
+    for (number, line) in text.split_inclusive('\n').enumerate() {
+        if number == LINES {
+            return format!("It begins as below. {} more bytes are not shown.\n{}", text.len() - read, shown.trim_end_matches('\n'));
+        }
+        let mut line_shown = String::from("| ");
+        for c in line.trim_end_matches('\n').chars() {
+            if shown.len() + line_shown.len() > SHOWN {
+                shown.push_str(&line_shown);
+                return format!("It begins as below. {} more bytes are not shown.\n{shown}", text.len() - read);
+            }
+            line_shown.push_str(&clean::visible(&c.to_string()));
+            read += c.len_utf8();
+        }
+        read += line.len() - line.trim_end_matches('\n').len();
+        shown.push_str(&line_shown);
+        shown.push('\n');
+    }
+    format!("The whole of it:\n{}", shown.trim_end_matches('\n'))
+}
+
 fn write_file(arguments: &Value, caller: &Caller) -> Out {
     let a = args(arguments, "write_file", &["path", "text", "expect_sha256", "pass"])?;
     let path = a.need("path")?.to_string();
@@ -1793,7 +1976,7 @@ fn write_file(arguments: &Value, caller: &Caller) -> Out {
     let plan = container::write_plan(&path, expect.as_deref())?;
     let mut ask = format!(
         "Write the file {} in the container {}, as {} ({} bytes).\n",
-        word(&plan.at.display().to_string(), 300),
+        clean::visible(&plan.at.display().to_string()),
         mcp::system(),
         account_name(),
         text.len()
@@ -1802,9 +1985,7 @@ fn write_file(arguments: &Value, caller: &Caller) -> Out {
         Some(old) => format!("It replaces the file that is there now (sha256 {}…).\n", &old[..12.min(old.len())]),
         None => "No file is there now.\n".to_string(),
     }.as_str());
-    let begins: String = text.chars().take(240).collect();
-    ask.push_str("It begins:\n");
-    ask.push_str(begins.trim_end());
+    ask.push_str(&file_shown(&text));
     let plan = Plan {
         op,
         args: change,
@@ -1884,6 +2065,9 @@ fn run_facts(listed: &ListedRun) -> Value {
         "state": state,
         "by": record.by,
     });
+    if let Some(who) = &record.confirmed_by {
+        facts["confirmed_by"] = json!(who);
+    }
     if let Some(end) = &listed.end {
         if record.op == "command.run" {
             if let Some(code) = end.code {
@@ -1900,7 +2084,8 @@ fn run_facts(listed: &ListedRun) -> Value {
         }
     }
     if state == "failed" {
-        facts["why"] = json!(why_it_failed(listed));
+        let (ours, theirs) = why_it_failed(listed);
+        facts["why"] = json!(format!("{ours} {theirs}").trim());
     }
     facts
 }
@@ -1949,11 +2134,59 @@ fn step_of(listed: &ListedRun) -> (Option<String>, Option<Value>) {
     (step, progress)
 }
 
-/// One line of a run as words; events that only count are left out.
-fn render_line(line: &OutputLine) -> Option<(u64, String)> {
+/// Whether a line is what Recipe says for a person at a terminal about a step
+/// (`core/output/narration.rs` and `flow.rs` there). Its events say the same,
+/// shorter, so an agent is spared it; the pages show it.
+fn narration(line: &str) -> bool {
+    const BEGIN: &[&str] = &[
+        "Preparing recipe for ",
+        "Recipe: /",
+        "Extends base recipe: /",
+        "Recipe flow: ",
+        "No runtime dependency recipes declared",
+        "No build-time dependency recipes declared",
+        "Now working through the ",
+        "Next, we [",
+        "With sources in place, the package will [",
+        "From here, the built output will [",
+        "To leave things clean, we [",
+        "Everything is ready, so this step will [",
+        "A required operation reported an error, so the ",
+        "Recipe packages are active in /",
+        "  reason: ",
+        "  action: ",
+        "recipe: diagnostics: /",
+        "recipe: managed worker started",
+        "recipe: invocation ",
+    ];
+    const END: &[&str] = &[
+        ": runs on the host (starts no program)",
+        " step finished",
+        " recipe step failed",
+        " built",
+    ];
+    let one_word = |text: &str| !text.is_empty() && !text.contains(' ');
+    BEGIN.iter().any(|begin| line.starts_with(begin))
+        || line.strip_prefix("Building ").is_some_and(one_word)
+        || line.strip_prefix("Cleaning up ").is_some_and(one_word)
+        || (line.starts_with("The ") && line.contains(" step is ["))
+        || (line.starts_with("The ") && line.contains(" step was done ["))
+        || (line.starts_with("This recipe has no ") && line.contains(" step: ["))
+        || END.iter().any(|end| line.strip_suffix(end).is_some_and(|rest| one_word(rest) || rest.contains(": ") && rest.split(' ').count() == 2))
+}
+
+/// One line of a run as words. Of a run of `recipes`, the events that only
+/// count and what Recipe only says to a terminal are left out; of a command
+/// everything is shown.
+fn render_line(line: &OutputLine, recipes: bool) -> Option<(u64, String)> {
     match line {
-        OutputLine::Text { n, text, .. } => Some((*n, text.clone())),
+        OutputLine::Text { n, text, .. } => {
+            let text = clean::plain(text);
+            (!(recipes && narration(&text))).then_some((*n, text))
+        }
+        OutputLine::Event { n, event, .. } if !recipes => Some((*n, event.to_string())),
         OutputLine::Event { n, event, .. } => match event["event"].as_str() {
+            Some("step") if event["status"] == "skipped" => None,
             Some("step") => Some((
                 *n,
                 format!(
@@ -1986,33 +2219,39 @@ fn run_view(caller: &Caller, id: &str, after: Option<u64>, wait: Duration) -> Ou
         return Err(bad("That is not a run's number. `run_status` without `run` lists them."));
     }
     let cancelled = || caller.host.cancelled();
+    let lines_of = |look: &run::Look| -> Vec<(u64, String)> {
+        let recipes = look.run.record.op.starts_with("recipe.");
+        look.lines.iter().filter_map(|line| render_line(line, recipes)).collect()
+    };
     let (listed, shown, next, more) = match after {
         Some(after) => {
             let look = run::read(id, after + 1, wait, &cancelled)?;
-            let shown: Vec<(u64, String)> = look.lines.iter().filter_map(render_line).collect();
-            (look.run, shown, after, look.more)
+            let shown = lines_of(&look);
+            // What was read and not shown is read all the same.
+            (look.run, shown, look.next.saturating_sub(1).max(after), look.more)
         }
         None => {
             // Wait for the end; then the newest lines.
-            let look = run::read(id, u64::MAX, wait, &cancelled)?;
+            run::read(id, u64::MAX, wait, &cancelled)?;
+            // Its end first: behind an end every line can be read.
+            let look = run::read(id, u64::MAX, Duration::ZERO, &|| false)?;
             let mut all: Vec<(u64, String)> = Vec::new();
             let mut from = 1;
             for _ in 0..60 {
                 let page = run::read(id, from, Duration::ZERO, &|| false)?;
-                all.extend(page.lines.iter().filter_map(render_line));
+                all.extend(lines_of(&page));
+                from = page.next;
                 if !page.more {
                     break;
                 }
-                from = page.next;
             }
-            let _ = look.run;
-            let next = all.last().map_or(0, |(n, _)| *n);
-            let listed = run::read(id, u64::MAX, Duration::ZERO, &|| false)?.run;
-            let keep = all.len().saturating_sub(40);
-            let skipped = keep > 0;
-            let shown = all.split_off(keep);
-            let _ = skipped;
-            (listed, shown, next, false)
+            let mut shown = all.split_off(all.len().saturating_sub(40));
+            let (mut room, mut first) = (LINES_MAX, shown.len());
+            while first > 0 && shown[first - 1].1.len().min(LINE_SHOWN) < room {
+                first -= 1;
+                room -= shown[first].1.len().min(LINE_SHOWN) + 1;
+            }
+            (look.run, shown.split_off(first), from.saturating_sub(1), false)
         }
     };
     let mut facts = run_facts(&listed);
@@ -2027,8 +2266,13 @@ fn run_view(caller: &Caller, id: &str, after: Option<u64>, wait: Duration) -> Ou
     let mut taken = Vec::new();
     for (n, line) in &shown {
         let mut line = line.clone();
-        if line.chars().count() > 400 {
-            line = line.chars().take(400).collect::<String>() + "…";
+        if line.len() > LINE_SHOWN {
+            let mut end = LINE_SHOWN;
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            line.truncate(end);
+            line.push('…');
         }
         if body.len() + line.len() > LINES_MAX {
             break;
@@ -2037,16 +2281,21 @@ fn run_view(caller: &Caller, id: &str, after: Option<u64>, wait: Duration) -> Ou
         body.push('\n');
         taken.push((*n, line));
     }
-    let more = more || taken.len() < shown.len();
-    let next = taken.last().map_or(next, |(n, _)| *n);
+    let cut = taken.len() < shown.len();
+    let taken_nothing = taken.is_empty();
+    let more = more || cut;
+    // Everything up to `next` was shown or left out on purpose.
+    let next = if cut { taken.last().map_or(after.unwrap_or(0), |(n, _)| *n) } else { next };
     facts["lines"] = json!(taken.iter().map(|(n, text)| json!({"n": n, "text": text})).collect::<Vec<_>>());
     facts["next"] = json!(next);
     facts["more"] = json!(more);
     let state = text_of(&facts, "state");
     let mut doc = Doc::new();
-    let mut head = format!("Run {}: {}. {}", id, word(&listed.record.title, 120), state_words(&facts, &listed));
+    let mut head = format!("Run {}: {}. {}", id, word(&listed.record.title, 120), state_words(&facts));
     if let Some(step) = &step {
-        head.push_str(&format!(" Step: {step}."));
+        if facts["state"] == "running" {
+            head.push_str(&format!(" Step: {step}."));
+        }
     }
     if let Some(percent) = progress.as_ref().and_then(|progress| progress["percent"].as_u64()) {
         head.push_str(&format!(" {percent}% of the download."));
@@ -2061,21 +2310,28 @@ fn run_view(caller: &Caller, id: &str, after: Option<u64>, wait: Duration) -> Ou
     } else if more {
         doc.line(format!("More lines: `run_status` with run=\"{id}\" and after={next}."));
     }
-    if let Some(outcomes) = facts["result"]["outcomes"].as_array() {
-        for outcome in outcomes {
-            let name = word(&text_of(outcome, "name"), 80);
-            if outcome["ok"].as_bool() == Some(true) {
-                let changed = if outcome["changed"].as_bool() == Some(false) { " (it was there already)" } else { "" };
-                doc.line(format!("{name} {}: done{changed}.", word(&text_of(outcome, "version"), 40)));
-            } else {
-                doc.line(format!("{name}: failed. {}", word(&text_of(outcome, "error"), 300)));
-            }
+    let mut errors = String::new();
+    for outcome in facts["result"]["outcomes"].as_array().into_iter().flatten() {
+        let name = word(&text_of(outcome, "name"), 80);
+        let version = plain_word(&text_of(outcome, "version"), 40);
+        let removed = listed.record.op.starts_with("recipe.remove");
+        if outcome["ok"].as_bool() != Some(true) {
+            doc.line(format!("{name}: {}", if state == "stopped" { "not done, the run was stopped." } else { "failed." }));
+            errors.push_str(&format!("{name}: {}\n", text_of(outcome, "error")));
+        } else if outcome["changed"].as_bool() == Some(false) {
+            doc.line(format!("{name}: nothing to do{}.", if removed { ", it was not installed" } else { ", it was there already" }));
+        } else {
+            doc.line(format!("{name} {version}: done."));
         }
+    }
+    // The run's own lines end with the same words.
+    if !errors.is_empty() && taken_nothing {
+        doc.quoted("Recipe's errors", &errors, 2_000);
     }
     reply(doc, facts)
 }
 
-fn state_words(facts: &Value, listed: &ListedRun) -> String {
+fn state_words(facts: &Value) -> String {
     match facts["state"].as_str() {
         Some("running") => "It is still running.".to_string(),
         Some("finished") => match facts["exit_code"].as_i64() {
@@ -2085,7 +2341,7 @@ fn state_words(facts: &Value, listed: &ListedRun) -> String {
         Some("stopped") => "It was stopped.".to_string(),
         Some("failed") => match facts["exit_code"].as_i64() {
             Some(code) => format!("It ended with exit code {code}."),
-            None => word(&why_it_failed(listed), 400),
+            None => "It failed.".to_string(),
         },
         _ => "It was cut off, for instance by a restart of the container, and nobody knows how far it got.".to_string(),
     }
@@ -2103,7 +2359,7 @@ fn run_status(arguments: &Value, caller: &Caller) -> Out {
             if shown.is_empty() {
                 doc.line("There are no runs yet.");
             } else {
-                doc.line(format!("The newest {} runs, newest first:", shown.len()));
+                doc.line(if shown.len() == 1 { "One run:".to_string() } else { format!("{} runs, the newest first:", shown.len()) });
             }
             let mut list = Vec::new();
             for each in &shown {
@@ -2143,8 +2399,7 @@ fn find_recipes(arguments: &Value, caller: &Caller) -> Out {
         .into_iter()
         .flatten()
         .filter(|entry| {
-            let here = entry["runs_here"].as_bool() == Some(true) && entry["account_reason"].is_null();
-            all || here
+            all || can_have(entry)
         })
         .filter(|entry| {
             category.as_deref().is_none_or(|wanted| {
@@ -2173,8 +2428,7 @@ fn find_recipes(arguments: &Value, caller: &Caller) -> Out {
     let mut categories: BTreeMap<String, usize> = BTreeMap::new();
     if words.is_empty() && category.is_none() && after.is_none() {
         for entry in list["recipes"].as_array().into_iter().flatten() {
-            let here = entry["runs_here"].as_bool() == Some(true) && entry["account_reason"].is_null();
-            if all || here {
+            if all || can_have(entry) {
                 *categories.entry(word(&text_of(&entry["about"], "category"), 40)).or_default() += 1;
             }
         }
@@ -2182,11 +2436,7 @@ fn find_recipes(arguments: &Value, caller: &Caller) -> Out {
     let mut structured_list = Vec::new();
     let mut block = String::new();
     for entry in &page {
-        let why_not = entry["account_reason"]
-            .as_str()
-            .or_else(|| entry["not_runnable_reason"].as_str())
-            .filter(|_| entry["account_reason"].is_string() || entry["runs_here"].as_bool() == Some(false))
-            .map(|reason| reason.lines().next().unwrap_or(reason).to_string());
+        let why_not = why_not(entry).or_else(|| system_part(entry).then(|| SYSTEM_PART.to_string()));
         let installed = entry["state"].as_str() == Some("installed");
         let name = text_of(entry, "name");
         let source = text_of(entry, "source");
@@ -2196,14 +2446,14 @@ fn find_recipes(arguments: &Value, caller: &Caller) -> Out {
         });
         block.push_str(&format!(
             "{}{} {}{} - {}",
-            if source.is_empty() || source == "levitate" { String::new() } else { format!("{source}:") },
+            if source.is_empty() || source == "levitate" { String::new() } else { format!("{}:", word(&source, 60)) },
             word(&name, 80),
             word(&text_of(entry, "version"), 30),
             if installed { " [installed]" } else { "" },
             word(&text_of(entry, "description"), 160)
         ));
         if let Some(why) = &why_not {
-            block.push_str(&format!(" (cannot run here: {})", word(why, 200)));
+            block.push_str(&format!(" (not for here: {})", word(why, 200)));
             item["why_not"] = json!(why);
         }
         block.push('\n');
@@ -2213,7 +2463,14 @@ fn find_recipes(arguments: &Value, caller: &Caller) -> Out {
     doc.line(format!(
         "{found} recipe{} {}{}.{}",
         if found == 1 { "" } else { "s" },
-        if all { "match" } else { "that can run here match" },
+        match (all, found == 1) {
+            (true, _) if words.is_empty() => "in all",
+            (true, true) => "matches",
+            (true, false) => "match",
+            (false, _) if words.is_empty() => "that can be installed here",
+            (false, true) => "that can be installed here matches",
+            (false, false) => "that can be installed here match",
+        },
         if words.is_empty() { String::new() } else { format!(" \"{}\"", word(&words.join(" "), 80)) },
         if page.is_empty() { String::new() } else { format!(" Showing {}.", page.len()) }
     ));
@@ -2227,13 +2484,23 @@ fn find_recipes(arguments: &Value, caller: &Caller) -> Out {
         structured["more"] = json!({"after": last, "left": left - page.len()});
     }
     if !categories.is_empty() {
-        let shown: Vec<String> = categories.iter().take(12).map(|(name, count)| format!("{name} ({count})")).collect();
-        doc.line(format!("Categories: {}.", shown.join(", ")));
+        let shown: Vec<String> = categories.iter().take(20).map(|(name, count)| format!("{} ({count})", plain_word(name, 40))).collect();
+        doc.line(format!("Categories, for `category`: {}.", shown.join(", ")));
     }
-    if !all && found > 0 {
-        doc.line("`all` also lists the recipes that cannot run here, with the reason.");
+    let broken: Vec<String> = list["problems"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|problem| format!("{}: {}", text_of(problem, "path"), text_of(problem, "problem")))
+        .collect();
+    if !broken.is_empty() && after.is_none() {
+        doc.line(format!("{} not be read:", if broken.len() == 1 { "One recipe file could" } else { "Some recipe files could" }));
+        doc.quoted("Recipe", &broken.join("\n"), 1_000);
     }
-    doc.line("`read_recipe` says what a recipe may use; `install` asks the person.");
+    if !all {
+        doc.line("`all` also lists the recipes that cannot be installed here, with the reason.");
+    }
+    doc.line("`read_recipe` says what a recipe may use. `install` asks the person, then installs.");
     reply(doc, structured)
 }
 
@@ -2270,44 +2537,43 @@ fn read_recipe(arguments: &Value, caller: &Caller) -> Out {
     let hosts: Vec<String> = facts.hosts.iter().map(|host| host_words(host)).collect();
     let mut doc = Doc::new();
     doc.line(format!(
-        "{} {}, from {}. {}",
+        "{} {}, {}. {}",
         word(&facts.name, 80),
         word(&facts.version, 40),
-        source_words(&facts),
+        facts.from,
         match &facts.installed_version {
             Some(version) => format!("Installed here: {}.", word(version, 40)),
             None => "Not installed here.".to_string(),
         }
     ));
     if let Some(why) = &facts.why_not {
-        doc.line(format!("It cannot run in this container. Recipe says: {}", word(why, 300)));
+        doc.line(format!("It cannot run in this container. Recipe says: {}", sentence(why, 300)));
     }
+    // What the recipe's author wrote, all of it between the marked lines.
     let mut written = String::new();
-    if !facts.details.is_empty() {
-        written.push_str(&facts.details);
-        written.push('\n');
-    }
-    if !facts.homepage.is_empty() {
-        written.push_str(&format!("Homepage: {}\n", facts.homepage));
-    }
-    if !facts.license.is_empty() {
-        written.push_str(&format!("Licence: {}\n", facts.license));
-    }
+    let mut add = |title: &str, text: &str| {
+        if !text.is_empty() {
+            written.push_str(&format!("{title}{}\n", word(text, 1_500)));
+        }
+    };
+    add("", &facts.description);
+    add("", &facts.details);
+    add("Commands it adds: ", &facts.programs.join(", "));
+    add("Stays after removing: ", &facts.keeps.join(", "));
+    add("Homepage: ", &facts.homepage);
+    add("Licence: ", &facts.license);
     if !written.is_empty() {
         doc.quoted(&format!("the recipe of {}", word(&facts.name, 60)), &written, 2_500);
-    }
-    if !facts.programs.is_empty() {
-        doc.line(format!("It adds the commands: {}.", facts.programs.iter().map(|each| word(each, 60)).collect::<Vec<_>>().join(", ")));
-    }
-    if !facts.keeps.is_empty() {
-        doc.line(format!("It keeps, also after removing: {}.", facts.keeps.iter().map(|each| word(each, 80)).collect::<Vec<_>>().join(", ")));
     }
     doc.line("What its installation may use (it does not limit the program afterwards):");
     doc.line(format!(
         "- Network: {}.",
         if hosts.is_empty() { "none".to_string() } else { hosts.join(", ") }
     ));
-    if let Some(max) = facts.download_max {
+    if !facts.needs.is_empty() {
+        doc.line(format!("- Other recipes that run with it: {}.", facts.needs.iter().map(|need| word(need, 80)).collect::<Vec<_>>().join(", ")));
+    }
+    if let Some(max) = facts.download_max.filter(|max| *max > 0) {
         doc.line(format!("- Download: up to {}.", bytes_words(max)));
     }
     if let Some(memory) = facts.memory_mib {
@@ -2316,7 +2582,11 @@ fn read_recipe(arguments: &Value, caller: &Caller) -> Out {
     if let Some(time) = facts.timeout_secs {
         doc.line(format!("- Time: up to {}.", seconds_words(time)));
     }
-    doc.line(if facts.in_ginux { "- It starts programs while it installs, in Ginux." } else { "- It starts no program while it installs." });
+    doc.line(if facts.in_ginux && facts.any_address {
+        "- It starts programs while it installs, in Ginux. These can reach any address, not only those above."
+    } else if facts.in_ginux {
+        "- It starts programs while it installs, in Ginux."
+    } else { "- It starts no program while it installs." });
     match &new_since {
         Some(list) if !list.is_empty() => {
             doc.line(format!("New compared with the installed version: {}.", list.join("; ")));
@@ -2329,12 +2599,20 @@ fn read_recipe(arguments: &Value, caller: &Caller) -> Out {
     if let Some(text) = &recipe_text {
         doc.quoted(&format!("the text of the recipe {}", word(&facts.name, 60)), text, 6_000);
     }
-    doc.line("`install` with this name asks the person.");
+    doc.line(if facts.why_not.is_some() || facts.system_part {
+        "It cannot be installed here. `find_recipes` lists what can."
+    } else if new_since.is_some() {
+        "`update` with this name updates it, after asking the person."
+    } else if facts.installed_version.is_some() {
+        "It is installed and as new as its recipe."
+    } else {
+        "`install` with this name installs it, after asking the person."
+    });
     let mut structured = json!({
         "name": facts.name, "version": facts.version, "source": facts.source, "sha256": facts.sha256,
         "does": facts.details, "programs": facts.programs, "keeps": facts.keeps,
         "homepage": facts.homepage, "license": facts.license, "category": facts.category,
-        "description": facts.description,
+        "description": facts.description, "needs": facts.needs,
         "uses": {
             "hosts": hosts, "download_max": facts.download_max, "memory": facts.memory_mib.map(|mib| mib * 1024 * 1024),
             "time": facts.timeout_secs, "starts_programs": facts.in_ginux,
@@ -2382,7 +2660,7 @@ fn installed(arguments: &Value, caller: &Caller) -> Out {
             block.push_str(&format!(" - update to {}", word(to, 40)));
             if let Some(list) = asks.get(&name) {
                 item["asks_more"] = json!(list);
-                block.push_str(&format!(", asks for more: {}", list.iter().take(3).cloned().collect::<Vec<_>>().join("; ")));
+                block.push_str(&format!(", asks for more: {}", word(&list.join("; "), 400)));
             }
         }
         if let Some(rows) = upstream.as_ref().and_then(|up| up["upstream"].as_array()) {
@@ -2401,8 +2679,8 @@ fn installed(arguments: &Value, caller: &Caller) -> Out {
         "{} program{} installed. {} {}.",
         packages.len(),
         if packages.len() == 1 { "" } else { "s" },
-        waiting,
-        if waiting == 1 { "has an update" } else { "have updates" }
+        if waiting == 0 { "None".to_string() } else { waiting.to_string() },
+        if waiting > 1 { "have updates" } else { "has an update" }
     ));
     if !block.is_empty() {
         doc.quoted("the recipes of the installed programs", &block, 6_000);
@@ -2497,10 +2775,10 @@ fn containerfile(arguments: &Value, caller: &Caller) -> Out {
     doc.quoted("the Containerfile recmcp made", &text_of(&answer, "text"), 6_000);
     doc.line(format!("Build it on the computer that has the engine: {}", text_of(&answer, "build_command")));
     for left in answer["left_out"].as_array().into_iter().flatten() {
-        doc.line(format!("Left out: {}: {}", word(&text_of(left, "name"), 80), word(&text_of(left, "why"), 300)));
+        doc.line(format!("- Left out: {}, because {}", word(&text_of(left, "name"), 80), word(&text_of(left, "why"), 300)));
     }
     for note in texts_of(&answer, "unproven") {
-        doc.line(format!("Not in it: {}", word(&note, 400)));
+        doc.line(format!("- {}", word(&note, 400)));
     }
     reply(
         doc,
@@ -2511,6 +2789,27 @@ fn containerfile(arguments: &Value, caller: &Caller) -> Out {
     )
 }
 
+/// What /work is here, and what to do when it is not a project folder that can
+/// be written.
+fn work_words(folders: &Value) -> String {
+    if !folders["work"].is_string() {
+        return "There is no project folder: /work is not there, so commands start in the home. ".to_string();
+    }
+    let write = folders["work_write"].as_str();
+    if folders["work_mounted"].as_bool() != Some(true) {
+        let text = "There is no project folder: the person gave this container none. /work is a folder of the container itself, and ";
+        let rest = if write == Some("yes") { "what is in it is gone when the container is replaced. " } else { "nothing can be written in it: write in the home. " };
+        return format!("{text}{rest}");
+    }
+    let mut text = "Project folder: /work, a folder of the person's computer. ".to_string();
+    if write == Some("read-only") {
+        text.push_str("The person gave it read-only: nothing can be written in it. Write in the home instead. ");
+    } else if write != Some("yes") {
+        text.push_str(&format!("{} can read it and not write in it. Write in the home instead, or tell the person: with Podman without root, a container started with `--userns=keep-id:uid=1000,gid=1000` can write there. ", account_name()));
+    }
+    text
+}
+
 fn container_tool(arguments: &Value, caller: &Caller) -> Out {
     let a = args(arguments, "container", &["what"])?;
     let what = a.need("what")?;
@@ -2519,11 +2818,12 @@ fn container_tool(arguments: &Value, caller: &Caller) -> Out {
     match what {
         "about" => {
             let about = read(caller, "container.about", json!({}))?;
+            let (system, version) = (text_of(&about, "system"), text_of(&about, "version"));
+            let version = if system.contains(&version) { String::new() } else { format!(" {}", word(&version, 40)) };
             doc.line(format!(
-                "This is the container {}: {} {}. Recipe and these tools work as {} (uid {}).",
+                "This is the container {}: {}{version}. Recipe and these tools work as {} (uid {}).",
                 word(&text_of(&about, "name"), 60),
-                word(&text_of(&about, "system"), 80),
-                word(&text_of(&about, "version"), 40),
+                word(&system, 80),
                 word(&text_of(&about["account"], "name"), 40),
                 about["account"]["uid"]
             ));
@@ -2531,7 +2831,7 @@ fn container_tool(arguments: &Value, caller: &Caller) -> Out {
             doc.line(format!(
                 "Home: {}. {}Programs go to {}.{}",
                 word(&text_of(folders, "home"), 200),
-                if folders["work"].is_string() { "Project folder: /work. " } else { "" },
+                work_words(folders),
                 word(&text_of(folders, "programs"), 200),
                 match folders["free_bytes"].as_u64() {
                     Some(free) => format!(" {} free.", bytes_words(free)),
@@ -2707,14 +3007,29 @@ fn page_read(arguments: &Value, caller: &Caller) -> Out {
         })),
         "runs.list" => {
             let runs = run::list();
-            page_answer(json!({"runs": runs.iter().take(50).collect::<Vec<_>>()}))
+            // One that still goes says how far it is.
+            let shown: Vec<Value> = runs
+                .iter()
+                .take(50)
+                .map(|listed| {
+                    let mut facts = json!(listed);
+                    if listed.running {
+                        let (step, progress) = step_of(listed);
+                        facts["step"] = json!(step);
+                        facts["progress"] = progress.map_or(Value::Null, |progress| progress["percent"].clone());
+                    }
+                    facts
+                })
+                .collect();
+            page_answer(json!({"runs": shown}))
         }
         "run.read" => {
             let a = args(&inner, "run.read", &["run", "after", "wait_secs"])?;
             let id = a.need("run")?;
-            let after = a.number("after", 0, u64::MAX / 2)?.unwrap_or(1).max(1);
+            // As in `run_status`: the last line that was seen.
+            let after = a.number("after", 0, u64::MAX / 2)?.unwrap_or(0);
             let wait = Duration::from_secs(a.number("wait_secs", 0, 25)?.unwrap_or(0));
-            let look = run::read(id, after, wait, &|| caller.host.cancelled())?;
+            let look = run::read(id, after + 1, wait, &|| caller.host.cancelled())?;
             page_answer(serde_json::to_value(&look).map_err(|error| failed(format!("The run cannot be shown: {error}")))?)
         }
         _ => {

@@ -74,6 +74,9 @@ pub struct RunTask {
     /// table, so it starts and stops in its own way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<Shell>,
+    /// Who said yes to it, where somebody was asked: `person` or `host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_by: Option<String>,
 }
 
 /// How a command line (`sh -c …`) runs: in a process group of its own, which
@@ -129,6 +132,9 @@ pub struct RunRecord {
     pub started: u64,
     pub stoppable: bool,
     pub by: By,
+    /// As [`RunTask::confirmed_by`] had it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_by: Option<String>,
 }
 
 /// One entry of `runs.list`: the run's `run.json`, with its end when there is

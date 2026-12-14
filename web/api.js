@@ -4,9 +4,9 @@
 //
 //   ask      page_read    {op, args}  the operation's own answer
 //   change   page_change  {op, args}  {run}, or the refusal "ask-agent"
-//   follow   run_status   one call at a time, waiting up to 20 seconds
+//   follow   page_read run.read, one call at a time, waiting up to 20 seconds
 //   stop     stop_run
-//   runs     run_status   without a run: the newest
+//   runs     page_read runs.list: the newest
 
 import { HostError, callTool, sendMessage, updateContext } from "./host.js";
 
@@ -97,12 +97,20 @@ function hostRefusal(error) {
     case "no-host":
       return new Refusal("failed", "This page is not inside a chat window, so it cannot ask the container anything.");
     case "timeout":
-      return new Refusal("gone", "The chat window did not answer in time. Try again.");
+      return Object.assign(new Refusal("gone", "This page asks the container through your chat window, and no answer came in time. Try again, or ask your agent."), {
+        title: "Your chat window did not answer",
+      });
     case "closed":
       return new Refusal("cancelled", "The chat window has closed this page.");
     case "cancelled":
       return error;
     default:
+      // Many chat programs wait a minute for a tool, and no longer.
+      if (/\btimed? ?out\b/i.test(error.text)) {
+        return Object.assign(new Refusal("gone", "Your chat window waited for an answer and gave up. If its question is still open, close it. Then look under Processes whether something started, and try again if not."), {
+          title: "Your chat window gave up waiting",
+        });
+      }
       return new Refusal(
         "refused",
         `Your chat window did not let this page ask the container (it said: ${error.text.replace(/[.\s]+$/, "")}). Ask your agent instead.`,
@@ -130,7 +138,10 @@ async function call(name, args, options) {
 export async function ask(op, args, options) {
   const result = await call("page_read", { op, args: args || {} }, { signal: options && options.signal });
   const data = dataOf(result);
-  return data === null ? wordsOf(result) : data;
+  if (data === null) return wordsOf(result);
+  // An answer that is a text or a list stands in an object, as MCP wants it.
+  const keys = isObject(data) ? Object.keys(data) : [];
+  return keys.length === 1 && keys[0] === "value" ? data.value : data;
 }
 
 // The programs and the verb of a change, in the words the model is told.
@@ -235,7 +246,8 @@ export async function follow(id, from, onLine, signal, onOpen) {
     const asked = Date.now();
     let result;
     try {
-      result = await call("run_status", { run: String(id), after: seen, wait_secs: WAIT_SECS }, { signal, timeout: FOLLOW_MS });
+      // The run with its events, as Recipe gave them. `run_status` has words.
+      result = await call("page_read", { op: "run.read", args: { run: String(id), after: seen, wait_secs: WAIT_SECS } }, { signal, timeout: FOLLOW_MS });
     } catch (failure) {
       if (signal && signal.aborted) throw abortOf(signal);
       throw failure;
@@ -279,9 +291,7 @@ export async function stop(id) {
 
 // Every run this account may see, newest first.
 export async function runs() {
-  const result = await call("run_status", {});
-  const answer = dataOf(result);
-  if (Array.isArray(answer)) return answer;
+  const answer = await ask("runs.list", {});
   return answer && Array.isArray(answer.runs) ? answer.runs : [];
 }
 

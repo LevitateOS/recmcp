@@ -132,7 +132,9 @@
 .b,.f{min-height:44px}.col{width:100%}.grow{flex:1 1 auto}
 .hp{display:none!important}.rw .top .pp{display:inline}
 .t th,.t td{height:44px}.t tbody button{min-height:44px}.t th{white-space:normal}
-.r.br{grid-template-columns:36px minmax(0,1fr) auto}.r.st{grid-template-columns:minmax(0,1fr) auto}
+.r.br{grid-template-columns:36px minmax(0,1fr) auto}
+/* Size and button in one column at the right edge, the button under the size. */
+.r.st{grid-template-columns:minmax(0,1fr) auto}.r.st>:first-child{grid-row:1/3}.r.st>:nth-child(2){justify-self:end}.r.st>.end{grid-column:2}
 .rows>.r>*{min-width:0;overflow-wrap:anywhere}
 .plan{grid-template-columns:repeat(4,auto)}.plan>:nth-child(5n+1){grid-column:1/-1}
 .status{padding:6px 14px}.status button,.status a{min-height:36px}.sticky{position:static}
@@ -220,7 +222,12 @@ body{margin:0;min-height:0}
 .view .status{position:static;flex:none;padding:2px 12px;min-height:30px}
 .view .status .sp{flex:1}
 .view .code.out{max-height:360px}
+.view .rows>h2{padding-top:9px}
+.wide.files{grid-template-columns:minmax(0,1fr) minmax(0,1.3fr)}
 .view .veil{height:100%}
 .r.fl{grid-template-columns:minmax(0,1fr) 64px 50px}.r.pr{grid-template-columns:minmax(0,1fr) 100px 90px 90px}
+@container (max-width:560px){.wide.files{grid-template-columns:minmax(0,1fr)}}
+@container (max-width:420px){.plan{grid-template-columns:repeat(2,minmax(0,1fr))}.view .hd>.side{align-items:flex-start}
+.view .r.st>:first-child{grid-column:1/-1;grid-row:auto}.view .r.st>:nth-child(2){justify-self:start}}
 @container (max-width:760px){.r.pr{grid-template-columns:minmax(0,1fr) auto}.r.br .b{min-height:40px}}
 .rw.view:has(.mbtn[open]){min-height:400px}

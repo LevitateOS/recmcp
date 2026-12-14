@@ -56,6 +56,15 @@ export function placesOf() {
   };
 }
 
+// A source gives itself its title, so any source can call itself "LevitateOS
+// recipes". One that is not LevitateOS's is shown with where it really is.
+const LEVITATE = "https://raw.githubusercontent.com/LevitateOS/recipes/{rev}/{path}";
+const originNote = (origin) => {
+  if (!origin || origin.name === "local" || (origin.files === LEVITATE && origin.branch === "master")) return "";
+  const where = origin.kind === "folder" ? origin.path : String(origin.files || "").replace(/^https:\/\//, "").replace(/\/?\{.*$/, "");
+  return where ? ` (${where})` : "";
+};
+
 // The sentences and switches where the two programs' pages differ. Every key is
 // in recweb's file too.
 export const says = {
@@ -66,9 +75,13 @@ export const says = {
   onlyRunnable: true,
   // Browse shows the source filter only when there is a choice.
   loneSource: false,
+  originNote,
   header: "Each one is installed from a recipe you can read.",
-  use: "While it runs. It does not limit the program afterwards.",
+  use: "While it installs. It does not limit the program afterwards.",
   compactUse: true,
+  commandInHead: false,
+  // What becomes of the recipes a program needs.
+  needed: "whose recipes run too when it is installed",
   unavailable: "Not available in this container.",
   linkNote: ", asks before it opens",
   installNote: "Your chat asks you first.",
@@ -88,12 +101,19 @@ export const says = {
 };
 
 // Whether this system can run a recipe at all, and the one line that says why
-// it cannot: Recipe's own words (`not_runnable_reason`, `account_reason`).
-export const runsHere = (recipe) => recipe.runs_here !== false && !recipe.account_reason;
+// it cannot: Recipe's own words (`not_runnable_reason`, `account_reason`). A
+// recipe whose results have no package is made for a whole system or for other
+// recipes: for one account it would run and leave nothing.
+const systemPart = (recipe) => {
+  const outputs = Object.keys((recipe.needs && recipe.needs.outputs) || {});
+  return outputs.length > 0 && !outputs.includes("package");
+};
+export const runsHere = (recipe) => recipe.runs_here !== false && !recipe.account_reason && !systemPart(recipe);
 
 export function unrunnable(recipe) {
   if (recipe.runs_here === false) return unavailableLine(recipe);
   if (recipe.account_reason) return String(recipe.account_reason).split("\n")[0].trim();
+  if (systemPart(recipe)) return "It is made for a whole system or for other recipes.";
   return "";
 }
 
