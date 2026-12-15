@@ -34,7 +34,7 @@ logs, disks and the firewall.
 | Level | The agent can | Worst case |
 | --- | --- | --- |
 | **look** (always there) | Read roots, releases, software, services, logs, disks and network, as far as the person may. Change the person's own software, after a question. | As today |
-| **prepare** | Also: copy the running root to the spare one, install a release there, and install, update or remove system software there | The spare root is spoiled and has to be copied again |
+| **prepare** | Also: copy the running root to the spare one, install a release there, and install, update or remove system software there | The spare root is spoiled and has to be copied again. Accounts and first-time files of software installed there stay in `/etc` and `/var` |
 | **change** | Also: start, stop and enable services, open and close ports, undo settings, choose the root that starts next, restart | The running system stops doing its work |
 
 - `sudo recmcp allow prepare` gives it for 8 hours. `--for 30d` and
@@ -48,6 +48,13 @@ logs, disks and the firewall.
   `recipe --system` reads no others. A recipe the agent wrote can be installed
   for the person, not for the system. Adding a system source stays with the
   person.
+- Both roots share `/etc` and `/var`. Software installed in the spare root may bring
+  an account of its own, such as `postgres`, and first-time files. Those are there
+  at once and stay when the root is copied again. They come from the system's own
+  recipes, never from the agent.
+- Recipe runs a system recipe from the path it has on record. So the helper refuses
+  while any of those paths can be written by somebody other than root, for instance
+  after a person installed for everyone from a folder in their home.
 - **One-root installations have no `prepare`.** A change there touches the running
   system, so it needs `change`.
 
@@ -57,6 +64,9 @@ An agent in a terminal has a shell as the same account. It can call the helper
 without recmcp and without any question in the chat. So **a grant means: the
 agent may do all of this unasked**. The question in the chat is a courtesy and a
 record, and this document never counts it as a limit.
+
+Stopping a run needs the grant as well. A run that outlives its grant goes on to its
+end, and only root stops it.
 
 If the account can use `sudo` without a password, no level means anything. The
 `system` tool then says so in its first line.
@@ -116,15 +126,15 @@ that hangs very early still needs the power button.
   software is a question.
 - **prepare**: no question for each change, because the grant was the yes and the
   result can be thrown away. One exception: discarding hand-made changes in the
-  spare root asks.
+  spare root asks, and is refused where nobody can be asked.
 - **change**: always a question, with the facts. Stopping SSH, closing its port or
   the connection in use says so in the question (recweb REQ-14).
 - **Nobody there**, as in a scheduled job: `prepare` works. What needs a question is
   refused and goes into the report, so an unattended agent never restarts the
   computer or touches a service.
 
-Each run records the account, the level, the host's name and whether a person was
-asked. recweb and the desktop apps show the same runs.
+Each run records the account, the level and whether a person was asked; the last is
+what the caller says. recweb and the desktop apps show the same runs.
 
 ## 7. Changes by repository
 
