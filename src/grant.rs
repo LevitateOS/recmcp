@@ -1,0 +1,726 @@
+//! What a person has allowed the agent of an account to change in this system:
+//! one grant per account, given and taken back with `recmcp allow`. Behind the
+//! feature `system`.
+//!
+//! A grant is two files of root's. `/etc/recmcp/grants/UID.json` ([`Grant`])
+//! says what is allowed and until when. A sudo rule lets the account start
+//! `recmcp root-helper`, and nothing else; what that does is the helper's to
+//! decide ([`crate::helper`]), and it reads the grant each time. So a rule
+//! without its grant gives nothing.
+//!
+//! Both roots of a system share `/etc`, and with it every grant.
+
+use crate::account::{self, close_from, euid, user_info};
+use crate::ops;
+use crate::run::unix_secs;
+use anyhow::{bail, Context};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::fmt;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+/// Everyone may read what is allowed: the server of the account's agent does.
+const GRANTS: &str = "/etc/recmcp/grants";
+const RULES: &str = "/etc/sudoers.d";
+const SCHEMA: u32 = 1;
+/// A grant is far shorter.
+const LONGEST: u64 = 4096;
+/// How long a grant lasts when nobody says.
+const USUAL: u64 = 8 * 60 * 60;
+/// The longest that `--for` takes. Beyond it nobody means a time.
+const LONGEST_TIME: u64 = 10 * 365 * 24 * 60 * 60;
+/// The one argument the rule allows, as `main.rs` names the command.
+pub const HELPER: &str = "root-helper";
+
+/// How much of the system an agent may change. Each one holds those before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    /// Nothing. It needs no grant, so no grant names it.
+    Look,
+    /// What is in the spare root.
+    Prepare,
+}
+
+impl fmt::Display for Level {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Level::Look => "look",
+            Level::Prepare => "prepare",
+        })
+    }
+}
+
+/// `UID.json`. A field that is missing or that this program does not know
+/// makes it no grant.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    schema_version: u32,
+    pub uid: u32,
+    pub name: String,
+    pub level: Level,
+    /// Unix seconds.
+    pub granted: u64,
+    /// Unix seconds; null is "until removed". It must be said, so that a grant
+    /// that lost it does not last for ever.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub until: Option<u64>,
+}
+
+/// What there is for an account.
+pub enum Found {
+    Nothing,
+    /// A file that counts as no grant, and why.
+    Odd(String),
+    /// One whose time is over.
+    Ended(Grant),
+    Valid(Grant),
+}
+
+impl Found {
+    /// The grant, or what the person can do about there being none.
+    pub fn valid(self) -> Result<Grant, String> {
+        const WAY_ON: &str = "The person can allow this account's agent to prepare the spare root, for 8 hours, in a terminal: `sudo recmcp allow prepare`.";
+        match self {
+            Found::Valid(grant) => Ok(grant),
+            Found::Nothing => Err(format!(
+                "This account has no grant to change the system. {WAY_ON}"
+            )),
+            Found::Odd(why) => Err(format!(
+                "The grant of this account does not count, because {why}. {WAY_ON}"
+            )),
+            Found::Ended(grant) => Err(format!(
+                "The grant of this account ended on {}. {WAY_ON}",
+                moment(grant.until.unwrap_or_default())
+            )),
+        }
+    }
+}
+
+fn grant_file(uid: u32) -> PathBuf {
+    Path::new(GRANTS).join(format!("{uid}.json"))
+}
+
+fn rule_file(uid: u32) -> PathBuf {
+    Path::new(RULES).join(format!("recmcp-{uid}"))
+}
+
+/// The grant of an account, as it counts now.
+pub fn find(uid: u32) -> Found {
+    let grant = match read(uid) {
+        Ok(Some(grant)) => grant,
+        Ok(None) => return Found::Nothing,
+        Err(why) => return Found::Odd(why),
+    };
+    let now = unix_secs();
+    // With a clock that was set back an ended grant would come back to life.
+    if grant.granted > now {
+        return Found::Odd(format!(
+            "it was given on {}, which is still to come by this computer's clock",
+            moment(grant.granted)
+        ));
+    }
+    if grant.until.is_some_and(|until| until <= now) {
+        return Found::Ended(grant);
+    }
+    Found::Valid(grant)
+}
+
+/// None when there is no file; an error says what is wrong with it.
+fn read(uid: u32) -> Result<Option<Grant>, String> {
+    let path = grant_file(uid);
+    let shown = path.display();
+    root_alone(Path::new(GRANTS))?;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{shown} cannot be opened ({error})")),
+    };
+    // Of the file that is open, whatever has its name by now.
+    let about = file
+        .metadata()
+        .map_err(|error| format!("{shown} cannot be read ({error})"))?;
+    if !about.is_file() || about.uid() != 0 || about.mode() & 0o022 != 0 {
+        return Err(format!("{shown} is not a file that only root can write"));
+    }
+    let mut text = String::new();
+    file.take(LONGEST + 1)
+        .read_to_string(&mut text)
+        .map_err(|error| format!("{shown} cannot be read ({error})"))?;
+    if text.len() as u64 > LONGEST {
+        return Err(format!("{shown} is too long"));
+    }
+    let grant: Grant = serde_json::from_str(&text)
+        .map_err(|error| format!("{shown} is not a grant this recmcp knows ({error})"))?;
+    if grant.schema_version != SCHEMA || grant.level == Level::Look {
+        return Err(format!("{shown} is not a grant this recmcp knows"));
+    }
+    if grant.uid != uid {
+        return Err(format!("{shown} is for the account number {}", grant.uid));
+    }
+    // A number is given out again once its account is gone.
+    let name = user_info(uid).map(|info| info.name);
+    if name.as_ref() != Some(&grant.name) {
+        return Err(format!(
+            "it was given to `{}`, and {uid} is now {}",
+            grant.name,
+            name.map_or("nobody".to_string(), |name| format!("`{name}`"))
+        ));
+    }
+    Ok(Some(grant))
+}
+
+/// What the agent of this account may do, for the tools to say.
+#[derive(Debug, Clone, Serialize)]
+pub struct Standing {
+    pub level: Level,
+    /// Until when, in Unix seconds. With a grant, null is "until removed".
+    pub until: Option<u64>,
+    /// Without a grant: why, and the way to one.
+    pub why: Option<String>,
+    /// This account starts any program as root without a password, so nothing
+    /// here holds it back.
+    pub free_sudo: bool,
+}
+
+/// What this process's account may do now.
+pub fn standing() -> Standing {
+    let (level, until, why) = match find(euid()).valid() {
+        Ok(grant) => (grant.level, grant.until, None),
+        Err(why) => (Level::Look, None, Some(why)),
+    };
+    Standing {
+        level,
+        until,
+        why,
+        free_sudo: free_sudo(),
+    }
+}
+
+/// Whether sudo starts any program for this account without asking. `true` is
+/// the program nobody writes a rule for, so a yes to it is a yes to all.
+///
+/// `-n` asks nobody and tries no password. `-k` before a command looks away
+/// from a password given a moment ago and leaves what sudo remembers as it is.
+/// What stays is the line in sudo's log, so it is asked once per process.
+fn free_sudo() -> bool {
+    static FREE: OnceLock<bool> = OnceLock::new();
+    *FREE.get_or_init(|| {
+        Command::new(ops::tool("sudo"))
+            .args(["-k", "-n", &ops::tool("true")])
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
+}
+
+// ------------------------------------------------------------- what is root's
+
+/// Where a path leads, if root alone decides that and what is there: each
+/// folder, link and file on the way is root's, and nobody else can write to it
+/// (an access list that lets somebody shows in the mode as well). Of what does
+/// not exist, the folders that do count: nobody else can make it.
+pub(crate) fn root_alone(path: &Path) -> Result<PathBuf, String> {
+    let mut here = PathBuf::from("/");
+    let mut ahead: Vec<OsString> = Vec::new();
+    let mut links = 0;
+    let shown = path.display();
+    if !path.is_absolute() {
+        return Err(format!("{shown} is not a whole path"));
+    }
+    let push = |ahead: &mut Vec<OsString>, path: &Path| {
+        ahead.extend(path.components().rev().filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_owned()),
+            Component::ParentDir => Some("..".into()),
+            _ => None,
+        }))
+    };
+    push(&mut ahead, path);
+    let others = |at: &Path, about: &fs::Metadata| {
+        if about.uid() != 0 {
+            return Err(format!(
+                "{} belongs to another account than root",
+                at.display()
+            ));
+        }
+        // A link has no mode of its own; its folder says who can replace it.
+        if !about.is_symlink() && about.mode() & 0o022 != 0 {
+            return Err(format!("others than root can write to {}", at.display()));
+        }
+        Ok(())
+    };
+    let look = |at: &Path| fs::symlink_metadata(at);
+    others(
+        &here,
+        &look(&here).map_err(|error| format!("/ cannot be read ({error})"))?,
+    )?;
+    while let Some(next) = ahead.pop() {
+        if next == ".." {
+            here.pop();
+            continue;
+        }
+        let at = here.join(&next);
+        let about = match look(&at) {
+            Ok(about) => about,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(ahead.iter().rev().fold(at, |at, part| at.join(part)));
+            }
+            Err(error) => return Err(format!("{} cannot be read ({error})", at.display())),
+        };
+        others(&at, &about)?;
+        if !about.is_symlink() {
+            here = at;
+            continue;
+        }
+        links += 1;
+        if links > 40 {
+            return Err(format!("{shown} leads through too many links"));
+        }
+        let target = fs::read_link(&at)
+            .map_err(|error| format!("{} cannot be read ({error})", at.display()))?;
+        if target.is_absolute() {
+            here = PathBuf::from("/");
+        }
+        push(&mut ahead, &target);
+    }
+    Ok(here)
+}
+
+/// Whether this is an installation with two roots that has started into one of
+/// them, so that there is a spare one. Recipe goes by the word the kernel was
+/// started with, and recab by the file: without both, one of them would write
+/// to the running root.
+pub(crate) fn two_roots() -> Result<(), String> {
+    let started = fs::read_to_string("/proc/cmdline")
+        .map_err(|error| format!("/proc/cmdline cannot be read ({error})"))?;
+    let word = started
+        .split_whitespace()
+        .any(|word| word == "recab.immutable");
+    if word && Path::new("/usr/lib/recab/immutable").exists() {
+        return Ok(());
+    }
+    Err("this installation has one root, so there is no spare one to prepare: every change would go into the running system".to_string())
+}
+
+// ------------------------------------------------------------- `recmcp allow`
+
+/// What `recmcp allow` is told.
+#[derive(Debug, clap::Args)]
+pub struct Asked {
+    /// What the agent may do from now on. Without it: list what is allowed.
+    level: Option<Choice>,
+
+    /// How long, as 30m, 8h or 30d. Without it: 8h.
+    #[arg(long = "for", value_name = "TIME", value_parser = duration, conflicts_with = "until_removed")]
+    time: Option<u64>,
+
+    /// Until `recmcp allow none`.
+    #[arg(long)]
+    until_removed: bool,
+
+    /// The account, when it is not the one that used sudo.
+    #[arg(long, value_name = "NAME", requires = "level")]
+    account: Option<String>,
+
+    /// List as JSON.
+    #[arg(long, conflicts_with = "level")]
+    json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum)]
+enum Choice {
+    /// Copy the running system to the spare root, install a release there, and install, update and remove system software there
+    Prepare,
+    /// Nothing any more
+    None,
+}
+
+fn duration(text: &str) -> Result<u64, String> {
+    let wrong = || "give a number and m, h or d, as 30m, 8h or 30d".to_string();
+    let unit = match text.chars().last() {
+        Some('m') => 60,
+        Some('h') => 60 * 60,
+        Some('d') => 24 * 60 * 60,
+        _ => return Err(wrong()),
+    };
+    let number = &text[..text.len() - 1];
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(wrong());
+    }
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|number| number.checked_mul(unit))
+        .filter(|seconds| (1..=LONGEST_TIME).contains(seconds))
+        .ok_or_else(|| "that is no time a grant can last; `--until-removed` has no end".to_string())
+}
+
+/// `recmcp allow`, which the person runs themselves.
+pub fn allow(asked: Asked) -> anyhow::Result<()> {
+    let Some(choice) = asked.level else {
+        if asked.time.is_some() || asked.until_removed {
+            bail!("Say what to allow: `sudo recmcp allow prepare`.");
+        }
+        return list(asked.json);
+    };
+    if choice == Choice::None && (asked.time.is_some() || asked.until_removed) {
+        bail!("`none` takes no time: it is at once.");
+    }
+    if euid() != 0 {
+        let word = if choice == Choice::None {
+            "none"
+        } else {
+            "prepare"
+        };
+        bail!("This needs root. Run `sudo recmcp allow {word}`.");
+    }
+    as_root()?;
+    let (uid, name) = account_of(asked.account.as_deref())?;
+    let _one = one_at_a_time()?;
+    tidy();
+    match choice {
+        Choice::None => {
+            remove(uid)?;
+            println!("The agent of `{name}` may no longer change this system. A run it has started goes on to its end.");
+            println!("This took back recmcp's grant only: other sudo rights of `{name}` are as they were.");
+            Ok(())
+        }
+        Choice::Prepare => {
+            let granted = unix_secs();
+            let until = (!asked.until_removed).then(|| granted + asked.time.unwrap_or(USUAL));
+            let grant = Grant {
+                schema_version: SCHEMA,
+                uid,
+                name,
+                level: Level::Prepare,
+                granted,
+                until,
+            };
+            give(&grant)?;
+            explain(&grant);
+            Ok(())
+        }
+    }
+}
+
+/// What this process got from whoever used sudo, and needs none of: the
+/// programs it starts find their own way.
+fn as_root() -> anyhow::Result<()> {
+    unsafe { libc::umask(0o022) };
+    std::env::set_current_dir("/").context("could not go to /")?;
+    close_from(3).context("could not close the files this program was given")
+}
+
+/// The account a grant is for: the one that was named, else the one that used
+/// sudo.
+fn account_of(named: Option<&str>) -> anyhow::Result<(u32, String)> {
+    let (uid, name) = match named {
+        Some(name) => {
+            let account = account::named(name)?
+                .ok_or_else(|| anyhow::anyhow!("There is no account `{name}` here."))?;
+            (account.uid, name.to_string())
+        }
+        None => {
+            let uid: u32 = std::env::var("SUDO_UID")
+                .ok()
+                .and_then(|uid| uid.parse().ok())
+                .context("Whose agent is it? Run this with sudo from that account, or name it with `--account NAME`.")?;
+            let info = user_info(uid).with_context(|| format!("{uid} is no account here."))?;
+            (uid, info.name)
+        }
+    };
+    if user_info(uid).map(|info| info.name).as_deref() != Some(name.as_str()) {
+        bail!("The account `{name}` shares its number {uid} with another one, so nobody could tell whose agent it is.");
+    }
+    // Root and the system's own below 1000; the passing ones of systemd, and
+    // `nobody`, at the top of the first 65536.
+    if uid < 1000 || (61184..=65535).contains(&uid) || uid == u32::MAX {
+        bail!("`{name}` is an account of the system's own, not a person's. A grant is for a person's account: `--account NAME`.");
+    }
+    // These stand in sudo's rules as they are. One in capitals would be an
+    // alias there, and others mean something else.
+    let first = |byte: u8| byte.is_ascii_lowercase() || byte == b'_';
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte);
+    if !name.bytes().next().is_some_and(first) || !name.bytes().all(plain) || name.len() > 64 {
+        bail!("The name `{name}` would mean something else in a sudo rule, so it can have no grant. An account with a name of small letters, digits, `_`, `.` and `-` can.");
+    }
+    Ok((uid, name))
+}
+
+/// Held while grants and rules change, so that two at once do not undo half of
+/// each other.
+fn one_at_a_time() -> anyhow::Result<File> {
+    root_alone(Path::new(GRANTS))
+        .map_err(|why| anyhow::anyhow!("No grant can be kept here: {why}."))?;
+    fs::create_dir_all(GRANTS).with_context(|| format!("could not make {GRANTS}"))?;
+    let folder = File::open(GRANTS).with_context(|| format!("could not open {GRANTS}"))?;
+    if unsafe { libc::flock(folder.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error()).context("could not lock the grants");
+    }
+    Ok(folder)
+}
+
+fn give(grant: &Grant) -> anyhow::Result<()> {
+    two_roots().map_err(|why| anyhow::anyhow!("Nothing was allowed: {why}."))?;
+    let program = crate::program();
+    let wrong = |why: String| anyhow::anyhow!("Nothing was allowed: {why}.");
+    // A rule without a password for a program that others can replace would
+    // give them everything.
+    let path = root_alone(program).map_err(|why| {
+        wrong(format!(
+            "the agent would start this recmcp as root, and {why}"
+        ))
+    })?;
+    let path = path
+        .to_str()
+        .filter(|path| {
+            path.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte))
+        })
+        .ok_or_else(|| wrong(format!("a sudo rule cannot name {}", path.display())))?;
+    let visudo = ops::tool("visudo");
+    for needed in [&visudo, &ops::tool("sudo")] {
+        if !Path::new(needed).exists() {
+            return Err(wrong(format!(
+                "{needed} is not here, and without it the rule for the helper could not be checked"
+            )));
+        }
+    }
+    root_alone(Path::new(RULES))
+        .map_err(wrong)
+        .and_then(|folder| {
+            if folder.is_dir() {
+                Ok(())
+            } else {
+                Err(wrong(format!("there is no {RULES} for the rule")))
+            }
+        })?;
+
+    let Grant { uid, name, .. } = grant;
+    // NOSETENV: whatever the other rules say, the account names no variable
+    // for this one.
+    let rule = format!(
+        "# Written by `recmcp allow`, and removed by `recmcp allow none`.\n\
+         # What the helper does for {name} is in {}.\n\
+         {name} ALL=(root) NOPASSWD: NOSETENV: {path} {HELPER}\n",
+        grant_file(*uid).display()
+    );
+    let done = write_whole(&rule_file(*uid), rule.as_bytes(), 0o440, |new| {
+        let checked = Command::new(&visudo)
+            .args(["-c", "-f"])
+            .arg(new)
+            .env_clear()
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("{visudo} could not check the sudo rule"))?;
+        if !checked.status.success() {
+            bail!(
+                "{visudo} does not accept the sudo rule: {}",
+                String::from_utf8_lossy(&checked.stderr).trim()
+            );
+        }
+        Ok(())
+    })
+    .and_then(|()| {
+        let text = serde_json::to_string_pretty(grant)? + "\n";
+        write_whole(&grant_file(*uid), text.as_bytes(), 0o644, |_| Ok(()))
+    });
+    if let Err(error) = done {
+        // Neither the half of this one nor an older one that nobody asked for.
+        let _ = remove(*uid);
+        return Err(error.context("Nothing was allowed"));
+    }
+    Ok(())
+}
+
+/// A file that has its name only once it is whole, on the disk, and what
+/// `check` says it should be. Until then its name holds a dot, and sudo reads
+/// no rule from such a file.
+fn write_whole(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    check: impl Fn(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut new = path.as_os_str().to_owned();
+    new.push(".new");
+    let new = PathBuf::from(new);
+    let _ = fs::remove_file(&new);
+    let written = (|| {
+        // `create_new` follows no link.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&new)?;
+        file.write_all(bytes)?;
+        file.set_permissions(Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        check(&new)?;
+        fs::rename(&new, path)?;
+        sync_folder(path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    written.with_context(|| format!("could not write {}", path.display()))
+}
+
+fn sync_folder(path: &Path) -> anyhow::Result<()> {
+    if let Some(folder) = path.parent() {
+        File::open(folder)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Take a grant back: the grant first, which ends it, then the rule.
+fn remove(uid: u32) -> anyhow::Result<()> {
+    for path in [grant_file(uid), rule_file(uid)] {
+        match fs::remove_file(&path) {
+            Ok(()) => sync_folder(&path)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not remove {}", path.display()))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The account numbers that have a grant or a rule. Only root sees the rules.
+fn numbers() -> BTreeSet<u32> {
+    let numbers = |folder: &str, number: fn(&str) -> Option<&str>| -> Vec<u32> {
+        fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| number(entry.file_name().to_str()?)?.parse().ok())
+            .collect()
+    };
+    let mut all = BTreeSet::from_iter(numbers(GRANTS, |name| name.strip_suffix(".json")));
+    all.extend(numbers(RULES, |name| name.strip_prefix("recmcp-")));
+    all
+}
+
+/// Clear away what gives nothing any more: a grant whose time is over or that
+/// does not count, and a rule without its grant.
+fn tidy() {
+    for uid in numbers() {
+        let why = match find(uid) {
+            Found::Valid(_) => continue,
+            Found::Nothing => "it had a rule and no grant".to_string(),
+            Found::Odd(why) => why,
+            Found::Ended(grant) => {
+                format!("it ended on {}", moment(grant.until.unwrap_or_default()))
+            }
+        };
+        match remove(uid) {
+            Ok(()) => eprintln!(
+                "Cleared away what was left for {}: {why}.",
+                account_name(uid)
+            ),
+            Err(error) => eprintln!("{error:#}"),
+        }
+    }
+}
+
+fn account_name(uid: u32) -> String {
+    user_info(uid).map_or(format!("the account number {uid}"), |info| {
+        format!("`{}`", info.name)
+    })
+}
+
+fn list(as_json: bool) -> anyhow::Result<()> {
+    if euid() == 0 {
+        as_root()?;
+        let _one = one_at_a_time()?;
+        tidy();
+    }
+    let found: Vec<(u32, Found)> = numbers().into_iter().map(|uid| (uid, find(uid))).collect();
+    if as_json {
+        let grants: Vec<_> = found
+            .iter()
+            .map(|(uid, found)| match found {
+                Found::Valid(grant) => json!({"uid": uid, "valid": true, "grant": grant}),
+                Found::Ended(grant) => {
+                    json!({"uid": uid, "valid": false, "grant": grant, "problem": "its time is over"})
+                }
+                Found::Odd(why) => json!({"uid": uid, "valid": false, "problem": why}),
+                Found::Nothing => json!({"uid": uid, "valid": false, "problem": "there is no grant"}),
+            })
+            .collect();
+        println!("{}", json!({"schema_version": SCHEMA, "grants": grants}));
+        return Ok(());
+    }
+    if found.is_empty() {
+        println!("No agent may change this system. `sudo recmcp allow prepare` lets the agent of your account fill the spare root, for 8 hours.");
+    }
+    for (uid, found) in found {
+        match found {
+            Found::Valid(grant) => explain(&grant),
+            other => {
+                if let Err(why) = other.valid() {
+                    println!("{}: {why}", account_name(uid));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What a grant means, for the person who gave it.
+fn explain(grant: &Grant) {
+    let name = &grant.name;
+    let until = match grant.until {
+        Some(until) => format!("until {}", moment(until)),
+        None => "until you take it back".to_string(),
+    };
+    println!(
+        "The agent of `{name}` may prepare the spare root of this system, {until}.
+
+It can do this without asking you:
+- copy the running system to the spare root
+- install a release there, which starts once at the next boot
+- install, update and remove software for everyone there
+
+The running system stays as it is. At worst the spare root has to be copied again.
+Every program that runs as `{name}` can do the same, not only the agent.
+
+To take it back: sudo recmcp allow none --account {name}"
+    );
+}
+
+/// A time as a person here reads it.
+pub(crate) fn moment(seconds: u64) -> String {
+    let mut text = [0u8; 64];
+    let length = unsafe {
+        let mut parts: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&(seconds as _), &mut parts).is_null() {
+            return format!("second {seconds}");
+        }
+        libc::strftime(
+            text.as_mut_ptr().cast(),
+            text.len(),
+            c"%Y-%m-%d at %H:%M %Z".as_ptr(),
+            &parts,
+        )
+    };
+    String::from_utf8_lossy(&text[..length]).into_owned()
+}

@@ -1,11 +1,18 @@
 //! recmcp in a container: Recipe's operations and the container's, for an
 //! agent in a chat and for the person beside it.
+//!
+//! Built with the feature `system` it is for a full system instead: recab's
+//! and the system's operations in place of the container's, and the grant that
+//! lets an agent change that system (`allow`, `root-helper`).
 
 use clap::{Parser, Subcommand};
+#[cfg(feature = "system")]
+use recmcp::{grant, helper};
 use recmcp::{account, mcp, ops, run, web, Surface};
 
 /// The container's ordinary account: whose software this is, and who runs
 /// everything here.
+#[cfg(not(feature = "system"))]
 const ACCOUNT: &str = "acorn";
 
 static SURFACE: Surface = Surface {
@@ -14,18 +21,26 @@ static SURFACE: Surface = Surface {
     sets: &[
         ops::recipe::OPS,
         ops::recipe::OWN_SOURCES,
+        #[cfg(not(feature = "system"))]
         ops::container::OPS,
+        #[cfg(feature = "system")]
+        ops::recab::OPS,
+        #[cfg(feature = "system")]
+        ops::system::OPS,
     ],
     files: &[],
     store: None,
 };
 
+#[cfg(not(feature = "system"))]
+const ABOUT: &str =
+    "Software for this container, for an agent in a chat: speaks MCP on standard input and output";
+#[cfg(feature = "system")]
+const ABOUT: &str =
+    "This system and its software, for an agent in a chat: speaks MCP on standard input and output";
+
 #[derive(Parser)]
-#[command(
-    name = "recmcp",
-    version,
-    about = "Software for this container, for an agent in a chat: speaks MCP on standard input and output"
-)]
+#[command(name = "recmcp", version, about = ABOUT)]
 struct Cli {
     /// Refuse every change the person cannot be asked about, instead of
     /// trusting the host's own question.
@@ -55,6 +70,15 @@ enum Command {
     /// One change: reads its task on standard input, makes its folder and detaches.
     Run,
 
+    /// What your agent may change in this system: give it, list it, take it back.
+    #[cfg(feature = "system")]
+    Allow(grant::Asked),
+
+    /// One request with root's rights, within what `allow` gave. recmcp starts it itself, through sudo.
+    #[cfg(feature = "system")]
+    #[command(hide = true)]
+    RootHelper,
+
     /// Print the document of the pages, or what is wrong with their files.
     #[command(hide = true)]
     View,
@@ -67,14 +91,23 @@ fn main() -> anyhow::Result<()> {
     recmcp::remember_program()?;
     match cli.command {
         Some(Command::Run) => run::main(run::Whose::default()),
+        #[cfg(feature = "system")]
+        Some(Command::Allow(asked)) => grant::allow(asked),
+        #[cfg(feature = "system")]
+        Some(Command::RootHelper) => helper::main(),
         Some(Command::View) => {
             let document = web::document(&SURFACE).map_err(anyhow::Error::msg)?;
             print!("{document}");
             Ok(())
         }
         None => {
+            #[cfg(not(feature = "system"))]
             if account::euid() == 0 && !cli.dev {
                 account::become_account(ACCOUNT)?;
+            }
+            #[cfg(feature = "system")]
+            if account::euid() == 0 {
+                anyhow::bail!("recmcp does not serve an agent as root. Start it without sudo, as the account whose agent it is; `sudo recmcp allow prepare` is how that agent may change the system.");
             }
             mcp::serve_with(
                 SURFACE,

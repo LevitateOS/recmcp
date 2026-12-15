@@ -60,28 +60,48 @@ pub struct Whose {
     pub root_runs: Option<PathBuf>,
 }
 
+/// Who begins a run: whose it is, and under which grant.
+pub(crate) struct Beginner {
+    pub(crate) whose: Whose,
+    /// Set by root's helper alone.
+    #[cfg(feature = "system")]
+    pub(crate) level: Option<crate::grant::Level>,
+}
+
 /// Read the task, make the folder, say what the run is called and detach. What
 /// stands in the way goes to whoever started it as `{"error":"…"}`.
 pub fn main(whose: Whose) -> anyhow::Result<()> {
-    let root = whose.root || euid() == 0;
-    let begun = read_task().and_then(|task| {
-        let dir = make_folder(root, &whose)?;
-        let begun = begin(&task, root, &whose, &dir);
-        if begun.is_err() {
-            let _ = fs::remove_dir_all(&dir);
-        }
-        Ok((task, dir, begun?))
-    });
-    let (task, dir, begun) = match begun {
-        Ok(begun) => begun,
+    let beginner = Beginner {
+        whose,
+        #[cfg(feature = "system")]
+        level: None,
+    };
+    match read_task().and_then(|task| detach(&task, &beginner)) {
+        Ok(new) => println!("{}", json!(new)),
         Err(error) => {
             println!("{}", json!({ "error": format!("{error:#}") }));
             std::process::exit(1);
         }
+    }
+    Ok(())
+}
+
+/// Make the folder of a run and go on with it in a process of its own, which
+/// ends with the run: only whoever asked comes back from here. One thread may
+/// exist and no more.
+pub(crate) fn detach(task: &RunTask, beginner: &Beginner) -> anyhow::Result<NewRun> {
+    let whose = &beginner.whose;
+    let root = whose.root || euid() == 0;
+    let dir = make_folder(root, beginner)?;
+    let begun = match begin(task, root, beginner, &dir) {
+        Ok(begun) => begun,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(error);
+        }
     };
     if begun.parent {
-        println!("{}", json!(NewRun { run: name_of(&dir) }));
-        return Ok(());
+        return Ok(NewRun { run: name_of(&dir) });
     }
 
     // The child: its own session, and none of the pipes of whoever asked.
@@ -97,8 +117,12 @@ pub fn main(whose: Whose) -> anyhow::Result<()> {
             }
         }
     }
-    run(&task, root, &dir, begun);
-    Ok(())
+    #[cfg(feature = "system")]
+    if beginner.level.is_some() {
+        crate::helper::let_signals_go();
+    }
+    run(task, root, &dir, begun);
+    std::process::exit(0);
 }
 
 fn read_task() -> anyhow::Result<RunTask> {
@@ -125,7 +149,7 @@ struct Begun {
 }
 
 /// Everything that can go wrong before the command starts.
-fn begin(task: &RunTask, root: bool, whose: &Whose, dir: &Path) -> anyhow::Result<Begun> {
+fn begin(task: &RunTask, root: bool, beginner: &Beginner, dir: &Path) -> anyhow::Result<Begun> {
     let mode = if root { 0o644 } else { 0o600 };
     create_file(&dir.join("output.jsonl"), mode).context("could not make the run's output")?;
 
@@ -149,13 +173,9 @@ fn begin(task: &RunTask, root: bool, whose: &Whose, dir: &Path) -> anyhow::Resul
     };
 
     // `run.json` gets its name once it is whole and locked, so that nobody
-    // ever sees this run without its lock.
-    let user = whose
-        .user
-        .clone()
-        .filter(|name| !name.is_empty())
-        .or_else(|| user_info(euid()).map(|info| info.name))
-        .unwrap_or_else(|| euid().to_string());
+    // ever sees this run without its lock. Nobody else may open it before
+    // either: whoever can read a file can lock it.
+    let user = user_of(&beginner.whose);
     let record = RunRecord {
         id: name_of(dir),
         op: task.op.clone(),
@@ -167,13 +187,16 @@ fn begin(task: &RunTask, root: bool, whose: &Whose, dir: &Path) -> anyhow::Resul
         stoppable: task.stoppable,
         by: task.by,
         confirmed_by: task.confirmed_by.clone(),
+        #[cfg(feature = "system")]
+        level: beginner.level.map(|level| level.to_string()),
     };
     let unnamed = dir.join("run.json.new");
-    let mut lock = create_file(&unnamed, mode).context("could not make run.json")?;
+    let mut lock = create_file(&unnamed, 0o600).context("could not make run.json")?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(io::Error::last_os_error()).context("could not lock run.json");
     }
     lock.write_all(&serde_json::to_vec(&record)?)
+        .and_then(|()| lock.set_permissions(Permissions::from_mode(mode)))
         .and_then(|()| fs::rename(&unnamed, dir.join("run.json")))
         .context("could not write run.json")?;
 
@@ -189,6 +212,16 @@ fn begin(task: &RunTask, root: bool, whose: &Whose, dir: &Path) -> anyhow::Resul
     })
 }
 
+/// The person a run is for, as its record names them.
+fn user_of(whose: &Whose) -> String {
+    whose
+        .user
+        .clone()
+        .filter(|name| !name.is_empty())
+        .or_else(|| user_info(euid()).map(|info| info.name))
+        .unwrap_or_else(|| euid().to_string())
+}
+
 fn name_of(dir: &Path) -> String {
     dir.file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -197,9 +230,9 @@ fn name_of(dir: &Path) -> String {
 
 /// A new folder among the runs, which keep their newest 50. Its mode, and that
 /// of every file in it, does not depend on the umask.
-fn make_folder(root: bool, whose: &Whose) -> anyhow::Result<PathBuf> {
+fn make_folder(root: bool, beginner: &Beginner) -> anyhow::Result<PathBuf> {
     let base = if root {
-        match &whose.root_runs {
+        match &beginner.whose.root_runs {
             Some(dir) if !dir.as_os_str().is_empty() => dir.clone(),
             _ => PathBuf::from(ROOT_RUNS),
         }
@@ -210,7 +243,7 @@ fn make_folder(root: bool, whose: &Whose) -> anyhow::Result<PathBuf> {
     fs::create_dir_all(&base)
         .and_then(|()| fs::set_permissions(&base, Permissions::from_mode(mode)))
         .with_context(|| format!("could not make {}", base.display()))?;
-    prune(&base);
+    prune(&base, beginner);
     let dir = base.join(format!("r-{}-{}", unix_secs(), random_hex(4)?));
     fs::create_dir(&dir)
         .and_then(|()| fs::set_permissions(&dir, Permissions::from_mode(mode)))
@@ -220,19 +253,32 @@ fn make_folder(root: bool, whose: &Whose) -> anyhow::Result<PathBuf> {
 
 /// Make room for one more. Only a folder whose `run.json` can be read and whose
 /// lock is not held is removed: a run that is going, or whose record is not
-/// readable, is left alone.
-fn prune(base: &Path) {
+/// readable, is left alone. One that wrote its end is over, whoever holds a
+/// lock on it: everyone can lock a file that everyone may read.
+///
+/// What an agent has done through root's helper makes room among that
+/// account's runs of this kind only: however many it starts, the record of
+/// what others did stays.
+fn prune(base: &Path, beginner: &Beginner) {
     let Ok(entries) = fs::read_dir(base) else {
         return;
     };
+    #[cfg(feature = "system")]
+    let helped = beginner.level.is_some();
+    #[cfg(not(feature = "system"))]
+    let helped = false;
+    let user = user_of(&beginner.whose);
     let mut runs: Vec<(u64, PathBuf)> = entries
         .flatten()
-        .filter_map(|entry| Some((read_record(&entry.path())?.started, entry.path())))
+        .filter_map(|entry| Some((read_record(&entry.path())?, entry.path())))
+        .filter(|(record, _)| record.by_helper() == helped && (!helped || record.user == user))
+        .map(|(record, path)| (record.started, path))
         .collect();
     runs.sort_by_key(|run| std::cmp::Reverse(run.0));
     for (_, path) in runs.into_iter().skip(KEPT - 1) {
         // `run.json` first: without it a half-removed run is no run any more.
-        if !locked(&path) && fs::remove_file(path.join("run.json")).is_ok() {
+        let over = state(&path).is_some_and(|(running, _)| !running);
+        if over && fs::remove_file(path.join("run.json")).is_ok() {
             let _ = fs::remove_dir_all(&path);
         }
     }
@@ -580,6 +626,10 @@ pub struct Look {
 /// Start a change that outlives this process, and learn its number. Only what
 /// `ask.rs` allowed can be started.
 pub fn start(allowed: Allowed) -> Result<NewRun, Failure> {
+    #[cfg(feature = "system")]
+    if allowed.through_helper() {
+        return crate::helper::start(allowed);
+    }
     let task = allowed.into_task()?;
     let not_started = |why: &dyn std::fmt::Display| {
         Failure::new(
@@ -752,6 +802,10 @@ pub fn stop(id: &str) -> Result<(), Failure> {
         ));
     }
     if root_run && euid() != 0 {
+        #[cfg(feature = "system")]
+        if record.by_helper() {
+            return crate::helper::stop(id);
+        }
         return Err(Failure::new(
             FailureKind::NeedsAdmin,
             "This run is the administrator's, and only administrator access stops it.",

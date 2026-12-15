@@ -135,6 +135,22 @@ pub struct RunRecord {
     /// As [`RunTask::confirmed_by`] had it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmed_by: Option<String>,
+    /// The level of the grant it ran under, where root's helper started it.
+    /// Text and no [`crate::grant::Level`]: both roots read these files, and
+    /// the older program in one of them may not know every level.
+    #[cfg(feature = "system")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+}
+
+impl RunRecord {
+    /// Whether root's helper started it for an agent. Only root writes there.
+    pub fn by_helper(&self) -> bool {
+        #[cfg(feature = "system")]
+        return self.level.is_some();
+        #[cfg(not(feature = "system"))]
+        false
+    }
 }
 
 /// One entry of `runs.list`: the run's `run.json`, with its end when there is

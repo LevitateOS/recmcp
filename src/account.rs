@@ -79,14 +79,14 @@ fn cannot_become(name: &str, error: &io::Error) -> anyhow::Error {
     )
 }
 
-struct Account {
+pub(crate) struct Account {
     name: CString,
-    uid: u32,
+    pub(crate) uid: u32,
     gid: u32,
     home: PathBuf,
 }
 
-fn named(name: &str) -> anyhow::Result<Option<Account>> {
+pub(crate) fn named(name: &str) -> anyhow::Result<Option<Account>> {
     let name = CString::new(name)?;
     let found = passwd_entry(|entry, buffer, length, found| unsafe {
         libc::getpwnam_r(name.as_ptr(), entry, buffer, length, found)
@@ -240,7 +240,7 @@ fn own_path(home: &Path, inherited: Option<OsString>) -> OsString {
         .unwrap_or_else(|_| USUAL_PATH.into())
 }
 
-fn close_from(first: u32) -> io::Result<()> {
+pub(crate) fn close_from(first: u32) -> io::Result<()> {
     let closed =
         checked(unsafe { libc::syscall(libc::SYS_close_range, first, u32::MAX, 0) as i32 });
     if closed.is_ok() {

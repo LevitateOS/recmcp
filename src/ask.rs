@@ -136,6 +136,9 @@ pub struct Allowed {
     prepared: Prepared,
     confirmed_by: ConfirmedBy,
     new_pass: Option<String>,
+    /// It needs root, and root's helper does it under the account's grant.
+    #[cfg(feature = "system")]
+    through_helper: bool,
 }
 
 /// What became of an [`Allowed`].
@@ -163,6 +166,12 @@ impl Allowed {
             Prepared::Run(_) => run::start(self).map(Done::Run),
             Prepared::Read(read) => read.carry_out_unasked().map(Done::Answer),
         }
+    }
+
+    /// Whether [`run::start`] hands it to root's helper.
+    #[cfg(feature = "system")]
+    pub(crate) fn through_helper(&self) -> bool {
+        self.through_helper
     }
 
     /// The task of its run.
@@ -222,7 +231,17 @@ pub fn need(
             op.name
         )));
     }
-    if ops::needs_root(op, &binding.args) {
+    // Where a grant of the person's lets root's helper do it, that goes on. A
+    // program that has another place for administrator access has no helper.
+    #[cfg(feature = "system")]
+    let through_helper = ops::needs_root(op, &binding.args) && caller.options.admin_at.is_none();
+    #[cfg(not(feature = "system"))]
+    let through_helper = false;
+    #[cfg(feature = "system")]
+    if through_helper {
+        crate::helper::may(op, &binding.args)?;
+    }
+    if ops::needs_root(op, &binding.args) && !through_helper {
         return Err(ops::needs_admin(caller.options.admin_at.as_deref()).into());
     }
     let mut context = Context::new(caller.surface, caller.options.dev, caller.side.by());
@@ -238,10 +257,16 @@ pub fn need(
             prepared,
             confirmed_by,
             new_pass,
+            #[cfg(feature = "system")]
+            through_helper,
         })
     };
 
-    if unasked(&binding) {
+    // The grant was the yes to what can be thrown away again. What somebody
+    // changed in the spare root by hand cannot.
+    let granted =
+        through_helper && binding.args.get("discard").and_then(Value::as_bool) != Some(true);
+    if granted || unasked(&binding) {
         return allowed(ConfirmedBy::Nobody, None);
     }
     let answers = host.answers();

@@ -16,6 +16,7 @@
 //! | [`web`] | the files of the pages |
 //! | [`clean`] | strangers' text |
 //! | [`account`] | whose rights this process has |
+//! | `grant`, `helper` | with the feature `system`: what a person allowed the agent to change in the system, and the part that runs as root and holds it to that |
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -23,6 +24,10 @@ use std::sync::OnceLock;
 pub mod account;
 pub mod ask;
 pub mod clean;
+#[cfg(feature = "system")]
+pub mod grant;
+#[cfg(feature = "system")]
+pub mod helper;
 pub mod mcp;
 pub mod ops;
 pub mod run;
