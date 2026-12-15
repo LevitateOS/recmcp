@@ -15,6 +15,11 @@ path = "src/lib.rs"
 name = "recmcp"
 path = "src/main.rs"
 
+[features]
+# The operations for recab, releases, services, logs, disks and the network,
+# for a program on a full system. AcornOCI's build leaves them out.
+system = []
+
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }

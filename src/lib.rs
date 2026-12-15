@@ -7,7 +7,7 @@
 //!
 //! | Module | Holds |
 //! | --- | --- |
-//! | [`ops`] | a row of the table ([`ops::Op`]), its checks, how a read runs; the sets [`ops::recipe`] and [`ops::container`] |
+//! | [`ops`] | a row of the table ([`ops::Op`]), its checks, how a read runs; the sets [`ops::recipe`] and [`ops::container`], and with the feature `system` [`ops::recab`] and [`ops::system`] (recab, releases, services, logs, disks, network) |
 //! | [`wire`] | [`wire::Failure`], and the task, record and lines of a run |
 //! | [`run`] | one change as a process of its own, and looking at runs |
 //! | [`ask`] | the question, and [`ask::Allowed`], the only way to a change |

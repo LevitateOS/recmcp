@@ -36,7 +36,11 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub mod container;
+#[cfg(feature = "system")]
+pub mod recab;
 pub mod recipe;
+#[cfg(feature = "system")]
+pub mod system;
 
 // ------------------------------------------------------------------ the table
 
