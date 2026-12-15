@@ -1,7 +1,6 @@
 # recmcp on full systems
 
-Design, 2026-12-15. A proposal: nothing here is built, and section 8 waits for
-the owner.
+Design, 2026-12-15, accepted by the owner the same day. Nothing here is built.
 
 recmcp is the MCP server of AcornOCI, the container system. This design brings it
 to LevitateOS, EmberOS and AcornOS, which are made to be run by the person's own
@@ -151,11 +150,12 @@ asked. recweb and the desktop apps show the same runs.
 Not built: HTTP, several computers in one server, and anything that calls a model
 or starts an agent (REQ-3).
 
-## 8. For the owner to decide
+## 8. Decided by the owner, 2026-12-15
 
-1. **May an agent change the system under a grant?** This replaces REQ-32, which
-   says never. Recommended: yes.
-2. **Does `prepare` go on without a question each time?** Your decision of
-   14 December, "every install asks", was for AcornOCI. Recommended: yes, no
-   question, or no unattended maintenance is possible.
-3. **How long does a grant last by default?** Recommended: 8 hours.
+Accepted as designed:
+
+1. **An agent may change the system under a grant** the person gives once. This
+   replaces REQ-32, which says never.
+2. **`prepare` goes on without a question each time.** "Every install asks", of
+   14 December, stays the rule for AcornOCI and for the person's own software.
+3. **A grant lasts 8 hours** unless the person says otherwise.
