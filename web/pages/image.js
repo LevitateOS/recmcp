@@ -28,7 +28,7 @@ export const page = {
     const file = await ask("image.containerfile", {}, options);
     const about = await quiet(ask("container.about", {}, options));
     const me = await quiet(hello());
-    return { file, work: Boolean(about && about.folders && about.folders.work), container: (me && me.container) || "" };
+    return { file, work: Boolean(about && about.folders && about.folders.work), container: (me && me.system) || "" };
   },
 
   draw(data) {

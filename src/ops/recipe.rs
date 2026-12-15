@@ -20,6 +20,9 @@ use std::time::Duration;
 /// (both places).
 const JSON_SCHEMA: Schema = Schema::Version(1);
 
+/// Where Recipe keeps the system's recipes, sources and records.
+const SYSTEM_STORE: &str = "/var/lib/recipe";
+
 const PLACE: Argument = Argument::new("place", Kind::Place);
 const NAME: Argument = Argument::new("name", Kind::Name);
 const NAMES: Argument = Argument::new("names", Kind::Names);
@@ -29,7 +32,7 @@ const KEEP: Argument = Argument::new("keep", Kind::Bool).optional();
 pub static OPS: &[Op] = &[
     Op {
         name: "recipe.list",
-        arguments: &[],
+        arguments: &[PLACE.optional()],
         who: Who::Person,
         answer: Answer::Json,
         changes: false,
@@ -85,7 +88,7 @@ pub static OPS: &[Op] = &[
     },
     Op {
         name: "recipe.read",
-        arguments: &[NAME],
+        arguments: &[NAME, PLACE.optional()],
         who: Who::Person,
         answer: Answer::Text,
         changes: false,
@@ -93,7 +96,7 @@ pub static OPS: &[Op] = &[
     },
     Op {
         name: "recipe.info",
-        arguments: &[NAME],
+        arguments: &[NAME, PLACE.optional()],
         who: Who::Person,
         answer: Answer::Json,
         changes: false,
@@ -354,7 +357,7 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
     let prepared = match call.name() {
         "recipe.list" => read(
             &programs.recipe,
-            with_store(words(&["list", "--json"]), programs),
+            with_catalog(words(&["list", "--json"]), programs, everyone),
             Single::Json(JSON_SCHEMA),
             READ_LIMIT,
         ),
@@ -405,13 +408,13 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
         // `recipe info` says which file the recipe is; the answer is that file.
         "recipe.read" => read(
             &programs.recipe,
-            with_store(words(&["info", name]), programs),
+            with_catalog(words(&["info", name]), programs, everyone),
             Single::RecipeText,
             READ_LIMIT,
         ),
         "recipe.info" => read(
             &programs.recipe,
-            with_store(words(&["info", name, "--json"]), programs),
+            with_catalog(words(&["info", name, "--json"]), programs, everyone),
             Single::Json(JSON_SCHEMA),
             READ_LIMIT,
         ),
@@ -633,6 +636,18 @@ fn with_store(mut arguments: Vec<String>, programs: &Programs) -> Vec<String> {
         arguments.push(store.display().to_string());
     }
     arguments
+}
+
+/// [`with_store`] for a read of the catalog. For `everyone` that is the
+/// system's own, which an account has no store of its own for.
+fn with_catalog(arguments: Vec<String>, programs: &Programs, everyone: bool) -> Vec<String> {
+    if programs.store.is_none() && everyone {
+        let mut arguments = arguments;
+        arguments.push("--package-root".to_string());
+        arguments.push(SYSTEM_STORE.to_string());
+        return arguments;
+    }
+    with_store(arguments, programs)
 }
 
 /// `--approve NAME=DIGEST` for each recipe the person was asked about: the

@@ -39,9 +39,9 @@ const STATUS = {
   refused: 409,
 };
 
-let known = { container: "" };
+let known = { system: "" };
 
-// What the page learned about this container from a tool's own result.
+// What the page learned about this system from a tool's own result.
 export function learn(facts) {
   known = { ...known, ...facts };
 }
@@ -100,9 +100,9 @@ function hostRefusal(error) {
   if (!(error instanceof HostError)) return error;
   switch (error.kind) {
     case "no-host":
-      return new Refusal("failed", "This page is not inside a chat window, so it cannot ask the container anything.");
+      return new Refusal("failed", "This page is not inside a chat window, so it cannot ask the system anything.");
     case "timeout":
-      return Object.assign(new Refusal("gone", "This page asks the container through your chat window, and no answer came in time. Try again, or ask your agent."), {
+      return Object.assign(new Refusal("gone", "This page asks the system through your chat window, and no answer came in time. Try again, or ask your agent."), {
         title: "Your chat window did not answer",
       });
     case "closed":
@@ -118,7 +118,7 @@ function hostRefusal(error) {
       }
       return new Refusal(
         "refused",
-        `Your chat window did not let this page ask the container (it said: ${error.text.replace(/[.\s]+$/, "")}). Ask your agent instead.`,
+        `Your chat window did not let this page ask the system (it said: ${error.text.replace(/[.\s]+$/, "")}). Ask your agent instead.`,
       );
   }
 }
@@ -182,7 +182,7 @@ function nameList(programs) {
 function tellModel(verb, op, args, answer) {
   const programs = programsOf(args, answer);
   if (!VERBS[op] || !programs.length) return;
-  const where = known.container && PLAIN_NAME.test(known.container) ? known.container : "the container";
+  const where = known.system && PLAIN_NAME.test(known.system) ? known.system : "this system";
   updateContext(`The person ${verb === "start" ? `started ${VERBS[op][0]}` : VERBS[op][1]} ${nameList(programs)} in ${where}.`);
 }
 
@@ -300,13 +300,13 @@ export async function runs() {
   return answer && Array.isArray(answer.runs) ? answer.runs : [];
 }
 
-// Which shell this is: one place, "in this container".
+// Which shell this is: one place, "for you".
 export async function hello() {
   return {
     shell: "mcp",
     places: ["me"],
-    container: known.container || "",
-    host: known.container || "",
+    system: known.system || "",
+    host: known.system || "",
     signed_in: true,
     admin: false,
     roots: 1,

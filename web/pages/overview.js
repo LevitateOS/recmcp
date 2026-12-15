@@ -47,7 +47,7 @@ export const page = {
 
   draw(data) {
     const about = data.about || {};
-    const name = cut(about.name || data.hello.container || "This container", 60);
+    const name = cut(about.name || data.hello.system || "This container", 60);
     const programs = mePackages(data.installed);
     const updates = (data.updates && data.updates.updates) || [];
     const going = data.seen.filter((run) => run && run.running);
@@ -118,7 +118,7 @@ export const page = {
 
     // What only the person can do: the engine is theirs.
     const image = cut(about.image || IMAGE, 120);
-    const host = cut(about.name || data.hello.container || "acornoci", 60);
+    const host = cut(about.name || data.hello.system || "acornoci", 60);
     const commands = [
       `docker pull ${image}`,
       `docker rm -f ${host}`,

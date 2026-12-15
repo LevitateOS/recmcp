@@ -75,7 +75,7 @@ export const page = {
       }
     }
     const me = await quiet(hello());
-    return { listing, file, problem, roots, home: named.home || roots[0] || "/", container: (me && me.container) || "" };
+    return { listing, file, problem, roots, home: named.home || roots[0] || "/", container: (me && me.system) || "" };
   },
 
   draw(data) {

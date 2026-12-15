@@ -69,7 +69,7 @@ const state = {
   flashText: "",
   flashTimer: 0,
   focusFirst: false,
-  container: "",
+  system: "",
   // The first picture is drawn once; a person's own move ends the wait for it.
   opened: false,
   moved: false,
@@ -147,7 +147,7 @@ function bar() {
     rail.append(two.link);
     state.links.push(one, two);
   }
-  state.nameLabel = el("span", { class: "nm" }, "Container");
+  state.nameLabel = el("span", { class: "nm" }, "System");
   const id = el("span", { class: "id" }, logo(), state.nameLabel);
   state.nav = nav;
   state.menu = el("details", { class: "mbtn" }, el("summary", {}, "Pages"), rail);
@@ -293,9 +293,9 @@ function markRail(route) {
 }
 
 function setName(name) {
-  if (!name || name === state.container) return;
-  state.container = name;
-  api.learn({ container: name });
+  if (!name || name === state.system) return;
+  state.system = name;
+  api.learn({ system: name });
   if (state.nameLabel) state.nameLabel.textContent = name;
 }
 
@@ -454,7 +454,7 @@ async function show(route, auto, moved = false, first = false) {
   const failure = (error) => {
     if (token !== state.seq) return;
     if (first) {
-      setStatus(`This page could not read more from the container. ${error && error.text ? error.text : error && error.message ? error.message : ""}`.trim());
+      setStatus(`This page could not read more from the system. ${error && error.text ? error.text : error && error.message ? error.message : ""}`.trim());
       return;
     }
     failWith(error, route);
@@ -532,7 +532,7 @@ function plainTitle(tool, data) {
   if (data && data.declined === true) return NOTHING[tool] || "Nothing was changed";
   if (TITLES[tool]) return TITLES[tool];
   const page = data && typeof data.page === "string" ? data.page : "";
-  return page ? page.charAt(0).toUpperCase() + page.slice(1) : state.container || "Container";
+  return page ? page.charAt(0).toUpperCase() + page.slice(1) : state.system || "System";
 }
 
 // What the tool said, in words: all this page can show when it may call nothing.
@@ -546,7 +546,7 @@ function picture(title, text) {
     "div",
     { class: "stack" },
     el("div", { class: "hd" }, el("div", {}, el("h1", {}, title))),
-    panel(null, {}, ...(lines.length ? lines.map((one) => el("p", {}, one)) : [el("p", { class: "dim" }, "The container said nothing.")])),
+    panel(null, {}, ...(lines.length ? lines.map((one) => el("p", {}, one)) : [el("p", { class: "dim" }, "The system said nothing.")])),
   );
 }
 
@@ -590,7 +590,7 @@ function onResult(result) {
   state.heard = true;
   if (state.moved) return;
   const data = api.dataOf(result) || {};
-  if (typeof data.container === "string") setName(data.container);
+  if (typeof data.system === "string") setName(data.system);
   const tool = host.info().toolName;
   state.opened = true;
   if (result.isError === true) {
@@ -637,7 +637,7 @@ function silenceHint() {
   return panel(
     "Your chat window has not answered yet",
     { tone: "open" },
-    el("p", {}, "This page asks the container through your chat window, and the window has said nothing. It may not let a page do that, or it is busy."),
+    el("p", {}, "This page asks the system through your chat window, and the window has said nothing. It may not let a page do that, or it is busy."),
     el("p", {}, "Wait a little, or ask your agent instead."),
   );
 }

@@ -184,7 +184,7 @@ export const page = {
         const here = recipes.length - hidden;
         footer.append(`${counted(here, "program runs", "programs run")} here. `);
         if (hidden || showAll) {
-          if (!showAll) footer.append(`${counted(hidden, "more recipe cannot", "more recipes cannot")} run in this container. `);
+          if (!showAll) footer.append(`${counted(hidden, "more recipe cannot", "more recipes cannot")} run on this system. `);
           footer.append(el("button", { class: "l", type: "button", onclick: () => { showAll = !showAll; paint(); } },
             showAll ? "Show only what runs here" : "Show all, with the reason for each"));
         }

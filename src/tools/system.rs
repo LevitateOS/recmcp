@@ -1,0 +1,854 @@
+//! The tools of a full system: what the computer is and what needs attention
+//! (`system`), its logs, the spare root (`prepare_root`), and software for
+//! everyone, which goes into the spare root. Behind the feature `system`.
+//!
+//! A change here needs the grant of the account ([`crate::grant`]) and goes
+//! through root's helper; the tools say that before anything else, and name
+//! the command the person can type where there is none.
+
+use super::{
+    account_name, args, bad, bytes_words, go, nothing_reply, op_named, read, refused, reply, text_of, texts_of, word,
+    world_for, Caller, Doc, Out, Plan,
+};
+use crate::ask::{ConfirmedBy, Question, Stop};
+use crate::grant::{self, Level, Standing};
+use crate::helper;
+use crate::ops::{self, Op};
+use crate::run::unix_secs;
+use crate::wire::FailureKind;
+use serde_json::{json, Map, Value};
+
+/// What a change that went into the spare root says, after it began.
+const SPARE: &str = "It goes into the spare root, and the running system stays as it is. Nothing there is active until the computer starts into that root; `system` says which root starts next.";
+/// A change under a grant asks nobody.
+const GRANTED: &str = "The grant of this account allowed it, so nobody was asked.";
+
+// ------------------------------------------------------- software for everyone
+
+/// What a change for everyone comes to: nothing to ask, because the grant was
+/// the yes, and nothing for Recipe to approve, because it refuses `--approve`
+/// with `--system`. Nobody is asked, but the helper holds the change to its
+/// grant ([`crate::ask::need`]).
+pub(super) fn plan_everyone(caller: &Caller, op: &'static Op, args: &Value) -> Result<Plan, Stop> {
+    let checked = ops::check(op, args, caller.side.by())?;
+    let mut args = checked.args();
+    let names = match op.name {
+        "recipe.install" | "recipe.remove" => vec![text_of(&args, "name")],
+        "recipe.update" => texts_of(&args, "names"),
+        other => {
+            return Err(bad(format!(
+                "`{}` is not a change for everyone that goes into the spare root. Those are install, update and remove.",
+                word(other, 60)
+            )))
+        }
+    };
+    if let Some(map) = args.as_object_mut() {
+        for key in ["keep", "only_program"] {
+            match map.get(key) {
+                None => {}
+                Some(Value::Bool(false)) if key == "only_program" => {
+                    map.remove(key);
+                }
+                Some(_) => {
+                    return Err(refused(format!(
+                        "`{key}` is only for your own software (`place` `me`). Software for everyone goes through root's helper, which takes no options. Nothing was changed."
+                    )))
+                }
+            }
+        }
+    }
+    Ok(Plan {
+        op,
+        args,
+        question: None,
+        approvals: Vec::new(),
+        programs: names.into_iter().map(|name| (name, String::new())).collect(),
+        nothing: None,
+        left_out: Vec::new(),
+    })
+}
+
+/// Begin one change for everyone and say what it is.
+fn begin(caller: &Caller, tool: &'static str, change: &str, args: Value, present: &str) -> Out {
+    let op = op_named(caller, change)?;
+    let plan = plan_everyone(caller, op, &args)?;
+    started(caller, tool, &plan, present)
+}
+
+fn started(caller: &Caller, tool: &'static str, plan: &Plan, present: &str) -> Out {
+    let started = go(caller, tool, plan, None)?;
+    let mut more = Vec::new();
+    if started.confirmed == ConfirmedBy::Nobody {
+        more.push(GRANTED.to_string());
+    }
+    more.push(SPARE.to_string());
+    super::started_reply_with(caller, plan, started, present, &more)
+}
+
+/// One program in a call: Recipe takes one name for everyone.
+fn one(tool: &str, names: &[String]) -> Result<(), Stop> {
+    if names.len() == 1 {
+        return Ok(());
+    }
+    Err(bad(format!(
+        "`{tool}` with `for` `everyone` takes one program in a call, and {} came. Call it once for each: {}.",
+        names.len(),
+        names.iter().map(|name| word(name, 80)).collect::<Vec<_>>().join(", ")
+    )))
+}
+
+pub(super) fn install_everyone(caller: &Caller, names: Vec<String>) -> Out {
+    one("install", &names)?;
+    // The system's own recipes are the ones that can go there.
+    let world = world_for(caller, true)?;
+    let entry = world.pick(&names[0], None)?;
+    if let Some(why) = super::why_not_for(entry, true) {
+        return Err(refused(format!(
+            "Nothing was changed. `{}` cannot be installed: Recipe says: {}",
+            word(&names[0], 80),
+            super::sentence(&why, 300)
+        )));
+    }
+    begin(caller, "install", "recipe.install", json!({"place": "everyone", "name": names[0]}), "Installing for everyone:")
+}
+
+pub(super) fn update_everyone(caller: &Caller, names: Vec<String>) -> Out {
+    let updates = read(caller, "recipe.updates", json!({"place": "everyone"}))?;
+    let waiting: Vec<String> = updates["updates"].as_array().into_iter().flatten().map(|update| text_of(update, "name")).collect();
+    let mut left_out: Vec<Value> = Vec::new();
+    let mut chosen: Vec<String> = Vec::new();
+    if names.is_empty() {
+        chosen = waiting;
+    } else {
+        for name in &names {
+            let plain = name.rsplit(':').next().unwrap_or(name);
+            if waiting.iter().any(|each| each == plain) {
+                chosen.push(plain.to_string());
+            } else {
+                left_out.push(json!({"name": plain, "why": "It has no update for everyone: it is not installed there, or its recipe is as new as the installed one."}));
+            }
+        }
+    }
+    chosen.sort();
+    chosen.dedup();
+    if chosen.is_empty() {
+        let op = op_named(caller, "recipe.update")?;
+        let nothing = if left_out.is_empty() {
+            "Nothing to update: every program of the system is as new as its recipe."
+        } else {
+            "Nothing was updated, and nobody was asked."
+        };
+        return nothing_reply(&Plan {
+            op,
+            args: json!({}),
+            question: None,
+            approvals: Vec::new(),
+            programs: Vec::new(),
+            nothing: Some(nothing.to_string()),
+            left_out,
+        });
+    }
+    let op = op_named(caller, "recipe.update")?;
+    let mut plan = plan_everyone(caller, op, &json!({"place": "everyone", "names": chosen}))?;
+    plan.left_out = left_out;
+    started(caller, "update", &plan, "Updating for everyone:")
+}
+
+pub(super) fn remove_everyone(caller: &Caller, names: Vec<String>, keep: bool) -> Out {
+    one("remove", &names)?;
+    if keep {
+        return Err(refused(
+            "`keep_files` is only for your own software (`for` `me`). Software for everyone goes through root's helper, which takes no options. Nothing was changed.",
+        ));
+    }
+    let plain = names[0].rsplit(':').next().unwrap_or(&names[0]).to_string();
+    let installed = read(caller, "recipe.installed", json!({"place": "everyone"}))?;
+    if !installed["packages"].as_array().into_iter().flatten().any(|package| text_of(package, "name") == plain) {
+        return Err(refused(format!(
+            "`{}` is not installed for everyone, so there is nothing to remove. `installed` with `for` `everyone` lists what is.",
+            word(&plain, 80)
+        )));
+    }
+    begin(caller, "remove", "recipe.remove", json!({"place": "everyone", "name": names[0]}), "Removing for everyone:")
+}
+
+// ----------------------------------------------------------------- prepare_root
+
+pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
+    let a = args(arguments, "prepare_root", &["what", "discard", "reinstall"])?;
+    let (discard, reinstall) = (a.flag("discard")?, a.flag("reinstall")?);
+    let (name, title) = match a.need("what")? {
+        "copy" if reinstall => return Err(bad("`reinstall` goes with `what` `update`.")),
+        "copy" => ("recab.copy", "Making the spare root a copy of the running root."),
+        "update" => ("recab.update", if reinstall { "Installing the release again into the spare root." } else { "Installing the newest release into the spare root." }),
+        _ => return Err(bad("`what` is `copy` or `update`.")),
+    };
+    let mut change = Map::new();
+    for (key, set) in [("discard", discard), ("reinstall", reinstall)] {
+        if set {
+            change.insert(key.to_string(), json!(true));
+        }
+    }
+    let op = op_named(caller, name)?;
+    let change = Value::Object(change);
+    let checked = ops::check(op, &change, caller.side.by())?;
+    let question = if discard { Some(lost(caller, name == "recab.update", reinstall)?) } else { None };
+    let plan = Plan {
+        op,
+        args: checked.args(),
+        question,
+        approvals: Vec::new(),
+        programs: Vec::new(),
+        nothing: None,
+        left_out: Vec::new(),
+    };
+    let started = go(caller, "prepare_root", &plan, None)?;
+    let Some(id) = started.run.clone() else {
+        return Err(super::failed("The change did not start a run. This is a fault in this program."));
+    };
+    let ended = super::quick(caller, &id)?;
+    let mut doc = Doc::new();
+    doc.line(format!("{title} Run {id}."));
+    match started.confirmed {
+        ConfirmedBy::Nobody => {
+            doc.line(GRANTED);
+        }
+        other => {
+            doc.line(super::confirmed_words(other));
+        }
+    }
+    doc.line(if name == "recab.copy" {
+        "The spare root is a copy only when the run has finished. The running system stays as it is, and the spare root starts only if somebody chooses it."
+    } else {
+        "When the run has finished the spare root holds the release. Nothing there is active until the computer starts into it; `system` says which root starts next."
+    });
+    doc.line(if ended.is_some() {
+        "It has already finished, and it went well.".to_string()
+    } else {
+        format!("Next: `run_status` with run=\"{id}\" and wait_secs=45.")
+    });
+    reply(doc, json!({"run": id, "confirmed_by": super::confirmed_name(started.confirmed)}))
+}
+
+/// What is lost by throwing away what was done by hand in the spare root, from
+/// what recab says about it. The same state gives the same words.
+fn lost(caller: &Caller, update: bool, reinstall: bool) -> Result<Question, Stop> {
+    let standing = grant::standing();
+    let mut text = format!("Throw away what was changed by hand in the spare root of {}:\n", crate::mcp::system());
+    match status(caller, &standing) {
+        Ok(status) => {
+            let (booted, other) = (super::plain_word(&text_of(&status, "booted"), 20), super::plain_word(&text_of(&status, "other"), 20));
+            if status["other_changed"].as_bool() == Some(true) {
+                text.push_str(&format!("Root {other} was changed by hand after recab or Recipe last wrote it. Those changes are lost. `recab compare` lists them.\n"));
+            } else {
+                text.push_str(&format!("recab does not report anything changed by hand in root {other}. What is there is overwritten all the same.\n"));
+            }
+            match status["other_holds"].as_str() {
+                Some("previous") => text.push_str("It holds the previous system. After this there is no previous system to start.\n"),
+                Some("update") => text.push_str("It holds an update that has not run yet. That is overwritten too.\n"),
+                _ => {}
+            }
+            if status["other_writing"]["since"].is_string() {
+                text.push_str("A Recipe write into it is not recorded as finished: it may still be running. What it wrote stays, and this overwrites it.\n");
+            }
+            text.push_str(&if update {
+                format!("Then the {} is installed into root {other}.\n", if reinstall { "release the system has" } else { "newest release" })
+            } else {
+                format!("Then root {other} is a fresh copy of root {booted}.\n")
+            });
+            text.push_str(&format!("Root {booted} is not changed.\n"));
+        }
+        Err(why) => text.push_str(&format!("What was changed there is not known, because recab's state could not be read: {why}\nAll of it is lost.\n")),
+    }
+    text.push_str(&format!("Command: sudo recab {}{} --discard-changes", if update { "update" } else { "copy" }, if reinstall { " --reinstall" } else { "" }));
+    super::question(text, "Discard the changes", "Do not discard them")
+}
+
+// ----------------------------------------------------------------------- system
+
+/// A read that failed, in words.
+fn why(stop: Stop) -> String {
+    match stop {
+        Stop::Failed(failure) => super::sentence(&failure.text, 300),
+        _ => "it was not answered.".to_string(),
+    }
+}
+
+/// What recab says of the roots. Where this account may not read it and has a
+/// grant, root's helper reads it.
+fn status(caller: &Caller, standing: &Standing) -> Result<Value, String> {
+    let answer = match read(caller, "recab.status", json!({})) {
+        Ok(answer) => answer,
+        Err(Stop::Failed(failure)) if failure.kind == FailureKind::NeedsAdmin && standing.level >= Level::Prepare => {
+            helper::read("recab.status").map_err(|failure| super::sentence(&failure.text, 300))?
+        }
+        Err(Stop::Failed(failure)) if failure.kind == FailureKind::NeedsAdmin => {
+            return Err(format!(
+                "{} {}",
+                super::sentence(&failure.text, 200),
+                standing.why.clone().unwrap_or_default()
+            ))
+        }
+        Err(other) => return Err(why(other)),
+    };
+    if answer["available"].as_bool() == Some(false) {
+        return Err(super::sentence(&text_of(&answer, "why"), 300));
+    }
+    Ok(answer)
+}
+
+/// One part of the answer: its lines, and the answer it was made from.
+struct Part {
+    lines: Vec<String>,
+    data: Value,
+}
+
+type Found = Result<Part, String>;
+
+/// The parts of `system` that can be asked for alone.
+const PARTS: &[&str] = &["roots", "release", "services", "disks", "network"];
+
+pub(super) fn system(arguments: &Value, caller: &Caller) -> Out {
+    let a = args(arguments, "system", &["part"])?;
+    let only = match a.text("part")? {
+        None => None,
+        Some(part) if PARTS.contains(&part) => Some(part),
+        Some(_) => return Err(bad("`part` is `roots`, `release`, `services`, `disks` or `network`.")),
+    };
+    let standing = grant::standing();
+    let full = only.is_some();
+    let wants = |name: &str| only.is_none() || only == Some(name);
+    let mut attention: Vec<String> = Vec::new();
+    let mut failed_units: Vec<String> = Vec::new();
+
+    let mut found: Vec<(&str, &str, Found)> = Vec::new();
+    // `system.about` also says how many roots there are.
+    let about = (only.is_none() || only == Some("roots")).then(|| read(caller, "system.about", json!({})).map_err(why));
+    if only.is_none() {
+        if let Some(about) = &about {
+            found.push(("system", "System", about.as_ref().map(|about| about_part(about, &mut failed_units)).map_err(Clone::clone)));
+        }
+    }
+    let roots = about.as_ref().and_then(|about| about.as_ref().ok()).and_then(|about| about["roots"].as_u64());
+    if wants("roots") {
+        found.push(("roots", "Roots", roots_part(caller, &standing, roots, full, &mut attention)));
+    }
+    if wants("release") {
+        found.push(("release", "Release", release_part(caller, full, &mut attention)));
+    }
+    if wants("services") {
+        found.push(("services", "Services", services_part(caller, full, &mut failed_units)));
+    }
+    if wants("disks") {
+        found.push(("disks", "Disks", disks_part(caller, full, &mut attention)));
+    }
+    if wants("network") {
+        found.push(("network", "Network", network_part(caller, full)));
+    }
+    failed_units.sort();
+    failed_units.dedup();
+    if !failed_units.is_empty() {
+        let shown: Vec<String> = failed_units.iter().take(12).map(|unit| word(unit, 80)).collect();
+        attention.insert(
+            0,
+            format!(
+                "{} failed: {}{}. `logs` with `service` says why.",
+                if failed_units.len() == 1 { "One service".to_string() } else { format!("{} services", failed_units.len()) },
+                shown.join(", "),
+                if failed_units.len() > 12 { " and more" } else { "" }
+            ),
+        );
+    }
+
+    let mut doc = Doc::new();
+    for line in standing_lines(&standing) {
+        doc.line(line);
+    }
+    let unread = found.iter().any(|(_, _, part)| part.is_err());
+    if attention.is_empty() {
+        doc.line(if unread { "Nothing that could be read needs attention." } else { "Nothing needs attention." });
+    } else {
+        doc.line("Needs attention:");
+        for item in &attention {
+            doc.line(format!("- {item}"));
+        }
+    }
+    let mut parts = Map::new();
+    let mut data = Value::Null;
+    for (name, title, part) in found {
+        match part {
+            Ok(part) => {
+                doc.line(format!("{title}:"));
+                for line in &part.lines {
+                    doc.line(format!("- {line}"));
+                }
+                parts.insert(name.to_string(), json!(part.lines));
+                if full {
+                    data = part.data;
+                }
+            }
+            Err(why) => {
+                doc.line(format!("{title}: could not be read. {why}"));
+                parts.insert(name.to_string(), json!({"unreadable": why}));
+            }
+        }
+    }
+    let mut structured = json!({
+        "level": standing.level.to_string(),
+        "until": standing.until,
+        "free_sudo": standing.free_sudo,
+        "attention": attention,
+        "parts": parts,
+    });
+    if full {
+        structured["data"] = data;
+    }
+    reply(doc, structured)
+}
+
+/// The first lines: what this agent may change, and how long.
+fn standing_lines(standing: &Standing) -> Vec<String> {
+    let mut lines = Vec::new();
+    let account = account_name();
+    lines.push(match (standing.level, &standing.why) {
+        (Level::Prepare, _) => format!(
+            "This agent (account {account}) may read the system and prepare the spare root, {}.",
+            match standing.until {
+                Some(until) => format!("until {}", grant::moment(until)),
+                None => "until the person takes the grant back".to_string(),
+            }
+        ),
+        (_, Some(why)) => format!(
+            "This agent (account {account}) may read the system, and change this account's own software after the person says yes. It may change nothing else. {why}"
+        ),
+        (_, None) => format!("This agent (account {account}) may read the system and change nothing else."),
+    });
+    if standing.free_sudo {
+        lines.push("This account can do anything as root without a password, so no level limits it: what is said above is what this server allows, not what its programs can do.".to_string());
+    }
+    lines
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or("")
+}
+
+fn elapsed(seconds: u64) -> String {
+    match seconds {
+        0..=119 => format!("{seconds} seconds"),
+        120..=7199 => format!("{} minutes", seconds / 60),
+        7200..=172_799 => format!("{} hours", seconds / 3600),
+        _ => format!("{} days", seconds / 86_400),
+    }
+}
+
+fn about_part(about: &Value, failed: &mut Vec<String>) -> Part {
+    failed.extend(texts_of(about, "failed"));
+    let os = &about["os"];
+    let load: Vec<String> = about["load"].as_array().into_iter().flatten().map(|each| format!("{:.2}", each.as_f64().unwrap_or(0.0))).collect();
+    let (total, available) = (about["memory"]["total"].as_u64().unwrap_or(0), about["memory"]["available"].as_u64().unwrap_or(0));
+    let mut lines = vec![
+        format!(
+            "{}: {} {}, kernel {}.",
+            word(text(about, "host"), 60),
+            word(text(os, "name"), 60),
+            word(text(os, "version"), 40),
+            word(text(about, "kernel"), 60)
+        ),
+        format!(
+            "Up {}, {} processors, load {}, memory {} free of {}.",
+            elapsed(about["uptime_secs"].as_u64().unwrap_or(0)),
+            about["cpus"].as_u64().unwrap_or(0),
+            load.join(" "),
+            bytes_words(available),
+            bytes_words(total)
+        ),
+    ];
+    if about["swap"]["total"].as_u64().unwrap_or(0) > 0 {
+        lines.push(format!(
+            "Swap: {} free of {}.",
+            bytes_words(about["swap"]["free"].as_u64().unwrap_or(0)),
+            bytes_words(about["swap"]["total"].as_u64().unwrap_or(0))
+        ));
+    }
+    Part { lines, data: about.clone() }
+}
+
+fn roots_part(caller: &Caller, standing: &Standing, roots: Option<u64>, full: bool, attention: &mut Vec<String>) -> Found {
+    if roots == Some(1) {
+        return Ok(Part {
+            lines: vec!["This system has one root. There is no spare root, so `prepare_root` and software for everyone have nowhere to go; a change of the system itself needs the person.".to_string()],
+            data: Value::Null,
+        });
+    }
+    let s = status(caller, standing)?;
+    let plain = |key: &str| super::plain_word(text(&s, key), 20);
+    let (booted, other, default, once) = (plain("booted"), plain("other"), plain("boot_default"), plain("next_boot_once"));
+    let starts = if once.is_empty() { default.clone() } else { once.clone() };
+    let startup = text(&s, "startup");
+    let not_default = s["booted_is_default"].as_bool() == Some(false);
+    let mut lines = vec![format!(
+        "Running: root {booted}{}. Spare: root {other}.",
+        if not_default { ", which is not the boot default" } else { "" }
+    )];
+    lines.push(if starts.is_empty() {
+        "Neither root is the boot default.".to_string()
+    } else if once.is_empty() {
+        format!("The next start goes into root {starts}.")
+    } else {
+        format!("The next start goes into root {once}, once.")
+    });
+    let mut spare = Vec::new();
+    match text(&s, "other_holds") {
+        "copy" => spare.push("holds a copy of the running root".to_string()),
+        "update" => spare.push(match s["other_serial"].as_u64() {
+            Some(serial) if serial > 0 => format!("holds an update (release serial {serial}) that has not run yet"),
+            _ => "holds an update that has not run yet".to_string(),
+        }),
+        "previous" => spare.push("holds the previous system".to_string()),
+        _ => {}
+    }
+    spare.push(match s["other_mount"].as_str() {
+        Some(mount) => format!("mounted at {}", word(mount, 80)),
+        None => "not mounted".to_string(),
+    });
+    if s["other_changed"].as_bool() == Some(true) {
+        spare.push("changed by hand since recab or Recipe last wrote it, which `prepare_root` throws away only with `discard`".to_string());
+    }
+    if s["other_bootable"].as_bool() == Some(false) {
+        spare.push("cannot be started: a copy into it did not finish".to_string());
+    } else if s["other_healthy"].as_bool() == Some(false) {
+        spare.push("should not be started: its checks found a problem".to_string());
+    }
+    if s["other_writing"]["since"].is_string() {
+        spare.push("a Recipe write into it is not recorded as finished: it is still running, or it was interrupted".to_string());
+    }
+    lines.push(format!("Root {other}: {}.", spare.join("; ")));
+    if full {
+        for problem in texts_of(&s, "other_problems") {
+            lines.push(format!("Problem found in root {other}: {}", word(&problem, 200)));
+        }
+        if let Some(recorded) = s["other_recorded"].as_str() {
+            lines.push(format!("What root {other} holds was recorded {}.", word(recorded, 40)));
+        }
+    }
+    let failures = texts_of(&s, "new_failures").iter().map(|name| word(name, 60)).collect::<Vec<_>>().join(", ");
+    match startup {
+        "held_back" => {
+            let back = if default.is_empty() || default == booted { other.clone() } else { default.clone() };
+            attention.push(format!(
+                "Root {booted} is running and is not kept{}. The next start goes back to root {back}. The person can keep it: `sudo recab keep`.",
+                if failures.is_empty() { ": a service failed that worked on the other root".to_string() } else { format!(": {failures} failed, which worked on the other root") }
+            ));
+        }
+        "starting" => attention.push(format!("Root {booted} is still starting. It becomes the boot default when it has finished without a new failure.")),
+        "restarting" => attention.push(format!("Root {booted} did not finish starting, so the computer restarts into the boot default.")),
+        "inconclusive" => attention.push(format!("It could not be told whether root {booted} finished starting.")),
+        _ if not_default => attention.push(format!(
+            "Root {booted} is running and is not the boot default.{}",
+            if starts.is_empty() { String::new() } else { format!(" The next start goes into root {starts}.") }
+        )),
+        _ => {}
+    }
+    if s["other_bootable"].as_bool() == Some(false) {
+        attention.push(format!("Root {other} cannot be started: a copy into it did not finish. `prepare_root` with `what` `copy` makes it again."));
+    } else if s["other_healthy"].as_bool() == Some(false) {
+        attention.push(format!("Root {other} should not be started: its checks found a problem. `system` with `part` `roots` names it."));
+    }
+    if !starts.is_empty() && starts != booted && !not_default {
+        attention.push(format!(
+            "A restart is due: the next start goes into root {starts}{}, which holds {}.",
+            if once.is_empty() { "" } else { ", once" },
+            match text(&s, "other_holds") {
+                "update" => "an update that has not run yet",
+                "copy" => "a copy of the running root",
+                "previous" => "the previous system",
+                _ => "something else than the running system",
+            }
+        ));
+    } else if text(&s, "other_holds") == "update" {
+        attention.push(format!("Root {other} holds an update that has not run yet, and the next start does not go into it."));
+    }
+    if s["settings_set_aside"]["fstab"].is_string() {
+        attention.push("A change to /etc/fstab was set aside at a start: mounts belong to the root on a system with two. `recab` says where it is.".to_string());
+    }
+    Ok(Part { lines, data: s })
+}
+
+/// A time of the form `2026-12-15T10:20:30Z`, as Unix seconds.
+fn rfc3339(text: &str) -> Option<u64> {
+    let (date, rest) = text.split_once('T')?;
+    let mut day = date.split('-').map(|part| part.parse::<i32>().ok());
+    let (year, month, mday) = (day.next()??, day.next()??, day.next()??);
+    let end = rest.find(['Z', '+', '-']).unwrap_or(rest.len());
+    let (clock, zone) = rest.split_at(end);
+    let mut time = clock.split(':');
+    let hour: i32 = time.next()?.parse().ok()?;
+    let minute: i32 = time.next()?.parse().ok()?;
+    let second: i32 = time.next().and_then(|second| second.split('.').next()).unwrap_or("0").parse().ok()?;
+    let offset: i64 = match zone {
+        "" | "Z" => 0,
+        zone => {
+            let sign = if zone.starts_with('-') { -1 } else { 1 };
+            let (h, m) = zone[1..].split_once(':')?;
+            sign * (h.parse::<i64>().ok()? * 3600 + m.parse::<i64>().ok()? * 60)
+        }
+    };
+    let mut parts: libc::tm = unsafe { std::mem::zeroed() };
+    parts.tm_year = year - 1900;
+    parts.tm_mon = month - 1;
+    parts.tm_mday = mday;
+    parts.tm_hour = hour;
+    parts.tm_min = minute;
+    parts.tm_sec = second;
+    let seconds = unsafe { libc::timegm(&mut parts) };
+    u64::try_from(seconds - offset).ok()
+}
+
+fn release_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Found {
+    // What the system already knows: nothing here asks the network.
+    let known = read(caller, "release.known", json!({})).map_err(why)?;
+    let installed = &known["installed"];
+    let os = word(text(installed, "os"), 60);
+    let version = word(text(installed, "version"), 40);
+    let mut lines = Vec::new();
+    lines.push(if version.is_empty() {
+        "The release this system was built from is not known.".to_string()
+    } else {
+        format!("Installed: {os} {version}{}.", if text(installed, "date").is_empty() { String::new() } else { format!(", of {}", word(text(installed, "date"), 20)) })
+    });
+    let Some(check) = known["check"].as_object() else {
+        lines.push("No daily check has written an answer yet, so it is not known whether a newer release exists. The person can ask the update channel now: `recupdate check`.".to_string());
+        return Ok(Part { lines, data: known });
+    };
+    let check = Value::Object(check.clone());
+    let age = match check["checked_at"].as_str().and_then(rfc3339) {
+        Some(at) if at <= unix_secs() => format!("{} ago", elapsed(unix_secs() - at)),
+        _ => format!("at {}", word(text(&check, "checked_at"), 40)),
+    };
+    let available = &check["available"];
+    let installed_serial = installed["serial"].as_u64().unwrap_or(0);
+    let unfinished = texts_of(available, "unfinished");
+    let newer = available.is_object()
+        && !(installed_serial > 0 && available["serial"].as_u64().unwrap_or(0) <= installed_serial && unfinished.is_empty());
+    if newer {
+        let newest = word(text(available, "version"), 40);
+        lines.push(format!("Newest known: {newest}{}.", if text(available, "date").is_empty() { String::new() } else { format!(", of {}", word(text(available, "date"), 20)) }));
+        attention.push(if unfinished.is_empty() {
+            format!("A newer release is known: {newest}. `prepare_root` with `what` `update` installs it into the spare root.")
+        } else {
+            format!("Release {newest} is partly installed. `prepare_root` with `what` `update` finishes it in the spare root.")
+        });
+        if full {
+            let notes = text(available, "notes");
+            if !notes.is_empty() {
+                lines.push(format!("What is new: {}", word(notes, 400)));
+            }
+            if let Some(bytes) = available["download_bytes"].as_u64().filter(|bytes| *bytes > 0) {
+                lines.push(format!("Download: {}.", bytes_words(bytes)));
+            }
+        }
+    } else {
+        lines.push("The daily check found nothing newer.".to_string());
+    }
+    lines.push(format!(
+        "That check was made {age}{}. This is what the system knew; it asked nobody. `recupdate check` in a terminal asks the update channel now.",
+        if check["automatic"].as_bool() == Some(false) { ", and automatic checks are off" } else { "" }
+    ));
+    Ok(Part { lines, data: known })
+}
+
+fn services_part(caller: &Caller, full: bool, failed: &mut Vec<String>) -> Found {
+    let list = read(caller, "services.list", json!({})).map_err(why)?;
+    if list["available"].as_bool() == Some(false) {
+        return Err(super::sentence(&text_of(&list, "why"), 300));
+    }
+    let services: Vec<&Value> = list["services"].as_array().into_iter().flatten().collect();
+    let by = |active: &str| services.iter().filter(|service| text(service, "active") == active).count();
+    failed.extend(services.iter().filter(|service| text(service, "active") == "failed").map(|service| text(service, "unit").to_string()));
+    let mut lines = vec![format!(
+        "{} services: {} running, {} failed, {} not running.",
+        services.len(),
+        services.iter().filter(|service| text(service, "active") == "active" && text(service, "sub") == "running").count(),
+        by("failed"),
+        by("inactive")
+    )];
+    if full {
+        for (shown, service) in services.iter().enumerate() {
+            if shown == 120 {
+                lines.push(format!("{} more are not listed.", services.len() - shown));
+                break;
+            }
+            lines.push(format!(
+                "{}: {}/{}, {}",
+                word(text(service, "unit"), 80),
+                word(text(service, "active"), 20),
+                word(text(service, "sub"), 20),
+                word(text(service, "enabled"), 20)
+            ));
+        }
+    }
+    Ok(Part { lines, data: list })
+}
+
+/// The file systems that are real disks, not what the system makes up.
+fn real(fs_type: &str) -> bool {
+    !matches!(fs_type, "tmpfs" | "devtmpfs" | "ramfs" | "squashfs" | "erofs" | "overlay" | "efivarfs" | "proc" | "sysfs" | "cgroup2")
+}
+
+fn disks_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Found {
+    let disks = read(caller, "disks.read", json!({})).map_err(why)?;
+    let mut lines = Vec::new();
+    let mounts: Vec<&Value> = disks["mounts"].as_array().into_iter().flatten().filter(|mount| real(text(mount, "type"))).collect();
+    for mount in mounts.iter().take(if full { 60 } else { 8 }) {
+        let (size, used, free) = (mount["size"].as_u64().unwrap_or(0), mount["used"].as_u64().unwrap_or(0), mount["free"].as_u64().unwrap_or(0));
+        let percent = (used * 100).checked_div(size).unwrap_or(0);
+        lines.push(format!(
+            "{} ({}): {} of {} used, {} free",
+            word(text(mount, "target"), 80),
+            word(text(mount, "type"), 20),
+            bytes_words(used),
+            bytes_words(size),
+            bytes_words(free)
+        ));
+        if size > 0 && percent >= 90 {
+            attention.push(format!("{} is {percent}% full, with {} free.", word(text(mount, "target"), 80), bytes_words(free)));
+        }
+    }
+    if mounts.len() > 8 && !full {
+        lines.push(format!("{} more mounts: `system` with `part` `disks` lists them.", mounts.len() - 8));
+    }
+    if full {
+        fn walk(devices: &Value, depth: usize, lines: &mut Vec<String>) {
+            for device in devices.as_array().into_iter().flatten() {
+                if lines.len() >= 80 {
+                    return;
+                }
+                let shown = |key: &str| match &device[key] {
+                    Value::String(text) => word(text, 60),
+                    Value::Number(number) => number.to_string(),
+                    _ => String::new(),
+                };
+                let fields: Vec<String> = ["type", "size", "fstype", "model"].iter().map(|key| shown(key)).filter(|each| !each.is_empty()).collect();
+                lines.push(format!("{}{}: {}", "  ".repeat(depth), shown("name"), fields.join(", ")));
+                walk(&device["children"], depth + 1, lines);
+            }
+        }
+        walk(&disks["disks"], 0, &mut lines);
+    }
+    if let Some(why) = disks["why"].as_str() {
+        lines.push(format!("The disks could not be listed: {}", super::sentence(why, 200)));
+    }
+    Ok(Part { lines, data: disks })
+}
+
+fn network_part(caller: &Caller, full: bool) -> Found {
+    let network = read(caller, "network.read", json!({})).map_err(why)?;
+    let mut lines = Vec::new();
+    let links = network["links"].as_array().cloned().unwrap_or_default();
+    for link in links.iter().filter(|link| full || text(link, "name") != "lo").take(if full { 40 } else { 6 }) {
+        lines.push(format!(
+            "{}: {}{}",
+            word(text(link, "name"), 30),
+            word(text(link, "state"), 20),
+            match texts_of(link, "addresses") {
+                list if list.is_empty() => String::new(),
+                list => format!(", {}", list.iter().take(4).map(|address| word(address, 60)).collect::<Vec<_>>().join(" "))
+            }
+        ));
+    }
+    match network["gateway"].as_str() {
+        Some(gateway) => lines.push(format!("Gateway: {}.", word(gateway, 60))),
+        None => lines.push(match network["links_why"].as_str() {
+            Some(why) => format!("The links could not be read: {}", super::sentence(why, 200)),
+            None => "There is no default route.".to_string(),
+        }),
+    }
+    let firewall = &network["firewall"];
+    if firewall["available"].as_bool() == Some(true) {
+        let open: Vec<String> = firewall["open"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| format!("{} ({})", word(text(entry, "name"), 40), texts_of(entry, "ports").join(" ")))
+            .collect();
+        lines.push(format!(
+            "Firewall, zone {}: lets in {}.",
+            word(text(firewall, "zone"), 40),
+            if open.is_empty() { "nothing".to_string() } else { open.join(", ") }
+        ));
+    } else {
+        lines.push(format!("Firewall: {}", super::sentence(text(firewall, "why"), 200)));
+    }
+    Ok(Part { lines, data: network })
+}
+
+// ------------------------------------------------------------------------- logs
+
+/// `YYYY-MM-DD HH:MM:SS`, as this computer's clock shows `seconds`.
+fn clock(seconds: u64) -> String {
+    let mut text = [0u8; 32];
+    let length = unsafe {
+        let mut parts: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&(seconds as libc::time_t), &mut parts).is_null() {
+            return format!("second {seconds}");
+        }
+        libc::strftime(text.as_mut_ptr().cast(), text.len(), c"%F %T".as_ptr(), &parts)
+    };
+    String::from_utf8_lossy(&text[..length]).into_owned()
+}
+
+pub(super) fn logs(arguments: &Value, caller: &Caller) -> Out {
+    let a = args(arguments, "logs", &["service", "time", "importance", "text"])?;
+    let mut asked = Map::new();
+    for (key, name) in [("unit", "service"), ("since", "time"), ("text", "text")] {
+        if let Some(value) = a.text(name)? {
+            asked.insert(key.to_string(), json!(value));
+        }
+    }
+    if let Some(importance) = a.number("importance", 0, 7)? {
+        asked.insert("priority".to_string(), json!(importance));
+    }
+    let answer = read(caller, "logs.read", Value::Object(asked))?;
+    let mut doc = Doc::new();
+    if answer["available"].as_bool() == Some(false) {
+        doc.line(format!("The logs could not be read: {}", super::sentence(&text_of(&answer, "why"), 300)));
+        return reply(doc, json!({"lines": 0, "partial": false}));
+    }
+    let lines = answer["lines"].as_array().cloned().unwrap_or_default();
+    let partial = answer["partial"].as_bool() == Some(true);
+    if lines.is_empty() {
+        doc.line("No log line matches. Widen `time`, lower `importance` or leave `service` or `text` out.");
+        return reply(doc, json!({"lines": 0, "partial": partial}));
+    }
+    // The newest that fit; the lines are strangers' text.
+    const ROOM: usize = 8_000;
+    let mut block = String::new();
+    let mut shown = 0;
+    for line in lines.iter().rev() {
+        let one = format!(
+            "{} {} p{} {}\n",
+            clock(line["at"].as_u64().unwrap_or(0)),
+            word(line["unit"].as_str().unwrap_or("-"), 60),
+            line["priority"].as_u64().unwrap_or(6),
+            word(text(line, "text"), 400)
+        );
+        if block.len() + one.len() > ROOM {
+            break;
+        }
+        block.insert_str(0, &one);
+        shown += 1;
+    }
+    doc.line(format!(
+        "{} log line{}, oldest first{}.{}",
+        lines.len(),
+        if lines.len() == 1 { "" } else { "s" },
+        if shown < lines.len() { format!("; the newest {shown} are shown") } else { String::new() },
+        if partial { " This account sees less than root sees: some lines may be missing." } else { "" }
+    ));
+    doc.quoted("the logs of this system", &block, ROOM);
+    if shown < lines.len() || lines.len() >= 200 {
+        doc.line("There may be more. Narrow it with `time`, `service`, `importance` or `text`.");
+    }
+    reply(doc, json!({"lines": lines.len(), "shown": shown, "partial": partial}))
+}

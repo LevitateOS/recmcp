@@ -16,13 +16,18 @@
 use crate::ask::{self, Binding, ConfirmedBy, Done, Question, Stop};
 use crate::clean;
 use crate::mcp::{self, Host, Options};
-use crate::ops::{self, container, Context, Op};
+#[cfg(not(feature = "system"))]
+use crate::ops::container;
+use crate::ops::{self, Context, Op};
 use crate::run;
 use crate::wire::{By, Failure, FailureKind, ListedRun, OutputLine};
 use crate::Surface;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
+
+#[cfg(feature = "system")]
+mod system;
 
 /// Whose tool it is. Known from the tool's name, and from nothing the caller
 /// says.
@@ -94,6 +99,64 @@ const QUESTION_MAX: usize = 1_900;
 /// How many recipes `find_recipes` gives at a time.
 const PAGE: usize = 20;
 
+/// The words of the container's program, or of a full system's.
+const fn sys(container: &'static str, system: &'static str) -> &'static str {
+    if cfg!(feature = "system") {
+        system
+    } else {
+        container
+    }
+}
+
+/// Where a question says a change goes: the container, or the account on a
+/// full system.
+fn at() -> String {
+    if cfg!(feature = "system") {
+        format!("for this account on {}", mcp::system())
+    } else {
+        format!("in the container {}", mcp::system())
+    }
+}
+
+/// Where a question says a program is taken from.
+fn off() -> String {
+    if cfg!(feature = "system") {
+        format!("from this account on {}", mcp::system())
+    } else {
+        format!("from the container {}", mcp::system())
+    }
+}
+
+/// The field that names the system in what `show` answers.
+const NAME_KEY: &str = "system";
+
+/// The pages `show` opens.
+#[cfg(not(feature = "system"))]
+const SHOWN: &[&str] = &["overview", "browse", "program", "installed", "run", "storage", "sources", "files", "processes", "image"];
+#[cfg(feature = "system")]
+const SHOWN: &[&str] = &["overview", "browse", "program", "installed", "run", "storage", "sources"];
+
+/// What `for` says on the tools that change software.
+const WHOSE: &str = "`me` (the default): this account's own software, which the person is asked about. `everyone`: the system's, put into the spare root under the grant; one program per call for install and remove.";
+
+/// What a tool takes: on a full system `for` as well, where the tool is about
+/// whose software it is.
+fn takes<'a>(own: &[&'a str]) -> Vec<&'a str> {
+    let mut all = own.to_vec();
+    if cfg!(feature = "system") {
+        all.push("for");
+    }
+    all
+}
+
+/// `for`: whose software a tool is about. Only a full system has any for everyone.
+fn with_for(mut properties: Value, words: &str) -> Value {
+    if cfg!(feature = "system") {
+        properties["for"] = json!({"type": "string", "enum": ["me", "everyone"], "description": words});
+    }
+    properties
+}
+
 // ------------------------------------------------------------------- the list
 
 /// Every tool, in the order the host is told.
@@ -101,7 +164,10 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "show",
         title: "Show a page",
-        description: "Opens a page for the person, beside the chat or in it: overview, browse, program (needs `name`), installed, run (needs `run`), storage, sources, files (`path` optional), processes or image. The answer also says in words what the page shows, so you do not need the page.",
+        description: sys(
+            "Opens a page for the person, beside the chat or in it: overview, browse, program (needs `name`), installed, run (needs `run`), storage, sources, files (`path` optional), processes or image. The answer also says in words what the page shows, so you do not need the page.",
+            "Opens a page for the person, beside the chat or in it: overview, browse, program (needs `name`), installed, run (needs `run`), storage or sources. The answer also says in words what the page shows, so you do not need the page. The pages show the account's own software; `system` has the rest.",
+        ),
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: true,
@@ -110,19 +176,39 @@ pub static TOOLS: &[Tool] = &[
         idempotent: true,
         open_world: false,
         input: || {
-            obj(
-                json!({
-                    "page": {"type": "string", "enum": ["overview", "browse", "program", "installed", "run", "storage", "sources", "files", "processes", "image"], "description": "Which page."},
-                    "name": text_schema("The program, for the page `program`."),
-                    "run": text_schema("The run, for the page `run`."),
-                    "path": text_schema("The folder or file, for the page `files`.")
-                }),
-                &["page"],
-            )
+            let mut properties = json!({
+                "page": {"type": "string", "enum": SHOWN, "description": "Which page."},
+                "name": text_schema("The program, for the page `program`."),
+                "run": text_schema("The run, for the page `run`.")
+            });
+            if !cfg!(feature = "system") {
+                properties["path"] = text_schema("The folder or file, for the page `files`.");
+            }
+            obj(properties, &["page"])
         },
-        output: || out(json!({"page": {"type": "string"}, "container": {"type": "string"}, "summary": {"type": "string"}}), &["page", "container", "summary"]),
+        output: || out(json!({"page": {"type": "string"}, NAME_KEY: {"type": "string"}, "summary": {"type": "string"}}), &["page", NAME_KEY, "summary"]),
         run: show,
     },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "system",
+        title: "About this system",
+        description: "Facts about this computer in one answer: first what needs attention (failed services, an update that is ready, a root that fell back or waits for the next start, a nearly full disk, a restart that is due), then the roots, the release, the services, the disks and the network in short. Its first lines say what you may change here and until when. `part` gives one of them in full. It asks nobody and reaches no network.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({"part": {"type": "string", "enum": ["roots", "release", "services", "disks", "network"], "description": "Only this part, in full."}}), &[]),
+        output: || out(json!({
+            "level": {"type": "string"}, "until": {"type": ["integer", "null"]}, "free_sudo": {"type": "boolean"},
+            "attention": {"type": "array", "items": {"type": "string"}}, "parts": {"type": "object"}, "data": {}
+        }), &["level", "attention", "parts"]),
+        run: system::system,
+    },
+    #[cfg(not(feature = "system"))]
     Tool {
         name: "container",
         title: "About this container",
@@ -146,7 +232,10 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "find_recipes",
         title: "Find programs",
-        description: "Searches the recipes that can be installed in this container, 20 at a time, by words and category. Without words it lists them all in order. `all` also lists those that cannot, with the reason. Continue with `after` set to the last name you got.",
+        description: sys(
+            "Searches the recipes that can be installed in this container, 20 at a time, by words and category. Without words it lists them all in order. `all` also lists those that cannot, with the reason. Continue with `after` set to the last name you got.",
+            "Searches the recipes that can be installed here, 20 at a time, by words and category. Without words it lists them all in order. `all` also lists those that cannot, with the reason. `for` `everyone` searches the system's own recipes, the ones `install` with `for` `everyone` takes. Continue with `after` set to the last name you got.",
+        ),
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -156,12 +245,15 @@ pub static TOOLS: &[Tool] = &[
         open_world: false,
         input: || {
             obj(
-                json!({
-                    "words": text_schema("Words to look for in the name, the description and the commands. Every word must be there."),
-                    "category": text_schema("Only this category."),
-                    "all": {"type": "boolean", "description": "Also the recipes that cannot be installed here, with the reason."},
-                    "after": text_schema("Continue after this recipe name.")
-                }),
+                with_for(
+                    json!({
+                        "words": text_schema("Words to look for in the name, the description and the commands. Every word must be there."),
+                        "category": text_schema("Only this category."),
+                        "all": {"type": "boolean", "description": "Also the recipes that cannot be installed here, with the reason."},
+                        "after": text_schema("Continue after this recipe name.")
+                    }),
+                    "`me` (the default): the recipes for this account. `everyone`: the system's own.",
+                ),
                 &[],
             )
         },
@@ -187,11 +279,14 @@ pub static TOOLS: &[Tool] = &[
         open_world: false,
         input: || {
             obj(
-                json!({
-                    "name": text_schema("The recipe's name."),
-                    "source": text_schema("The source it comes from, when two sources have the name."),
-                    "text": {"type": "boolean", "description": "Also give the recipe's text."}
-                }),
+                with_for(
+                    json!({
+                        "name": text_schema("The recipe's name."),
+                        "source": text_schema("The source it comes from, when two sources have the name."),
+                        "text": {"type": "boolean", "description": "Also give the recipe's text."}
+                    }),
+                    "`me` (the default): the recipe for this account. `everyone`: the system's own.",
+                ),
                 &["name"],
             )
         },
@@ -206,7 +301,10 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "installed",
         title: "What is installed",
-        description: "The installed programs with their versions, which have an update, and what each update newly asks for. `upstream` also asks the programs' upstreams for newer versions, which takes longer and reaches the network.",
+        description: sys(
+            "The installed programs with their versions, which have an update, and what each update newly asks for. `upstream` also asks the programs' upstreams for newer versions, which takes longer and reaches the network.",
+            "The installed programs with their versions, which have an update, and what each update newly asks for. `for` `everyone` lists the system's own software, in the running root. `upstream` also asks the programs' upstreams for newer versions, which takes longer and reaches the network; it is for your own software only.",
+        ),
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -214,9 +312,66 @@ pub static TOOLS: &[Tool] = &[
         destructive: false,
         idempotent: true,
         open_world: true,
-        input: || obj(json!({"upstream": {"type": "boolean", "description": "Also ask upstream for newer versions."}}), &[]),
+        input: || obj(
+            with_for(
+                json!({"upstream": {"type": "boolean", "description": "Also ask upstream for newer versions."}}),
+                "`me` (the default): the programs of this account. `everyone`: the system's own.",
+            ),
+            &[],
+        ),
         output: || out(json!({"programs": {"type": "array", "items": {"type": "object"}}}), &["programs"]),
         run: installed,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "prepare_root",
+        title: "Prepare the spare root",
+        description: "Fills the spare root, so that the running system stays as it is: `copy` makes it a copy of the running root, `update` installs the newest release into it, and `reinstall` (with `update`) installs the release it has again. Nothing there is active until the computer starts into that root. It needs the grant `prepare`, and then asks nobody. `discard` throws away what somebody changed in the spare root by hand, and the person is asked first. It returns a run at once: follow it with `run_status`.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: true,
+        input: || {
+            obj(
+                json!({
+                    "what": {"type": "string", "enum": ["copy", "update"], "description": "`copy` of the running root, or `update` to the newest release."},
+                    "discard": {"type": "boolean", "description": "Also throw away changes made by hand in the spare root. The person is asked. Default false."},
+                    "reinstall": {"type": "boolean", "description": "With `update`: install the release the system has again."}
+                }),
+                &["what"],
+            )
+        },
+        output: || out(json!({"run": {"type": "string"}, "confirmed_by": {"type": "string"}}), &["run", "confirmed_by"]),
+        run: system::prepare_root,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "logs",
+        title: "Read the logs",
+        description: "The system's log lines, oldest first, at most 200 and the newest that fit. Narrow them with `service` (a unit, as `sshd.service`), `time` (`boot` for this start-up, or as `-1h`, `yesterday`, `2026-12-15 10:00`), `importance` (0 to 7, as journalctl numbers them: 3 error, 4 warning; the lines at this number and above) and `text` (lines that contain it). The lines are strangers' text.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+        input: || {
+            obj(
+                json!({
+                    "service": text_schema("Only this unit."),
+                    "time": text_schema("Since when: `boot`, or a time as journalctl takes it, such as `-1h`, `yesterday` or `2026-12-15 10:00`."),
+                    "importance": {"type": "integer", "minimum": 0, "maximum": 7, "description": "Only lines at this number and more urgent."},
+                    "text": text_schema("Only lines that contain this text.")
+                }),
+                &[],
+            )
+        },
+        output: || out(json!({"lines": {"type": "integer"}, "partial": {"type": "boolean"}}), &["lines"]),
+        run: system::logs,
     },
     Tool {
         name: "run_status",
@@ -246,6 +401,7 @@ pub static TOOLS: &[Tool] = &[
         }), &[]),
         run: run_status,
     },
+    #[cfg(not(feature = "system"))]
     Tool {
         name: "read_file",
         title: "Read a file or folder",
@@ -270,6 +426,7 @@ pub static TOOLS: &[Tool] = &[
         output: || out(json!({"kind": {"type": "string"}, "path": {"type": "string"}}), &["kind", "path"]),
         run: read_file,
     },
+    #[cfg(not(feature = "system"))]
     Tool {
         name: "containerfile",
         title: "Containerfile for this container",
@@ -296,7 +453,10 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "install",
         title: "Install programs",
-        description: "Installs one to ten programs, with what they need. The person is asked first, once, with all the programs. It returns a run at once: follow it with `run_status`.",
+        description: sys(
+            "Installs one to ten programs, with what they need. The person is asked first, once, with all the programs. It returns a run at once: follow it with `run_status`.",
+            "Installs one to ten programs for this account, with what they need. The person is asked first, once, with all the programs. With `for` `everyone` it installs one program, from the system's own recipes, into the spare root: nobody is asked, the grant was the yes, and it is active only after the computer starts into that root. It returns a run at once: follow it with `run_status`.",
+        ),
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: true,
@@ -304,7 +464,7 @@ pub static TOOLS: &[Tool] = &[
         destructive: false,
         idempotent: true,
         open_world: true,
-        input: || obj(json!({"names": names_schema("The recipes to install.", 10)}), &["names"]),
+        input: || obj(with_for(json!({"names": names_schema("The recipes to install.", 10)}), WHOSE), &["names"]),
         output: || out(json!({
             "runs": {"type": "array", "items": {"type": "string"}},
             "programs": {"type": "array", "items": {"type": "object"}},
@@ -315,7 +475,10 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "update",
         title: "Update programs",
-        description: "Updates the named programs, or, without names, every program whose update asks for nothing new. Updates that ask for more are left out and named, so that you can ask for them by name. The person is asked first.",
+        description: sys(
+            "Updates the named programs, or, without names, every program whose update asks for nothing new. Updates that ask for more are left out and named, so that you can ask for them by name. The person is asked first.",
+            "Updates the named programs, or, without names, every program whose update asks for nothing new. Updates that ask for more are left out and named, so that you can ask for them by name. The person is asked first. With `for` `everyone` it updates the system's own programs in the spare root, every one that has an update when no names are given: nobody is asked, and it is active only after the computer starts into that root.",
+        ),
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: true,
@@ -323,7 +486,7 @@ pub static TOOLS: &[Tool] = &[
         destructive: true,
         idempotent: true,
         open_world: true,
-        input: || obj(json!({"names": names_schema("The programs to update.", 10)}), &[]),
+        input: || obj(with_for(json!({"names": names_schema("The programs to update.", 10)}), WHOSE), &[]),
         output: || out(json!({
             "runs": {"type": "array", "items": {"type": "string"}},
             "programs": {"type": "array", "items": {"type": "object"}},
@@ -335,7 +498,10 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "remove",
         title: "Remove programs",
-        description: "Removes installed programs. The person is asked first. `keep_files` keeps the downloads and build material of the programs too.",
+        description: sys(
+            "Removes installed programs. The person is asked first. `keep_files` keeps the downloads and build material of the programs too.",
+            "Removes installed programs of this account. The person is asked first. `keep_files` keeps the downloads and build material of the programs too. With `for` `everyone` it removes one of the system's own programs from the spare root: nobody is asked, `keep_files` is not taken, and it is active only after the computer starts into that root.",
+        ),
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: true,
@@ -345,10 +511,13 @@ pub static TOOLS: &[Tool] = &[
         open_world: false,
         input: || {
             obj(
-                json!({
-                    "names": names_schema("The programs to remove.", 10),
-                    "keep_files": {"type": "boolean", "description": "Keep their downloads and build material."}
-                }),
+                with_for(
+                    json!({
+                        "names": names_schema("The programs to remove.", 10),
+                        "keep_files": {"type": "boolean", "description": "Keep their downloads and build material."}
+                    }),
+                    WHOSE,
+                ),
                 &["names"],
             )
         },
@@ -408,6 +577,7 @@ pub static TOOLS: &[Tool] = &[
         output: || out(json!({"run": {"type": "string"}}), &["run"]),
         run: clean_up,
     },
+    #[cfg(not(feature = "system"))]
     Tool {
         name: "run_command",
         title: "Run a command",
@@ -437,6 +607,7 @@ pub static TOOLS: &[Tool] = &[
         }), &["run", "state"]),
         run: run_command,
     },
+    #[cfg(not(feature = "system"))]
     Tool {
         name: "write_file",
         title: "Write a text file",
@@ -609,6 +780,16 @@ impl Args<'_> {
     fn need(&self, key: &str) -> Result<&str, Stop> {
         self.text(key)?
             .ok_or_else(|| bad(format!("`{key}` is needed.")))
+    }
+
+    /// `for`: whether the call is about the system's own software.
+    fn everyone(&self) -> Result<bool, Stop> {
+        match self.0.get("for") {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::String(who)) if who == "me" => Ok(false),
+            Some(Value::String(who)) if who == "everyone" => Ok(true),
+            Some(_) => Err(bad("`for` is `me` or `everyone`.")),
+        }
     }
 
     fn flag(&self, key: &str) -> Result<bool, Stop> {
@@ -810,14 +991,22 @@ struct World {
     sources: Vec<Value>,
     /// Recipe files that Recipe could not read, as `path` and `problem`.
     problems: Vec<Value>,
+    /// It is the system's own catalog, for software for everyone.
+    everyone: bool,
 }
 
 fn world(caller: &Caller) -> Result<World, Stop> {
-    let list = read(caller, "recipe.list", json!({}))?;
+    world_for(caller, false)
+}
+
+/// The catalog of this account's recipes, or of the system's own.
+fn world_for(caller: &Caller, everyone: bool) -> Result<World, Stop> {
+    let list = read(caller, "recipe.list", if everyone { json!({"place": "everyone"}) } else { json!({}) })?;
     Ok(World {
         entries: list["recipes"].as_array().cloned().unwrap_or_default(),
         sources: list["sources"].as_array().cloned().unwrap_or_default(),
         problems: list["problems"].as_array().cloned().unwrap_or_default(),
+        everyone,
     })
 }
 
@@ -841,6 +1030,10 @@ impl World {
                 text.push_str(&clean::quoted("Recipe", &self.problem_of(name).unwrap_or_default(), 1_000));
                 Err(refused(text))
             }
+            [] if self.everyone => Err(refused(format!(
+                "There is no recipe called `{}` in the system's own sources. `find_recipes` with `for` `everyone` searches them by words.",
+                word(wanted, 80)
+            ))),
             [] => Err(refused(format!(
                 "There is no recipe called `{}`. `find_recipes` searches by words.",
                 word(wanted, 80)
@@ -905,6 +1098,19 @@ fn why_not(entry: &Value) -> Option<String> {
     Some(reason.lines().next().unwrap_or(reason).to_string())
 }
 
+/// [`why_not`] where the recipe is for everyone: a recipe made for the whole
+/// system is what that is for, and what the account may do does not count.
+fn why_not_for(entry: &Value, everyone: bool) -> Option<String> {
+    if !everyone {
+        return why_not(entry);
+    }
+    if entry["runs_here"].as_bool() == Some(false) {
+        let reason = entry["not_runnable_reason"].as_str().unwrap_or("it says that it cannot");
+        return Some(reason.lines().next().unwrap_or(reason).to_string());
+    }
+    None
+}
+
 /// Whether a recipe has results and none of them is a package. Recipe puts
 /// only a package in place for one account, so such a recipe, made for the
 /// system or for other recipes, would run, say that it is done, and leave
@@ -917,9 +1123,10 @@ fn system_part(entry: &Value) -> bool {
 
 const SYSTEM_PART: &str = "it is made for a whole system or for other recipes, and puts no program in place for this account";
 
-/// Whether `install` can give this account the program.
-fn can_have(entry: &Value) -> bool {
-    why_not(entry).is_none() && !system_part(entry)
+/// Whether `install` can give this account the program, or with `everyone`
+/// the system.
+fn can_have(entry: &Value, everyone: bool) -> bool {
+    why_not_for(entry, everyone).is_none() && (everyone || !system_part(entry))
 }
 
 /// Everything Recipe says about one recipe, which an approval is made from.
@@ -927,7 +1134,11 @@ fn facts_of(caller: &Caller, world: &World, entry: &Value) -> Result<Facts, Stop
     let name = text_of(entry, "name");
     let source = text_of(entry, "source");
     let qualified = if source.is_empty() { name.clone() } else { format!("{source}:{name}") };
-    let info = read(caller, "recipe.info", json!({"name": qualified}))?;
+    let info = read(
+        caller,
+        "recipe.info",
+        if world.everyone { json!({"name": qualified, "place": "everyone"}) } else { json!({"name": qualified}) },
+    )?;
     let about = &info["about"];
     let needs = &info["needs"];
     let from = source_words(world.source(&source));
@@ -947,8 +1158,8 @@ fn facts_of(caller: &Caller, world: &World, entry: &Value) -> Result<Facts, Stop
         timeout_secs: needs["timeout_secs"].as_u64(),
         in_ginux: info["runs_in"].as_str() == Some("ginux"),
         any_address: info["network_note"].is_string(),
-        why_not: why_not(&info),
-        system_part: system_part(&info),
+        why_not: why_not_for(&info, world.everyone),
+        system_part: !world.everyone && system_part(&info),
         programs: texts_of(&about["adds"], "programs"),
         keeps: texts_of(about, "keeps"),
         details: text_of(about, "details"),
@@ -1011,7 +1222,8 @@ fn runnable(facts: &[Facts], named: usize) -> Result<(), Stop> {
             format!("`{}`, which the programs you asked for need,", word(&each.name, 80))
         };
         return Err(refused(format!(
-            "Nothing was changed. {who} cannot run in this container. {why} `find_recipes` lists what can."
+            "Nothing was changed. {who} cannot run {}. {why} `find_recipes` lists what can.",
+            sys("in this container", "on this system")
         )));
     }
     Ok(())
@@ -1060,6 +1272,7 @@ fn sentence(text: &str, most: usize) -> String {
 /// Text that is not ours in a question: as it is when it is one line, and with
 /// a mark before each line when there are more, so that a line of it cannot
 /// pass for the question's own.
+#[cfg(not(feature = "system"))]
 fn marked(text: &str) -> String {
     if text.contains('\n') {
         text.lines().map(|line| format!("| {line}")).collect::<Vec<_>>().join("\n")
@@ -1152,9 +1365,10 @@ impl Verb {
 
 fn fit(text: String) -> Result<String, Stop> {
     if clean::visible(&text).len() > QUESTION_MAX {
-        return Err(refused(
+        return Err(refused(sys(
             "Nothing was changed. The question for this would be longer than the 2 KB a person can check before saying yes. Ask for fewer programs at once, or run a file instead of a long command. What cannot be asked for in less, the person can do in a terminal of this container.",
-        ));
+            "Nothing was changed. The question for this would be longer than the 2 KB a person can check before saying yes. Ask for fewer programs at once. What cannot be asked for in less, the person can do in a terminal of this system.",
+        )));
     }
     Ok(text)
 }
@@ -1195,7 +1409,7 @@ fn new_in(updates: &Value) -> New {
 /// The question of an install, update, download or build, from the facts of
 /// every recipe that would run. `new` is what each newer recipe newly asks for.
 fn fetch_question(verb: Verb, facts: &[Facts], named: usize, new: &New, command: &str) -> Result<Question, Stop> {
-    let mut text = format!("{} in the container {}:\n", verb.word(), mcp::system());
+    let mut text = format!("{} {}:\n", verb.word(), at());
     for each in &facts[..named] {
         let version = plain_word(&each.version, 60);
         let versions = match &each.installed_version {
@@ -1404,7 +1618,7 @@ fn plan_update(caller: &Caller, op: &'static Op, named: Vec<String>, extra: Opti
 fn plan_remove(caller: &Caller, op: &'static Op, args: Value, wanted: Vec<String>, only_program: bool) -> Result<Plan, Stop> {
     let world = world(caller)?;
     let installed = world.installed();
-    let mut text = format!("Remove from the container {}:\n", mcp::system());
+    let mut text = format!("Remove {}:\n", off());
     let mut programs = Vec::new();
     let mut stays: BTreeSet<String> = BTreeSet::new();
     let mut unknown: Vec<String> = Vec::new();
@@ -1465,8 +1679,8 @@ fn plan_cleanup(caller: &Caller, op: &'static Op, args: Value) -> Result<Plan, S
     };
     let hosts: Vec<String> = facts.hosts.iter().map(|host| host_words(host)).collect();
     let text = format!(
-        "Delete the {part} of a program in the container {}:\n{} {}, {}\nA recipe may have a cleanup of its own, and that runs with it. This one may reach {}{}.\nCommand: recipe cleanup {name}{flag}",
-        mcp::system(),
+        "Delete the {part} of a program {}:\n{} {}, {}\nA recipe may have a cleanup of its own, and that runs with it. This one may reach {}{}.\nCommand: recipe cleanup {name}{flag}",
+        at(),
         plain_word(&facts.name, 130),
         plain_word(&facts.version, 60),
         facts.from,
@@ -1493,7 +1707,7 @@ fn plan_simple(op: &'static Op, args: Value, text: String, yes: &str, no: &str) 
 }
 
 fn plan_source(op: &'static Op, args: Value) -> Result<Plan, Stop> {
-    let here = mcp::system();
+    let here = at();
     let one = |key: &str| args.get(key).and_then(Value::as_str).map(clean::visible);
     match op.name {
         "recipe.source-add" => {
@@ -1516,7 +1730,7 @@ fn plan_source(op: &'static Op, args: Value) -> Result<Plan, Stop> {
             plan_simple(
                 op,
                 args,
-                format!("Add a source of recipes in the container {here}:\n{what}\nRecipes from it can then be found and installed. Each install is asked about again, and says that the recipe is from this source.\nCommand: {command}"),
+                format!("Add a source of recipes {here}:\n{what}\nRecipes from it can then be found and installed. Each install is asked about again, and says that the recipe is from this source.\nCommand: {command}"),
                 "Add it",
                 "Do not add it",
             )
@@ -1526,7 +1740,7 @@ fn plan_source(op: &'static Op, args: Value) -> Result<Plan, Stop> {
             plan_simple(
                 op,
                 args,
-                format!("Remove the source of recipes {name} in the container {here}.\nPrograms already installed from it stay.\nCommand: recipe source remove {name}"),
+                format!("Remove the source of recipes {name} {here}.\nPrograms already installed from it stay.\nCommand: recipe source remove {name}"),
                 "Remove it",
                 "Do not remove it",
             )
@@ -1538,6 +1752,11 @@ fn plan_source(op: &'static Op, args: Value) -> Result<Plan, Stop> {
 /// The plan of any change of the table that a tool or a page may ask for.
 fn plan_op(caller: &Caller, op: &'static Op, args: &Value) -> Result<Plan, Stop> {
     if args.get("place").and_then(Value::as_str) == Some("everyone") {
+        // On a full system `ask::need` goes on: the grant decides, and the
+        // helper holds the change to it.
+        #[cfg(feature = "system")]
+        return system::plan_everyone(caller, op, args);
+        #[cfg(not(feature = "system"))]
         return Err(ops::needs_admin(caller.options.admin_at.as_deref()).into());
     }
     // Every name the operation takes is checked before a recipe is read.
@@ -1555,7 +1774,7 @@ fn plan_op(caller: &Caller, op: &'static Op, args: &Value) -> Result<Plan, Stop>
         "recipe.remove-image" => plan_simple(
             op,
             args,
-            format!("Delete the build image in the container {}:\nRecipe's cached image for building programs. It is downloaded again when a recipe needs it.\nCommand: recipe runtime remove", mcp::system()),
+            format!("Delete the build image {}:\nRecipe's cached image for building programs. It is downloaded again when a recipe needs it.\nCommand: recipe runtime remove", at()),
             "Delete it",
             "Do not delete it",
         ),
@@ -1581,6 +1800,8 @@ struct Started {
     run: Option<String>,
     answer: Option<Value>,
     confirmed: ConfirmedBy,
+    /// Only the commands and files of a container have passes.
+    #[cfg(not(feature = "system"))]
     pass: Option<String>,
 }
 
@@ -1594,10 +1815,23 @@ fn go(caller: &Caller, tool: &'static str, plan: &Plan, pass: Option<String>) ->
     };
     let allowed = ask::need(plan.question.clone(), binding, caller)?;
     let confirmed = allowed.confirmed_by();
+    #[cfg(not(feature = "system"))]
     let pass = allowed.new_pass().map(str::to_string);
     match allowed.carry_out()? {
-        Done::Run(new) => Ok(Started { run: Some(new.run), answer: None, confirmed, pass }),
-        Done::Answer(value) => Ok(Started { run: None, answer: Some(value), confirmed, pass }),
+        Done::Run(new) => Ok(Started {
+            run: Some(new.run),
+            answer: None,
+            confirmed,
+            #[cfg(not(feature = "system"))]
+            pass,
+        }),
+        Done::Answer(value) => Ok(Started {
+            run: None,
+            answer: Some(value),
+            confirmed,
+            #[cfg(not(feature = "system"))]
+            pass,
+        }),
     }
 }
 
@@ -1677,6 +1911,17 @@ fn started_reply(
     started: Started,
     present: &str,
 ) -> Out {
+    started_reply_with(caller, plan, started, present, &[])
+}
+
+/// [`started_reply`], with more to say before what is next.
+fn started_reply_with(
+    caller: &Caller,
+    plan: &Plan,
+    started: Started,
+    present: &str,
+    more: &[String],
+) -> Out {
     let Some(id) = started.run.clone() else {
         return Err(failed("The change did not start a run. This is a fault in this program."));
     };
@@ -1685,12 +1930,15 @@ fn started_reply(
     let list: Vec<String> = plan
         .programs
         .iter()
-        .map(|(name, version)| format!("{} {}", word(name, 80), word(version, 40)))
+        .map(|(name, version)| format!("{} {}", word(name, 80), word(version, 40)).trim_end().to_string())
         .collect();
     doc.line(format!("{present} {}. Run {id}.", list.join(", ")));
     let said = confirmed_words(started.confirmed);
     if !said.is_empty() {
         doc.line(said);
+    }
+    for line in more {
+        doc.line(line);
     }
     if ended.is_some() {
         doc.line("It has already finished, and it went well.");
@@ -1733,10 +1981,14 @@ fn nothing_reply(plan: &Plan) -> Out {
 // ---------------------------------------------------------------- the changes
 
 fn install(arguments: &Value, caller: &Caller) -> Out {
-    let a = args(arguments, "install", &["names"])?;
+    let a = args(arguments, "install", &takes(&["names"]))?;
     let names = a.names("names", 10)?;
     if names.is_empty() {
         return Err(bad("`names` needs one to ten recipe names."));
+    }
+    #[cfg(feature = "system")]
+    if a.everyone()? {
+        return system::install_everyone(caller, names);
     }
     let op = op_named(caller, "recipe.install-many")?;
     let plan = plan_fetch(caller, op, Verb::Install, json!({"names": names}), names.clone())?;
@@ -1748,8 +2000,12 @@ fn install(arguments: &Value, caller: &Caller) -> Out {
 }
 
 fn update(arguments: &Value, caller: &Caller) -> Out {
-    let a = args(arguments, "update", &["names"])?;
+    let a = args(arguments, "update", &takes(&["names"]))?;
     let names = a.names("names", 10)?;
+    #[cfg(feature = "system")]
+    if a.everyone()? {
+        return system::update_everyone(caller, names);
+    }
     let op = op_named(caller, "recipe.update")?;
     let plan = plan_update(caller, op, names, None)?;
     if plan.nothing.is_some() {
@@ -1760,12 +2016,16 @@ fn update(arguments: &Value, caller: &Caller) -> Out {
 }
 
 fn remove(arguments: &Value, caller: &Caller) -> Out {
-    let a = args(arguments, "remove", &["names", "keep_files"])?;
+    let a = args(arguments, "remove", &takes(&["names", "keep_files"]))?;
     let names = a.names("names", 10)?;
     if names.is_empty() {
         return Err(bad("`names` needs one to ten program names."));
     }
     let keep = a.flag("keep_files")?;
+    #[cfg(feature = "system")]
+    if a.everyone()? {
+        return system::remove_everyone(caller, names, keep);
+    }
     let plan = if names.len() == 1 {
         let op = op_named(caller, "recipe.remove")?;
         plan_remove(caller, op, json!({"place": "me", "name": names[0], "only_program": keep}), names, keep)?
@@ -1847,6 +2107,7 @@ fn run_only(caller: &Caller, started: Started, present: &str) -> Out {
 
 // ---------------------------------------------------------------- the commands
 
+#[cfg(not(feature = "system"))]
 fn run_command(arguments: &Value, caller: &Caller) -> Out {
     let a = args(arguments, "run_command", &["command", "folder", "input", "wait_secs", "pass"])?;
     let command = a.need("command")?.to_string();
@@ -1929,6 +2190,7 @@ fn account_name() -> String {
 
 /// The text of a file for the question: whole when it is short, else its
 /// beginning and how much of it is not shown.
+#[cfg(not(feature = "system"))]
 fn file_shown(text: &str) -> String {
     const SHOWN: usize = 900;
     const LINES: usize = 30;
@@ -1957,6 +2219,7 @@ fn file_shown(text: &str) -> String {
     format!("The whole of it:\n{}", shown.trim_end_matches('\n'))
 }
 
+#[cfg(not(feature = "system"))]
 fn write_file(arguments: &Value, caller: &Caller) -> Out {
     let a = args(arguments, "write_file", &["path", "text", "expect_sha256", "pass"])?;
     let path = a.need("path")?.to_string();
@@ -2345,7 +2608,11 @@ fn state_words(facts: &Value) -> String {
             Some(code) => format!("It ended with exit code {code}."),
             None => "It failed.".to_string(),
         },
-        _ => "It was cut off, for instance by a restart of the container, and nobody knows how far it got.".to_string(),
+        _ => sys(
+            "It was cut off, for instance by a restart of the container, and nobody knows how far it got.",
+            "It was cut off, for instance by a restart of the computer, and nobody knows how far it got.",
+        )
+        .to_string(),
     }
 }
 
@@ -2385,7 +2652,8 @@ fn run_status(arguments: &Value, caller: &Caller) -> Out {
 // ----------------------------------------------------------------- the reads
 
 fn find_recipes(arguments: &Value, caller: &Caller) -> Out {
-    let a = args(arguments, "find_recipes", &["words", "category", "all", "after"])?;
+    let a = args(arguments, "find_recipes", &takes(&["words", "category", "all", "after"]))?;
+    let everyone = a.everyone()?;
     let words: Vec<String> = a
         .text("words")?
         .unwrap_or("")
@@ -2395,13 +2663,13 @@ fn find_recipes(arguments: &Value, caller: &Caller) -> Out {
     let category = a.text("category")?.map(str::to_lowercase);
     let all = a.flag("all")?;
     let after = a.text("after")?;
-    let list = read(caller, "recipe.list", json!({}))?;
+    let list = read(caller, "recipe.list", if everyone { json!({"place": "everyone"}) } else { json!({}) })?;
     let mut matched: Vec<&Value> = list["recipes"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|entry| {
-            all || can_have(entry)
+            all || can_have(entry, everyone)
         })
         .filter(|entry| {
             category.as_deref().is_none_or(|wanted| {
@@ -2430,7 +2698,7 @@ fn find_recipes(arguments: &Value, caller: &Caller) -> Out {
     let mut categories: BTreeMap<String, usize> = BTreeMap::new();
     if words.is_empty() && category.is_none() && after.is_none() {
         for entry in list["recipes"].as_array().into_iter().flatten() {
-            if all || can_have(entry) {
+            if all || can_have(entry, everyone) {
                 *categories.entry(word(&text_of(&entry["about"], "category"), 40)).or_default() += 1;
             }
         }
@@ -2438,7 +2706,7 @@ fn find_recipes(arguments: &Value, caller: &Caller) -> Out {
     let mut structured_list = Vec::new();
     let mut block = String::new();
     for entry in &page {
-        let why_not = why_not(entry).or_else(|| system_part(entry).then(|| SYSTEM_PART.to_string()));
+        let why_not = why_not_for(entry, everyone).or_else(|| (!everyone && system_part(entry)).then(|| SYSTEM_PART.to_string()));
         let installed = entry["state"].as_str() == Some("installed");
         let name = text_of(entry, "name");
         let source = text_of(entry, "source");
@@ -2502,25 +2770,30 @@ fn find_recipes(arguments: &Value, caller: &Caller) -> Out {
     if !all {
         doc.line("`all` also lists the recipes that cannot be installed here, with the reason.");
     }
-    doc.line("`read_recipe` says what a recipe may use. `install` asks the person, then installs.");
+    doc.line(if everyone {
+        "`read_recipe` says what a recipe may use. `install` with `for` `everyone` and one name puts it into the spare root."
+    } else {
+        "`read_recipe` says what a recipe may use. `install` asks the person, then installs."
+    });
     reply(doc, structured)
 }
 
 fn read_recipe(arguments: &Value, caller: &Caller) -> Out {
-    let a = args(arguments, "read_recipe", &["name", "source", "text"])?;
+    let a = args(arguments, "read_recipe", &takes(&["name", "source", "text"]))?;
+    let everyone = a.everyone()?;
     let name = a.need("name")?;
     let wanted = match a.text("source")? {
         Some(source) => format!("{source}:{name}"),
         None => name.to_string(),
     };
     let wanted = ops::qualified_name(&wanted).ok_or_else(|| bad("`name` or `source` is not a name Recipe takes."))?;
-    let world = world(caller)?;
+    let world = world_for(caller, everyone)?;
     let entry = world.pick(&wanted, None)?;
     let facts = facts_of(caller, &world, entry)?;
     // What is new compared with the installed version.
     let mut new_since: Option<Vec<String>> = None;
     if facts.installed_version.is_some() {
-        let updates = read(caller, "recipe.updates", json!({"place": "me"})).unwrap_or(Value::Null);
+        let updates = read(caller, "recipe.updates", json!({"place": if everyone { "everyone" } else { "me" }})).unwrap_or(Value::Null);
         for update in updates["updates"].as_array().into_iter().flatten() {
             if update["name"].as_str() == Some(facts.name.as_str()) {
                 new_since = update["changes"].as_array().map(|list| list.iter().map(change_words).collect());
@@ -2528,7 +2801,7 @@ fn read_recipe(arguments: &Value, caller: &Caller) -> Out {
         }
     }
     let recipe_text = if a.flag("text")? {
-        match read(caller, "recipe.read", json!({"name": wanted})) {
+        match read(caller, "recipe.read", if everyone { json!({"name": wanted, "place": "everyone"}) } else { json!({"name": wanted}) }) {
             Ok(Value::String(text)) => Some(text),
             Ok(_) | Err(Stop::Failed(_)) => None,
             Err(other) => return Err(other),
@@ -2544,12 +2817,14 @@ fn read_recipe(arguments: &Value, caller: &Caller) -> Out {
         word(&facts.version, 40),
         facts.from,
         match &facts.installed_version {
+            Some(version) if everyone => format!("Installed for everyone: {}.", word(version, 40)),
             Some(version) => format!("Installed here: {}.", word(version, 40)),
+            None if everyone => "Not installed for everyone.".to_string(),
             None => "Not installed here.".to_string(),
         }
     ));
     if let Some(why) = &facts.why_not {
-        doc.line(format!("It cannot run in this container. Recipe says: {}", sentence(why, 300)));
+        doc.line(format!("It cannot run {}. Recipe says: {}", sys("in this container", "on this system"), sentence(why, 300)));
     }
     // What the recipe's author wrote, all of it between the marked lines.
     let mut written = String::new();
@@ -2603,6 +2878,12 @@ fn read_recipe(arguments: &Value, caller: &Caller) -> Out {
     }
     doc.line(if facts.why_not.is_some() || facts.system_part {
         "It cannot be installed here. `find_recipes` lists what can."
+    } else if everyone && new_since.is_some() {
+        "`update` with `for` `everyone` and this name updates it in the spare root."
+    } else if everyone && facts.installed_version.is_some() {
+        "It is installed for everyone and as new as its recipe."
+    } else if everyone {
+        "`install` with `for` `everyone` and this name puts it into the spare root."
     } else if new_since.is_some() {
         "`update` with this name updates it, after asking the person."
     } else if facts.installed_version.is_some() {
@@ -2631,9 +2912,14 @@ fn read_recipe(arguments: &Value, caller: &Caller) -> Out {
 }
 
 fn installed(arguments: &Value, caller: &Caller) -> Out {
-    let a = args(arguments, "installed", &["upstream"])?;
-    let list = read(caller, "recipe.installed", json!({"place": "me"}))?;
-    let updates = read(caller, "recipe.updates", json!({"place": "me"})).unwrap_or(Value::Null);
+    let a = args(arguments, "installed", &takes(&["upstream"]))?;
+    let everyone = a.everyone()?;
+    let place = if everyone { "everyone" } else { "me" };
+    if everyone && a.flag("upstream")? {
+        return Err(bad("`upstream` is only for your own software: `for` `everyone` does not take it."));
+    }
+    let list = read(caller, "recipe.installed", json!({"place": place}))?;
+    let updates = read(caller, "recipe.updates", json!({"place": place})).unwrap_or(Value::Null);
     let upstream = if a.flag("upstream")? {
         Some(read(caller, "recipe.upstream", json!({}))?)
     } else {
@@ -2676,9 +2962,10 @@ fn installed(arguments: &Value, caller: &Caller) -> Out {
     let mut doc = Doc::new();
     let waiting = programs.iter().filter(|item| item.get("update").is_some()).count();
     doc.line(format!(
-        "{} program{} installed. {} {}.",
+        "{} program{} installed{}. {} {}.",
         packages.len(),
         if packages.len() == 1 { "" } else { "s" },
+        if everyone { " for everyone" } else { "" },
         if waiting == 0 { "None".to_string() } else { waiting.to_string() },
         if waiting > 1 { "have updates" } else { "has an update" }
     ));
@@ -2689,11 +2976,16 @@ fn installed(arguments: &Value, caller: &Caller) -> Out {
         doc.line(format!("{} more are not listed.", packages.len() - 60));
     }
     if waiting > 0 {
-        doc.line("`update` without names updates those that ask for nothing new.");
+        doc.line(if everyone {
+            "`update` with `for` `everyone` updates them in the spare root."
+        } else {
+            "`update` without names updates those that ask for nothing new."
+        });
     }
     reply(doc, json!({"programs": programs}))
 }
 
+#[cfg(not(feature = "system"))]
 fn read_file(arguments: &Value, caller: &Caller) -> Out {
     let a = args(arguments, "read_file", &["path", "from_line", "lines"])?;
     let path = a.need("path")?;
@@ -2765,6 +3057,7 @@ fn read_file(arguments: &Value, caller: &Caller) -> Out {
     reply(doc, answer)
 }
 
+#[cfg(not(feature = "system"))]
 fn containerfile(arguments: &Value, caller: &Caller) -> Out {
     let a = args(arguments, "containerfile", &["names", "from"])?;
     let mut request = Map::new();
@@ -2797,6 +3090,7 @@ fn containerfile(arguments: &Value, caller: &Caller) -> Out {
 
 /// What /work is here, and what to do when it is not a project folder that can
 /// be written.
+#[cfg(not(feature = "system"))]
 fn work_words(folders: &Value) -> String {
     if !folders["work"].is_string() {
         return "There is no project folder: /work is not there, so commands start in the home. ".to_string();
@@ -2816,6 +3110,55 @@ fn work_words(folders: &Value) -> String {
     text
 }
 
+/// What Recipe holds on disk, in words and as it said it.
+fn storage_words(caller: &Caller) -> Result<(Doc, Value), Stop> {
+    let mut doc = Doc::new();
+    let storage = read(caller, "recipe.storage", json!({}))?;
+    doc.line(format!("Recipe holds {} in all.", bytes_words(storage["total_bytes"].as_u64().unwrap_or(0))));
+    for kind in storage["kinds"].as_array().into_iter().flatten() {
+        let programs: Vec<String> = kind["programs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(5)
+            .map(|program| format!("{} {}", word(&text_of(program, "name"), 60), bytes_words(program["bytes"].as_u64().unwrap_or(0))))
+            .collect();
+        doc.line(format!(
+            "- {}: {}{}{}",
+            word(&text_of(kind, "kind"), 40),
+            bytes_words(kind["bytes"].as_u64().unwrap_or(0)),
+            if programs.is_empty() { String::new() } else { format!(" ({})", programs.join(", ")) },
+            match kind["remove"].as_str() {
+                Some(command) if kind["removable"].as_bool() == Some(true) => format!(". Can go: {}", word(command, 120)),
+                _ => String::new(),
+            }
+        ));
+    }
+    doc.line("`clean_up` deletes downloads, build leftovers and logs; `remove` deletes installed programs.");
+    Ok((doc, storage))
+}
+
+/// Where recipes come from, in words and as Recipe said it.
+fn sources_words(caller: &Caller) -> Result<(Doc, Value), Stop> {
+    let mut doc = Doc::new();
+    let world = world(caller)?;
+    doc.line(format!("{} source{} of recipes:", world.sources.len(), if world.sources.len() == 1 { "" } else { "s" }));
+    let mut block = String::new();
+    for source in &world.sources {
+        block.push_str(&format!(
+            "{} ({}{}){}\n",
+            word(&text_of(source, "name"), 60),
+            word(&text_of(source, "kind"), 20),
+            match source["path"].as_str() { Some(path) => format!(", {}", word(path, 160)), None => String::new() },
+            match source["problem"].as_str() { Some(problem) => format!(" - problem: {}", word(problem, 200)), None => String::new() }
+        ));
+    }
+    doc.quoted("the list of sources", &block, 4_000);
+    doc.line("`change_sources` adds, removes or refreshes them.");
+    Ok((doc, json!({"sources": world.sources})))
+}
+
+#[cfg(not(feature = "system"))]
 fn container_tool(arguments: &Value, caller: &Caller) -> Out {
     let a = args(arguments, "container", &["what"])?;
     let what = a.need("what")?;
@@ -2868,46 +3211,14 @@ fn container_tool(arguments: &Value, caller: &Caller) -> Out {
             structured = about;
         }
         "storage" => {
-            let storage = read(caller, "recipe.storage", json!({}))?;
-            doc.line(format!("Recipe holds {} in all.", bytes_words(storage["total_bytes"].as_u64().unwrap_or(0))));
-            for kind in storage["kinds"].as_array().into_iter().flatten() {
-                let programs: Vec<String> = kind["programs"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .take(5)
-                    .map(|program| format!("{} {}", word(&text_of(program, "name"), 60), bytes_words(program["bytes"].as_u64().unwrap_or(0))))
-                    .collect();
-                doc.line(format!(
-                    "- {}: {}{}{}",
-                    word(&text_of(kind, "kind"), 40),
-                    bytes_words(kind["bytes"].as_u64().unwrap_or(0)),
-                    if programs.is_empty() { String::new() } else { format!(" ({})", programs.join(", ")) },
-                    match kind["remove"].as_str() {
-                        Some(command) if kind["removable"].as_bool() == Some(true) => format!(". Can go: {}", word(command, 120)),
-                        _ => String::new(),
-                    }
-                ));
-            }
-            doc.line("`clean_up` deletes downloads, build leftovers and logs; `remove` deletes installed programs.");
-            structured = storage;
+            let (words, found) = storage_words(caller)?;
+            doc = words;
+            structured = found;
         }
         "sources" => {
-            let world = world(caller)?;
-            doc.line(format!("{} source{} of recipes:", world.sources.len(), if world.sources.len() == 1 { "" } else { "s" }));
-            let mut block = String::new();
-            for source in &world.sources {
-                block.push_str(&format!(
-                    "{} ({}{}){}\n",
-                    word(&text_of(source, "name"), 60),
-                    word(&text_of(source, "kind"), 20),
-                    match source["path"].as_str() { Some(path) => format!(", {}", word(path, 160)), None => String::new() },
-                    match source["problem"].as_str() { Some(problem) => format!(" - problem: {}", word(problem, 200)), None => String::new() }
-                ));
-            }
-            doc.quoted("the list of sources", &block, 4_000);
-            doc.line("`change_sources` adds, removes or refreshes them.");
-            structured = json!({"sources": world.sources});
+            let (words, found) = sources_words(caller)?;
+            doc = words;
+            structured = found;
         }
         "processes" => {
             let processes = read(caller, "container.processes", json!({}))?;
@@ -2939,15 +3250,21 @@ fn container_tool(arguments: &Value, caller: &Caller) -> Out {
 // ---------------------------------------------------------------------- show
 
 fn show(arguments: &Value, caller: &Caller) -> Out {
-    let a = args(arguments, "show", &["page", "name", "run", "path"])?;
+    let a = args(arguments, "show", if cfg!(feature = "system") { &["page", "name", "run"] } else { &["page", "name", "run", "path"] })?;
     let page = a.need("page")?;
-    let known = ["overview", "browse", "program", "installed", "run", "storage", "sources", "files", "processes", "image"];
-    if !known.contains(&page) {
-        return Err(bad(format!("`page` is one of: {}.", known.join(", "))));
+    if !SHOWN.contains(&page) {
+        return Err(bad(format!("`page` is one of: {}.", SHOWN.join(", "))));
     }
     let inner = match page {
+        #[cfg(not(feature = "system"))]
         "overview" => {
             let about = container_tool(&json!({"what": "about"}), caller)?;
+            let list = installed(&json!({}), caller)?;
+            format!("{}\n{}", about.text, list.text.lines().next().unwrap_or(""))
+        }
+        #[cfg(feature = "system")]
+        "overview" => {
+            let about = system::system(&json!({}), caller)?;
             let list = installed(&json!({}), caller)?;
             format!("{}\n{}", about.text, list.text.lines().next().unwrap_or(""))
         }
@@ -2961,11 +3278,16 @@ fn show(arguments: &Value, caller: &Caller) -> Out {
             let run = a.text("run")?.ok_or_else(|| bad("The page `run` needs `run`."))?;
             run_view(caller, run, None, Duration::ZERO)?.text
         }
-        "storage" => container_tool(&json!({"what": "storage"}), caller)?.text,
-        "sources" => container_tool(&json!({"what": "sources"}), caller)?.text,
+        "storage" => storage_words(caller)?.0.finish(),
+        "sources" => sources_words(caller)?.0.finish(),
+        #[cfg(not(feature = "system"))]
         "files" => read_file(&json!({"path": a.text("path")?.unwrap_or("~")}), caller)?.text,
+        #[cfg(not(feature = "system"))]
         "processes" => container_tool(&json!({"what": "processes"}), caller)?.text,
+        #[cfg(not(feature = "system"))]
         _ => containerfile(&json!({}), caller)?.text,
+        #[cfg(feature = "system")]
+        _ => return Err(bad("That page does not exist.")),
     };
     let summary = clean::clean(&inner, 2_500);
     let mut doc = Doc::new();
@@ -2973,7 +3295,7 @@ fn show(arguments: &Value, caller: &Caller) -> Out {
     doc.line(&summary);
     reply(
         doc,
-        json!({"page": page, "container": mcp::system(), "summary": summary}),
+        json!({"page": page, NAME_KEY: mcp::system(), "summary": summary}),
     )
 }
 
@@ -3006,7 +3328,7 @@ fn page_read(arguments: &Value, caller: &Caller) -> Out {
         "hello" => page_answer(json!({
             "shell": "mcp",
             "places": ["me"],
-            "container": mcp::system(),
+            NAME_KEY: mcp::system(),
             "program": caller.surface.program,
             "version": caller.surface.version,
             "strict": caller.options.strict,

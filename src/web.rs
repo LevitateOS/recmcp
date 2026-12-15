@@ -35,6 +35,7 @@ pub static SHARED: &[File] = &[
 
 /// What the view in a chat has beside them. A file of the same address in
 /// [`crate::Surface::files`] takes its place.
+#[cfg(not(feature = "system"))]
 #[rustfmt::skip]
 pub static VIEW: &[File] = &[
     ("/index.html", include_bytes!("../web/index.html")),
@@ -47,6 +48,20 @@ pub static VIEW: &[File] = &[
     ("/pages/files.js", include_bytes!("../web/pages/files.js")),
     ("/pages/processes.js", include_bytes!("../web/pages/processes.js")),
     ("/pages/image.js", include_bytes!("../web/pages/image.js")),
+];
+
+/// The same on a full system, without the pages that only a container has
+/// (files, processes and the new image), and with its own overview.
+#[cfg(feature = "system")]
+#[rustfmt::skip]
+pub static VIEW: &[File] = &[
+    ("/index.html", include_bytes!("../web/index.html")),
+    ("/app.js", include_bytes!("../web/app.js")),
+    ("/api.js", include_bytes!("../web/api.js")),
+    ("/host.js", include_bytes!("../web/host.js")),
+    ("/kit/frame.js", include_bytes!("../web/kit/frame.js")),
+    ("/kit/shell.js", include_bytes!("../web/kit/shell.js")),
+    ("/pages/overview.js", include_bytes!("../web/system/overview.js")),
 ];
 
 use std::collections::{BTreeMap, BTreeSet};

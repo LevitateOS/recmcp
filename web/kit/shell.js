@@ -1,12 +1,13 @@
-// What is different here from the other program that shows these pages: all
-// software is in one place, this container, the account is not an
+// What is different here from the other program that shows these pages: the
+// pages show the account's own software only (what is installed for everyone
+// is changed through the tools, in the spare root), the account is not an
 // administrator, and a change is asked about by the host, not by a page.
 // recweb has a file of the same name and the same exports.
 //
 // Nothing outside this file asks which program it is: the shared pages and the
 // kit read what they need from here, and from `hello` for a name.
 
-import { ask } from "../api.js";
+import { ask, hello } from "../api.js";
 import { openLink, sendMessage } from "../host.js";
 import { unavailableLine } from "./words.js";
 
@@ -22,31 +23,26 @@ export async function readPlaces(options) {
   return { me, updatesMe, everyone: null, updatesEveryone: null, historyEveryone: null };
 }
 
-// The name of the base system, for the line under the list of what is installed.
-export async function systemName(options) {
-  try {
-    const about = await ask("container.about", {}, options);
-    return String((about && about.system) || "");
-  } catch {
-    return "";
-  }
+// The name of the system, for the line under the list of what is installed.
+export async function systemName() {
+  return String((await hello()).system || "");
 }
 
-// The words of the two places the pages know: only "me" exists here.
+// The words of the two places the pages know: only "me" is shown here.
 export function placesOf() {
   return {
     onePlace: true,
     here: [],
     next: [],
     target: [],
-    label: () => "In this container",
-    where: () => "in this container",
-    title: () => "In this container",
+    label: () => "For you",
+    where: () => "for you",
+    title: () => "For you",
     when: () => "",
     about: () => "",
     change: () => "",
-    put: () => "Into this container.",
-    takenOut: () => "It is taken out of this container.",
+    put: () => "For you.",
+    takenOut: () => "It is taken out of your own software.",
     afterwards: () => "",
     more: () => "",
     nextShort: "",
@@ -70,7 +66,7 @@ const originNote = (origin) => {
 export const says = {
   // The host asks the person before a change; the page only starts it.
   hostAsks: true,
-  browseTitle: "Software for this container",
+  browseTitle: "Software for you",
   // Browse lists what runs here and offers the rest with the reason for each.
   onlyRunnable: true,
   // Browse shows the source filter only when there is a choice.
@@ -82,21 +78,21 @@ export const says = {
   commandInHead: false,
   // What becomes of the recipes a program needs.
   needed: "whose recipes run too when it is installed",
-  unavailable: "Not available in this container.",
+  unavailable: "Not available on this system.",
   linkNote: ", asks before it opens",
   installNote: "Your chat asks you first.",
-  storageTitle: (size) => `Recipe holds ${size} in this container`,
+  storageTitle: (size) => `Recipe holds ${size} for you`,
   storageHead: "One line for each kind, with a way to remove it.",
   installedSummary: (programs, size) => `${programs}${size ? `, ${size}` : ""}.`,
   installedGroup: "",
-  baseNote: (system) => `The base system${system ? `, ${system},` : ""} changes only with a newer image.`,
+  baseNote: (system) => `The base system${system ? `, ${system},` : ""} changes with a newer image or a system update, not from here.`,
   nothingInstalled: "Everything installed here comes from a recipe. Browse shows what there is to install.",
-  runWhere: "In this container.",
+  runWhere: "On this system.",
   sourcesHead: "Where recipes come from. Nothing is installed from a source until you are asked.",
-  folderLabel: "A folder in this container",
-  folderPlaceholder: "/work/recipes",
-  folderNote: "The folder must be one this container can read. Recipe reads its .rhai files, one recipe for each.",
-  folderOwn: "A folder in this container, read as it is",
+  folderLabel: "A folder on this system",
+  folderPlaceholder: "/path/to/recipes",
+  folderNote: "The folder must be one this account can read. Recipe reads its .rhai files, one recipe for each.",
+  folderOwn: "A folder on this system, read as it is",
   ownRecipes: false,
 };
 

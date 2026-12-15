@@ -299,6 +299,17 @@ pub fn need(
                 "Nothing was changed. This host cannot show the person a question, and this server was started with --strict, which changes nothing without one. The person can do it in a terminal of this system, or start the server without --strict.",
             )
             .into()),
+            // What the grant does not cover is a loss that nobody can undo: the
+            // host's own approval is not asked for, unless it says it is.
+            #[cfg(feature = "system")]
+            Side::Agent if through_helper && !host_asks => Err(Failure::new(
+                FailureKind::Refused,
+                format!(
+                    "Nothing was changed. Throwing away what was changed by hand in the spare root asks the person first, and this host cannot show them a question. The person can do it in a terminal: `{}`. Or they can start recmcp with `--host-asks`, so that the chat program asks them.",
+                    in_terminal(&binding)
+                ),
+            )
+            .into()),
             Side::Agent => allowed(ConfirmedBy::Host, None),
         };
     }
@@ -350,6 +361,18 @@ fn fault(text: String) -> Stop {
         FailureKind::Failed,
         format!("Nothing was changed: {text} This is a fault in this program."),
     ))
+}
+
+/// What the person types for a change that asks, as recab's own commands read.
+#[cfg(feature = "system")]
+fn in_terminal(binding: &Binding) -> String {
+    let set = |name: &str| binding.args.get(name).and_then(Value::as_bool) == Some(true);
+    match binding.op.name {
+        "recab.copy" => "sudo recab copy --discard-changes".to_string(),
+        "recab.update" if set("reinstall") => "sudo recab update --reinstall --discard-changes".to_string(),
+        "recab.update" => "sudo recab update --discard-changes".to_string(),
+        other => format!("sudo recab, for {other}"),
+    }
 }
 
 /// The sentence a page hands to the agent where this host shows no question:
