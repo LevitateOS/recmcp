@@ -2,8 +2,8 @@
 //! what holds it to its grant. Behind the feature `system`.
 //!
 //! `recmcp root-helper` ([`main`]) is started by `sudo -n` for an account that
-//! has a grant ([`crate::grant`]). It reads one request, a JSON line on
-//! standard input, writes one answer, a JSON line on standard output, and ends:
+//! has a grant ([`crate::grant`]). It takes one request, a JSON line on
+//! standard input, gives one answer, a JSON line on standard output, and ends:
 //!
 //! ```text
 //! {"op":"recab.copy","args":{"discard":false},"by":"agent"}   {"ok":{"run":"r-1765843200-0a1b2c3d"}}
@@ -18,22 +18,28 @@
 //! checked arguments. `by` and `confirmed_by` are what the caller says; they
 //! are kept with the run and decide nothing.
 //!
+//! What sudo starts is also still in the caller's hands: in their session,
+//! where they can stop it or end it, with their scheduling. So it decides
+//! nothing. It learns the account from sudo and passes the whole request on to
+//! a unit of the system manager, which is `recmcp root-helper UID`. Grant,
+//! lock, checks and the change itself are all there, and nothing there waits
+//! for the caller.
+//!
 //! [`read`], [`may`], `start` and `stop` are the other side: what the server
 //! does to ask the helper.
 
-use crate::account::{close_from, euid};
+use crate::account::euid;
 use crate::ask::Allowed;
-use crate::grant::{self, root_alone, Found, Level, HELPER};
+use crate::grant::{self, note, root_alone, Found, Grant, Level, HELPER};
 use crate::ops::{self, bad_request, failed, Context, Op, Prepared};
 use crate::run::{self, Beginner, Whose};
 use crate::wire::{By, Failure, FailureKind, NewRun};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -55,8 +61,13 @@ const SETS: &[&[Op]] = &[ops::recab::OPS, ops::recipe::OPS];
 /// The longest request, and how long it may take to come.
 const LONGEST: usize = 64 * 1024;
 const PATIENCE: Duration = Duration::from_secs(5);
-/// How long the answer may take to be read, in seconds.
-const ANSWERING: u32 = 10;
+/// How many seconds a process may spend on whoever asked: until it has the whole
+/// request, and then until its answer is read.
+const TALKING: u32 = 10;
+/// How many seconds the unit has until its answer, a whole read included, and
+/// how many the process that waits for it.
+const ANSWERING: u32 = 90;
+const WAITING: u32 = 100;
 
 /// Held by a run of the helper from before it starts until it ends.
 const ONE_CHANGE: &str = "/run/recmcp.lock";
@@ -156,39 +167,50 @@ fn shown(text: &str) -> String {
 
 // ------------------------------------------------------------------ the helper
 
-/// `recmcp root-helper`.
-pub fn main() -> anyhow::Result<()> {
-    let answer = match answer() {
-        Ok(value) => Answer::Ok(value),
-        Err(failure) => Answer::Failure(failure),
-    };
-    let line = serde_json::to_string(&answer)? + "\n";
-    // Whoever asked may never read it.
-    unsafe { libc::alarm(ANSWERING) };
+/// `recmcp root-helper`, which sudo starts, and with the number of the account
+/// what that starts in a unit.
+pub fn main(account: Option<u32>) -> anyhow::Result<()> {
+    let line = match account {
+        None => pass_on(),
+        Some(_) => answer(account).map(|value| Answer::Ok(value).line()),
+    }
+    .unwrap_or_else(|failure| Answer::Failure(failure).line());
+    at_most(TALKING);
     let mut stdout = io::stdout().lock();
-    stdout.write_all(line.as_bytes())?;
+    stdout.write_all(&line)?;
     stdout.flush()?;
     Ok(())
 }
 
-fn answer() -> Result<Value, Failure> {
-    let uid = who_asks()?;
-    own_ground()?;
-    let grant = grant_of(uid)?;
-    match hear()? {
-        Request::Stop(Stop { stop }) => stop_own(&stop, &grant.name),
-        Request::Do(asked) => carry_out(asked, &grant),
+impl Answer {
+    fn line(&self) -> Vec<u8> {
+        let mut line = serde_json::to_vec(self).unwrap_or_default();
+        line.push(b'\n');
+        line
     }
 }
 
-/// The account that used sudo, by sudo's word: it sets this variable itself,
-/// whatever the caller had in it.
-fn who_asks() -> Result<u32, Failure> {
+/// End this process after so many seconds, whatever it is doing then. One that
+/// was stopped ends when it goes on.
+fn at_most(seconds: u32) {
+    unsafe {
+        let mut alarm: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut alarm);
+        libc::sigaddset(&mut alarm, libc::SIGALRM);
+        // Whoever started this may have had it ignored or held.
+        libc::signal(libc::SIGALRM, libc::SIG_DFL);
+        libc::sigprocmask(libc::SIG_UNBLOCK, &alarm, std::ptr::null_mut());
+        libc::alarm(seconds);
+    }
+}
+
+/// The account that asks. Sudo says it in a variable that it sets itself,
+/// whatever the caller had in it; to the unit it is `named`.
+fn who_asks(named: Option<u32>) -> Result<u32, Failure> {
     let (mut real, mut effective, mut saved) = (1, 1, 1);
     let read = unsafe { libc::getresuid(&mut real, &mut effective, &mut saved) };
-    let uid = std::env::var("SUDO_UID")
-        .ok()
-        .and_then(|uid| uid.parse::<u32>().ok())
+    let uid = named
+        .or_else(|| std::env::var("SUDO_UID").ok()?.parse().ok())
         .filter(|uid| *uid != 0);
     match uid {
         Some(uid) if read == 0 && [real, effective, saved] == [0; 3] => Ok(uid),
@@ -199,86 +221,88 @@ fn who_asks() -> Result<u32, Failure> {
     }
 }
 
-/// Leave behind everything that whoever started this could choose, for this
-/// process and for what it starts.
-fn own_ground() -> Result<(), Failure> {
-    let cannot = |what: &str| failed(format!("Nothing was changed: the helper could not {what}."));
-    for (name, _) in std::env::vars_os().collect::<Vec<_>>() {
-        std::env::remove_var(name);
-    }
-    std::env::set_var("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
-    std::env::set_var("LC_ALL", "C.UTF-8");
-    std::env::set_var("HOME", "/root");
-    unsafe { libc::umask(0o022) };
-    std::env::set_current_dir("/").map_err(|_| cannot("go to /"))?;
-    close_from(3).map_err(|_| cannot("close the files it was given"))?;
-    unsafe {
-        for signal in 1..=libc::SIGRTMAX() {
-            // Not for KILL and STOP, which nobody can change.
-            libc::signal(signal, libc::SIG_DFL);
-        }
-        // A closed pipe is an error here and no end, as Rust has it.
-        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-    }
-    hold_signals(false);
-    limits().map_err(|_| cannot("set its own limits"))
-}
-
-/// While a run begins no signal may cut it in half: a Ctrl-C in the terminal
-/// of whoever asked reaches this process too. The run lets go of them itself.
-fn hold_signals(hold: bool) {
-    unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        if hold {
-            libc::sigfillset(&mut set);
-            libc::sigdelset(&mut set, libc::SIGALRM);
-        } else {
-            libc::sigemptyset(&mut set);
-        }
-        libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
-    }
-}
-
-/// What a run does once it is in a session of its own. What came in the
-/// meantime, as the hang-up of the terminal it has left, is thrown away.
-pub(crate) fn let_signals_go() {
-    for signal in 1..=libc::SIGRTMAX() {
-        unsafe {
-            let before = libc::signal(signal, libc::SIG_IGN);
-            libc::signal(signal, before);
-        }
-    }
-    hold_signals(false);
-}
-
-/// A small limit on the size of a file or on time would cut a change off in
-/// the middle of a write, at a place the caller chose.
-fn limits() -> io::Result<()> {
-    const NONE: libc::rlim_t = libc::RLIM_INFINITY;
-    let limits = [
-        (libc::RLIMIT_FSIZE, NONE, NONE),
-        (libc::RLIMIT_CPU, NONE, NONE),
-        (libc::RLIMIT_AS, NONE, NONE),
-        (libc::RLIMIT_DATA, NONE, NONE),
-        (libc::RLIMIT_RTTIME, NONE, NONE),
-        (libc::RLIMIT_STACK, 8 * 1024 * 1024, NONE),
-        (libc::RLIMIT_NOFILE, 1024, 512 * 1024),
-        // What root held in memory is not left in a file.
-        (libc::RLIMIT_CORE, 0, 0),
+/// Have the request carried out in a unit of the system manager, and give its
+/// answer. The unit gets nothing of this process but the account's number and
+/// the request, and goes on whatever becomes of this process.
+fn pass_on() -> Result<Vec<u8>, Failure> {
+    // `poll` calls a terminal ready that then lets a read wait for ever.
+    at_most(TALKING);
+    let uid = who_asks(None)?;
+    grant::systemd().map_err(|why| refused(format!("Nothing was changed: {why}.")))?;
+    let mut request = hear()?;
+    request.push(b'\n');
+    at_most(WAITING);
+    let command = [
+        ops::tool("systemd-run"),
+        "--quiet".to_string(),
+        "--pipe".to_string(),
+        // Nothing stays of a unit that failed.
+        "--collect".to_string(),
+        // The unit lasts as long as the run, and not as the process that
+        // answers.
+        "--property=ExitType=cgroup".to_string(),
+        // A program that takes too much memory fails alone, and the run says so.
+        "--property=OOMPolicy=continue".to_string(),
+        "--setenv=HOME=/root".to_string(),
+        "--setenv=LC_ALL=C.UTF-8".to_string(),
+        crate::program().display().to_string(),
+        HELPER.to_string(),
+        uid.to_string(),
     ];
-    for (which, soft, hard) in limits {
-        let limit = libc::rlimit {
-            rlim_cur: soft,
-            rlim_max: hard,
-        };
-        if unsafe { libc::setrlimit(which, &limit) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+    let not = |why: String| failed(why).with_command(&command);
+    let mut unit = Command::new(&command[0])
+        .args(&command[1..])
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            not(format!(
+                "Nothing was changed: systemd-run could not start: {error}"
+            ))
+        })?;
+    if let Some(mut input) = unit.stdin.take() {
+        let _ = input.write_all(&request);
     }
-    Ok(())
+    let mut line = Vec::new();
+    if let Some(output) = unit.stdout.take() {
+        let _ = BufReader::new(output).read_until(b'\n', &mut line);
+    }
+    if line.ends_with(b"\n") {
+        // It would wait for the end of the run. The unit does not need it.
+        let _ = unit.kill();
+        let _ = unit.wait();
+        return Ok(line);
+    }
+    let mut said = String::new();
+    if let Some(errors) = unit.stderr.take() {
+        let _ = errors.take(LONGEST as u64).read_to_string(&mut said);
+    }
+    let _ = unit.wait();
+    Err(not(format!(
+        "The system manager gave no answer. It said: {}\nWhat was asked for may have started: look at the list of runs before you ask again.",
+        ops::tail(&said).unwrap_or_else(|| "nothing".to_string())
+    )))
 }
 
-fn grant_of(uid: u32) -> Result<grant::Grant, Failure> {
+/// What the unit does.
+fn answer(account: Option<u32>) -> Result<Value, Failure> {
+    at_most(ANSWERING);
+    let uid = who_asks(account)?;
+    let request = serde_json::from_slice(&hear()?).map_err(|_| {
+        bad_request(
+            "The request is not one JSON line of the form {\"op\": NAME, \"args\": {…}, \"by\": \"agent\" or \"page\", \"confirmed_by\": \"person\" or \"host\"} or {\"stop\": RUN}.",
+        )
+    })?;
+    match request {
+        Request::Stop(Stop { stop }) => stop_own(&stop, uid),
+        Request::Do(asked) => carry_out(asked, uid),
+    }
+}
+
+fn grant_of(uid: u32) -> Result<Grant, Failure> {
     grant::find(uid).valid().map_err(|why| {
         Failure::new(
             FailureKind::NeedsAdmin,
@@ -287,8 +311,27 @@ fn grant_of(uid: u32) -> Result<grant::Grant, Failure> {
     })
 }
 
+/// The grant as it is at this moment, where it covers this. That it does not is
+/// written down.
+fn covered(uid: u32, name: &str, args: &Value) -> Result<(&'static Op, Grant), Failure> {
+    grant_of(uid)
+        .and_then(|grant| Ok((row(name, args, grant.level)?, grant)))
+        .inspect_err(|failure| {
+            if failure.kind == FailureKind::NeedsAdmin {
+                refusal(uid, name, args);
+            }
+        })
+}
+
+fn refusal(uid: u32, name: &str, args: &Value) {
+    note(
+        uid,
+        &format!("{} refused for lack of a grant, with {args}", shown(name)),
+    );
+}
+
 /// The one request: a line of a limited length, in a limited time.
-fn hear() -> Result<Request, Failure> {
+fn hear() -> Result<Vec<u8>, Failure> {
     let until = Instant::now() + PATIENCE;
     let mut said = Vec::new();
     loop {
@@ -324,18 +367,13 @@ fn hear() -> Result<Request, Failure> {
             )));
         }
         if end.is_some() || part.is_empty() {
-            break;
+            return Ok(said);
         }
     }
-    serde_json::from_slice(&said).map_err(|_| {
-        bad_request(
-            "The request is not one JSON line of the form {\"op\": NAME, \"args\": {…}, \"by\": \"agent\" or \"page\", \"confirmed_by\": \"person\" or \"host\"} or {\"stop\": RUN}.",
-        )
-    })
 }
 
-fn carry_out(asked: Do, grant: &grant::Grant) -> Result<Value, Failure> {
-    let op = row(&asked.op, &asked.args, grant.level)?;
+fn carry_out(asked: Do, uid: u32) -> Result<Value, Failure> {
+    let (op, _) = covered(uid, &asked.op, &asked.args)?;
     if asked.by == By::Browser
         || !matches!(
             asked.confirmed_by.as_deref(),
@@ -355,7 +393,10 @@ fn carry_out(asked: Do, grant: &grant::Grant) -> Result<Value, Failure> {
         approvals: Vec::new(),
     };
     let mut task = match ops::prepare(op, &asked.args, &context)? {
-        Prepared::Read(read) => return read.read(),
+        Prepared::Read(read) => {
+            covered(uid, &asked.op, &asked.args)?;
+            return read.read();
+        }
         Prepared::Run(task) => task,
     };
     task.confirmed_by = asked.confirmed_by;
@@ -375,7 +416,8 @@ fn carry_out(asked: Do, grant: &grant::Grant) -> Result<Value, Failure> {
         };
         only_roots_recipes(&names)?;
     }
-    hold_signals(true);
+    // The checks took their time, and the grant may be gone by now.
+    let (_, grant) = covered(uid, &asked.op, &asked.args)?;
     let started = run::detach(
         &task,
         &Beginner {
@@ -391,6 +433,18 @@ fn carry_out(asked: Do, grant: &grant::Grant) -> Result<Value, Failure> {
     // answer, which nobody may read.
     drop(lock);
     let new = started.map_err(|error| failed(format!("The change could not start: {error:#}")))?;
+    note(
+        uid,
+        &format!(
+            "{} started as {}, level {}, asked by {}, confirmed by {}, with {}",
+            op.name,
+            new.run,
+            grant.level,
+            json!(task.by).as_str().unwrap_or_default(),
+            task.confirmed_by.as_deref().unwrap_or("nobody"),
+            task.args
+        ),
+    );
     Ok(json!(new))
 }
 
@@ -402,23 +456,15 @@ fn texts(list: &Value) -> Vec<&str> {
 
 /// One change at a time, for all accounts together, since there is one spare
 /// root. A second one is refused and does not wait: what it was asked for may
-/// make no sense after the first. The lock is root's own file, because anybody
-/// can lock a file they can read.
+/// make no sense after the first.
 fn one_change() -> Result<File, Failure> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(ONE_CHANGE)
-        .map_err(|error| {
-            failed(format!(
-                "Nothing was changed: {ONE_CHANGE} cannot be opened: {error}"
-            ))
-        })?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(file);
+    let free = grant::lock(ONE_CHANGE, Duration::ZERO).map_err(|error| {
+        failed(format!(
+            "Nothing was changed: {ONE_CHANGE} cannot be locked: {error}"
+        ))
+    })?;
+    if let Some(lock) = free {
+        return Ok(lock);
     }
     let going = run::list()
         .into_iter()
@@ -433,17 +479,19 @@ fn one_change() -> Result<File, Failure> {
 }
 
 /// Stop what this account started through the helper, and no other run.
-fn stop_own(id: &str, name: &str) -> Result<Value, Failure> {
+fn stop_own(id: &str, uid: u32) -> Result<Value, Failure> {
+    let grant = grant_of(uid).inspect_err(|_| refusal(uid, "stop", &json!(id)))?;
     let record = run::valid_run_id(id)
         .then(|| run::read_record(&Path::new(run::ROOT_RUNS).join(id)))
         .flatten();
-    if !record.is_some_and(|record| record.by_helper() && record.user == name) {
+    if !record.is_some_and(|record| record.by_helper() && record.user == grant.name) {
         return Err(refused(format!(
             "Nothing was stopped: `{}` is no run that this account's agent started with root's rights. `run_status` lists the runs.",
             shown(id)
         )));
     }
     run::stop(id)?;
+    note(uid, &format!("{id} stopped, level {}", grant.level));
     Ok(json!({}))
 }
 
@@ -525,15 +573,14 @@ fn only_roots_recipes(updated: &[&str]) -> Result<(), Failure> {
     let record: Option<Record> = roots_json(&Path::new(STORE).join("other-root.json"))
         .map_err(|why| no(format!("{why}. {again}")))?;
     for change in record.into_iter().flat_map(|record| record.changes) {
-        let folders = change
-            .producer_args
-            .iter()
-            .zip(change.producer_args.iter().skip(1))
-            .filter(|(option, _)| *option == "--recipes-path")
-            .map(|(_, folder)| Path::new(folder));
-        for folder in folders.chain(change.recipe.as_deref().and_then(Path::parent)) {
-            only_roots(folder).map_err(|why| {
-                no(format!("Recipe keeps the recipe of `{}` for the spare root in a folder where {why}. {again}", change.package))
+        let package = &change.package;
+        let recorded = recorded_paths(&change.producer_args).map_err(|why| {
+            no(format!("Recipe would install `{package}` in the spare root again as it was installed before, and {why}. {again}"))
+        })?;
+        let recipe = change.recipe.as_deref().and_then(Path::parent);
+        for path in recorded.into_iter().chain(recipe) {
+            only_roots(path).map_err(|why| {
+                no(format!("Recipe would install `{package}` in the spare root again with a path on record, and {why}. {again}"))
             })?;
         }
     }
@@ -566,6 +613,47 @@ fn only_roots_recipes(updated: &[&str]) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+/// The paths in the options Recipe recorded for a change, which it runs with
+/// again: those it reads from, and the file it writes its progress to. Of the
+/// other options only those pass that can name neither a file nor an address;
+/// a `--define` is for the recipe to read as it likes.
+fn recorded_paths(options: &[String]) -> Result<Vec<&Path>, String> {
+    let mut paths = Vec::new();
+    let mut options = options.iter().map(String::as_str);
+    while let Some(option) = options.next() {
+        let value = match option {
+            "--no-network" | "--any-libc" | "--any-system" | "--no-persist-state"
+            | "--exact-identity" | "--machine-events" => continue,
+            "--target-os"
+            | "--target-arch"
+            | "--jobs"
+            | "--execution"
+            | "--timeout-secs"
+            | "--memory-mib"
+            | "--storage-max-objects"
+            | "--storage-max-bytes"
+            | "--network-max-bytes"
+            | "--recipes-path"
+            | "--input"
+            | "--progress-file" => options.next(),
+            _ => {
+                return Err(format!(
+                    "that was with `{}`, which this recmcp does not repeat for an agent",
+                    shown(option)
+                ))
+            }
+        };
+        let path = match (option, value) {
+            (_, None) => return Err(format!("the value of its `{option}` is missing")),
+            ("--recipes-path" | "--progress-file", path) => path,
+            ("--input", Some(input)) => input.split_once('=').map(|(_, path)| path),
+            _ => continue,
+        };
+        paths.push(Path::new(path.ok_or("its `--input` names no path")?));
+    }
+    Ok(paths)
 }
 
 /// A JSON file of root's; None where there is none.

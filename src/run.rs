@@ -117,10 +117,6 @@ pub(crate) fn detach(task: &RunTask, beginner: &Beginner) -> anyhow::Result<NewR
             }
         }
     }
-    #[cfg(feature = "system")]
-    if beginner.level.is_some() {
-        crate::helper::let_signals_go();
-    }
     run(task, root, &dir, begun);
     std::process::exit(0);
 }

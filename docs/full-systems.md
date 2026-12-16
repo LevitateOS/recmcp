@@ -39,11 +39,13 @@ logs, disks and the firewall.
 
 - `sudo recmcp allow prepare` gives it for 8 hours. `--for 30d` and
   `--until-removed` are longer, and `sudo recmcp allow none` takes it back.
-- The grant names one account. It is a root-owned file in `/etc/recmcp/`, so both
-  roots share it, with a rule that lets that account start the root helper and
-  nothing else.
-- The helper reads the grant before each operation. It knows the fixed list of
-  operations, checks every argument itself, and takes no command lines.
+- The grant names one account. It is a root-owned file in `/var/lib/recmcp/`: both
+  roots share it, and no restored `/etc` brings it back. A sudo rule lets that
+  account start the root helper and nothing else.
+- The helper works in a unit of systemd, out of the account's reach, and reads the
+  grant there right before each operation. It knows the fixed list of operations,
+  checks every argument itself, and takes no command lines.
+- Each grant, run, stop and refusal without a grant is a line in the system log.
 - `prepare` installs only from the system's own recipe sources, because
   `recipe --system` reads no others. A recipe the agent wrote can be installed
   for the person, not for the system. Adding a system source stays with the
@@ -52,9 +54,10 @@ logs, disks and the firewall.
   an account of its own, such as `postgres`, and first-time files. Those are there
   at once and stay when the root is copied again. They come from the system's own
   recipes, never from the agent.
-- Recipe runs a system recipe from the path it has on record. So the helper refuses
-  while any of those paths can be written by somebody other than root, for instance
-  after a person installed for everyone from a folder in their home.
+- Recipe runs a system recipe again from the paths and with the options it has on
+  record. So the helper refuses while somebody other than root can write to one of
+  them, for instance after a person installed for everyone from a folder in their
+  home, and for options it cannot judge, such as `--define`.
 - **One-root installations have no `prepare`.** A change there touches the running
   system, so it needs `change`.
 
