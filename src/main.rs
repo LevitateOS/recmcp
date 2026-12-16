@@ -77,7 +77,10 @@ enum Command {
     /// One request with root's rights, within what `allow` gave. recmcp starts it itself, through sudo.
     #[cfg(feature = "system")]
     #[command(hide = true)]
-    RootHelper,
+    RootHelper {
+        /// The account that asked. Only recmcp says it, in the unit it starts.
+        account: Option<u32>,
+    },
 
     /// Print the document of the pages, or what is wrong with their files.
     #[command(hide = true)]
@@ -94,7 +97,7 @@ fn main() -> anyhow::Result<()> {
         #[cfg(feature = "system")]
         Some(Command::Allow(asked)) => grant::allow(asked),
         #[cfg(feature = "system")]
-        Some(Command::RootHelper) => helper::main(),
+        Some(Command::RootHelper { account }) => helper::main(account),
         Some(Command::View) => {
             let document = web::document(&SURFACE).map_err(anyhow::Error::msg)?;
             print!("{document}");

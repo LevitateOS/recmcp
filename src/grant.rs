@@ -2,13 +2,15 @@
 //! one grant per account, given and taken back with `recmcp allow`. Behind the
 //! feature `system`.
 //!
-//! A grant is two files of root's. `/etc/recmcp/grants/UID.json` ([`Grant`])
+//! A grant is two files of root's. `/var/lib/recmcp/grants/UID.json` ([`Grant`])
 //! says what is allowed and until when. A sudo rule lets the account start
 //! `recmcp root-helper`, and nothing else; what that does is the helper's to
 //! decide ([`crate::helper`]), and it reads the grant each time. So a rule
 //! without its grant gives nothing.
 //!
-//! Both roots of a system share `/etc`, and with it every grant.
+//! Both roots of a system share `/etc` and `/var`, and with them every grant.
+//! recab saves `/etc` and can bring it back; so the rule may return after it
+//! was taken away, and the grant may not.
 
 use crate::account::{self, close_from, euid, user_info};
 use crate::ops;
@@ -23,13 +25,18 @@ use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixDatagram;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// Everyone may read what is allowed: the server of the account's agent does.
-const GRANTS: &str = "/etc/recmcp/grants";
+const GRANTS: &str = "/var/lib/recmcp/grants";
 const RULES: &str = "/etc/sudoers.d";
+/// Held while grants and rules change, and for how long another one waits.
+const ONE_AT_A_TIME: &str = "/run/recmcp-allow.lock";
+const PATIENCE: Duration = Duration::from_secs(10);
 const SCHEMA: u32 = 1;
 /// A grant is far shorter.
 const LONGEST: u64 = 4096;
@@ -318,6 +325,54 @@ pub(crate) fn two_roots() -> Result<(), String> {
     Err("this installation has one root, so there is no spare one to prepare: every change would go into the running system".to_string())
 }
 
+/// Whether the helper can do its work here: in a unit of the system manager. A
+/// process that stayed in the session of whoever asked would be theirs to stop
+/// and to end, in the middle of a change.
+pub(crate) fn systemd() -> Result<(), String> {
+    if Path::new("/run/systemd/system").is_dir() && Path::new(&ops::tool("systemd-run")).exists() {
+        return Ok(());
+    }
+    Err("an agent's change runs in a unit of systemd, where the account of the agent cannot stop it halfway, and systemd does not run this system. The person can do the same with sudo in a terminal: `recab copy`, `recab update` and `recipe --system install NAME`".to_string())
+}
+
+/// A lock that only root can hold: anybody can lock a file they can read, and
+/// this one nobody else can open. None when it is not free within `patience`.
+pub(crate) fn lock(path: &str, patience: Duration) -> io::Result<Option<File>> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let until = Instant::now() + patience;
+    while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if Instant::now() >= until {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(Some(file))
+}
+
+/// One line in the system's log about what an account was given or did. The
+/// folders of runs keep the newest only, and this keeps all.
+pub(crate) fn note(uid: u32, what: &str) {
+    let name = user_info(uid).map_or("nobody".to_string(), |info| info.name);
+    let line = format!(
+        "<{}>recmcp[{}]: {name} ({uid}): {what}",
+        libc::LOG_AUTHPRIV | libc::LOG_NOTICE,
+        std::process::id()
+    );
+    // What an agent sent stays one line.
+    let line = line.replace(char::is_control, " ");
+    // Not with the C library's `syslog`, which cuts a line off at 1 KiB.
+    let _ = UnixDatagram::unbound().and_then(|log| {
+        log.set_write_timeout(Some(Duration::from_secs(2)))?;
+        log.send_to(line.as_bytes(), "/dev/log")
+    });
+}
+
 // ------------------------------------------------------------- `recmcp allow`
 
 /// What `recmcp allow` is told.
@@ -392,16 +447,30 @@ pub fn allow(asked: Asked) -> anyhow::Result<()> {
     }
     as_root()?;
     let (uid, name) = account_of(asked.account.as_deref())?;
-    let _one = one_at_a_time()?;
-    tidy();
     match choice {
         Choice::None => {
-            remove(uid)?;
+            // At once, whoever holds a lock and whatever the disk is doing.
+            let taken = remove(uid, "taken back")?;
             println!("The agent of `{name}` may no longer change this system. A run it has started goes on to its end.");
             println!("This took back recmcp's grant only: other sudo rights of `{name}` are as they were.");
+            if taken {
+                on_disk()?;
+            }
+            // One that was being written at that moment came after it.
+            match one_at_a_time() {
+                Ok(_one) => {
+                    if remove(uid, "taken back")? {
+                        on_disk()?;
+                    }
+                    tidy();
+                }
+                Err(error) => eprintln!("{error:#}, to be sure."),
+            }
             Ok(())
         }
         Choice::Prepare => {
+            let _one = one_at_a_time()?;
+            tidy();
             let granted = unix_secs();
             let until = (!asked.until_removed).then(|| granted + asked.time.unwrap_or(USUAL));
             let grant = Grant {
@@ -463,23 +532,25 @@ fn account_of(named: Option<&str>) -> anyhow::Result<(u32, String)> {
     Ok((uid, name))
 }
 
-/// Held while grants and rules change, so that two at once do not undo half of
-/// each other.
+/// Two at once would undo half of each other.
 fn one_at_a_time() -> anyhow::Result<File> {
-    root_alone(Path::new(GRANTS))
-        .map_err(|why| anyhow::anyhow!("No grant can be kept here: {why}."))?;
-    fs::create_dir_all(GRANTS).with_context(|| format!("could not make {GRANTS}"))?;
-    let folder = File::open(GRANTS).with_context(|| format!("could not open {GRANTS}"))?;
-    if unsafe { libc::flock(folder.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(io::Error::last_os_error()).context("could not lock the grants");
-    }
-    Ok(folder)
+    lock(ONE_AT_A_TIME, PATIENCE)
+        .with_context(|| format!("could not lock {ONE_AT_A_TIME}"))?
+        .with_context(|| {
+            format!(
+                "Another `recmcp allow` has not ended for {} seconds. Run this again when it has",
+                PATIENCE.as_secs()
+            )
+        })
 }
 
 fn give(grant: &Grant) -> anyhow::Result<()> {
-    two_roots().map_err(|why| anyhow::anyhow!("Nothing was allowed: {why}."))?;
     let program = crate::program();
     let wrong = |why: String| anyhow::anyhow!("Nothing was allowed: {why}.");
+    two_roots().map_err(wrong)?;
+    systemd().map_err(wrong)?;
+    root_alone(Path::new(GRANTS)).map_err(wrong)?;
+    fs::create_dir_all(GRANTS).with_context(|| format!("could not make {GRANTS}"))?;
     // A rule without a password for a program that others can replace would
     // give them everything.
     let path = root_alone(program).map_err(|why| {
@@ -544,9 +615,17 @@ fn give(grant: &Grant) -> anyhow::Result<()> {
     });
     if let Err(error) = done {
         // Neither the half of this one nor an older one that nobody asked for.
-        let _ = remove(*uid);
+        let _ = remove(*uid, "taken back, because a new one could not be written");
+        let _ = on_disk();
         return Err(error.context("Nothing was allowed"));
     }
+    let until = grant.until.map_or("until removed".to_string(), |until| {
+        format!("until {}", moment(until))
+    });
+    note(
+        *uid,
+        &format!("grant given, level {}, {until}", grant.level),
+    );
     Ok(())
 }
 
@@ -590,15 +669,31 @@ fn sync_folder(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Take a grant back: the grant first, which ends it, then the rule.
-fn remove(uid: u32) -> anyhow::Result<()> {
-    for path in [grant_file(uid), rule_file(uid)] {
-        match fs::remove_file(&path) {
-            Ok(()) => sync_folder(&path)?,
+/// Take a grant back: the grant first, which ends it, then the rule, whatever
+/// came of the first. It counts at once; [`on_disk`] is for after a power cut.
+/// Whether there was anything.
+fn remove(uid: u32, why: &str) -> anyhow::Result<bool> {
+    let gone = |path: &Path| match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("could not remove {}", path.display())),
+    };
+    let (grant, rule) = (gone(&grant_file(uid)), gone(&rule_file(uid)));
+    let grant = grant?;
+    if grant {
+        note(uid, &format!("grant {why}"));
+    }
+    Ok(rule? || grant)
+}
+
+/// Wait until what was removed is gone from the disk too, which can take a
+/// minute on a busy one.
+fn on_disk() -> anyhow::Result<()> {
+    for folder in [GRANTS, RULES] {
+        match File::open(folder) {
+            Ok(folder) => folder.sync_all()?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("could not remove {}", path.display()))
-            }
+            Err(error) => return Err(error).with_context(|| format!("could not open {folder}")),
         }
     }
     Ok(())
@@ -631,8 +726,8 @@ fn tidy() {
                 format!("it ended on {}", moment(grant.until.unwrap_or_default()))
             }
         };
-        match remove(uid) {
-            Ok(()) => eprintln!(
+        match remove(uid, &format!("cleared away: {why}")) {
+            Ok(_) => eprintln!(
                 "Cleared away what was left for {}: {why}.",
                 account_name(uid)
             ),
@@ -650,8 +745,10 @@ fn account_name(uid: u32) -> String {
 fn list(as_json: bool) -> anyhow::Result<()> {
     if euid() == 0 {
         as_root()?;
-        let _one = one_at_a_time()?;
-        tidy();
+        match one_at_a_time() {
+            Ok(_one) => tidy(),
+            Err(error) => eprintln!("{error:#}."),
+        }
     }
     let found: Vec<(u32, Found)> = numbers().into_iter().map(|uid| (uid, find(uid))).collect();
     if as_json {
@@ -700,7 +797,9 @@ It can do this without asking you:
 - install a release there, which starts once at the next boot
 - install, update and remove software for everyone there
 
-The running system stays as it is. At worst the spare root has to be copied again.
+The running system keeps running as it is. At worst the spare root has to be copied
+again. What that does not undo: software installed there can add accounts of its own to
+/etc and first files of its own to /var, and both roots share those.
 Every program that runs as `{name}` can do the same, not only the agent.
 
 To take it back: sudo recmcp allow none --account {name}"
