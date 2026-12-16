@@ -2299,10 +2299,15 @@ fn stop_run(arguments: &Value, caller: &Caller) -> Out {
     let mut doc = Doc::new();
     doc.line(if look.run.running {
         format!("Run {id} was told to stop, and has not ended yet. `run_status` shows when it has.")
+    } else if state == "failed" {
+        // A stopped Recipe or recab ends with its own exit code, which the
+        // run's record does not tell from a failure.
+        format!("Run {id} ended after it was asked to stop.")
     } else {
         format!("Run {id} is {state}.")
     });
-    reply(doc, json!({"run": id, "state": if look.run.running { "stopping".to_string() } else { state }}))
+    let state = if look.run.running { "stopping".to_string() } else if state == "failed" { "ended".to_string() } else { state };
+    reply(doc, json!({"run": id, "state": state}))
 }
 
 // ----------------------------------------------------------------- run status
@@ -2567,7 +2572,13 @@ fn run_view(caller: &Caller, id: &str, after: Option<u64>, wait: Duration) -> Ou
     }
     doc.line(head);
     if !body.is_empty() {
-        let origin = if listed.record.op == "command.run" { "the output of the command" } else { "Recipe's output for this run" };
+        let origin = if listed.record.op == "command.run" {
+            "the output of the command"
+        } else if listed.record.op.starts_with("recab.") {
+            "recab's output for this run"
+        } else {
+            "Recipe's output for this run"
+        };
         doc.quoted(origin, &body, LINES_MAX);
     }
     if state == "running" {
