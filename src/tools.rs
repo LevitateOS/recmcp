@@ -891,7 +891,7 @@ fn bytes_words(bytes: u64) -> String {
 }
 
 fn seconds_words(seconds: u64) -> String {
-    if seconds >= 3600 && seconds % 3600 == 0 {
+    if seconds >= 3600 && seconds.is_multiple_of(3600) {
         let hours = seconds / 3600;
         format!("{hours} hour{}", if hours == 1 { "" } else { "s" })
     } else if seconds >= 60 {
@@ -2386,8 +2386,8 @@ fn step_of(listed: &ListedRun) -> (Option<String>, Option<Value>) {
                     }
                     Some("fetch") => {
                         let (bytes, total) = (event["bytes"].as_u64().unwrap_or(0), event["total"].as_u64().unwrap_or(0));
-                        if total > 0 {
-                            progress = Some(json!({"percent": (bytes * 100 / total).min(100), "bytes": bytes, "total": total}));
+                        if let Some(percent) = (bytes * 100).checked_div(total) {
+                            progress = Some(json!({"percent": percent.min(100), "bytes": bytes, "total": total}));
                         }
                     }
                     _ => {}
@@ -3312,7 +3312,7 @@ fn show(arguments: &Value, caller: &Caller) -> Out {
 
 // ------------------------------------------------------------- for the pages
 
-fn page_args<'a>(arguments: &'a Value, tool: &str) -> Result<(String, Value), Stop> {
+fn page_args(arguments: &Value, tool: &str) -> Result<(String, Value), Stop> {
     let a = args(arguments, tool, &["op", "args"])?;
     let op = a.need("op")?.to_string();
     let inner = a.0.get("args").cloned().unwrap_or_else(|| json!({}));

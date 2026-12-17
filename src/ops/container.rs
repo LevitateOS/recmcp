@@ -408,7 +408,7 @@ fn free_bytes(path: &Path) -> Option<u64> {
     let path = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     (unsafe { libc::statvfs(path.as_ptr(), &mut stat) } == 0)
-        .then(|| u64::from(stat.f_bavail) * u64::from(stat.f_frsize))
+        .then(|| stat.f_bavail * stat.f_frsize)
 }
 
 #[derive(Debug)]
