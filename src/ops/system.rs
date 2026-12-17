@@ -6,7 +6,7 @@ use crate::ops::{
     self, bad_request, failed, readable, tool, wrong, Answer, Argument, Call, Context, Ctx, Kind,
     Op, Prepared, Read, Schema, Single, Trouble, Who, READ_LIMIT,
 };
-use crate::wire::{EventSink, Failure, RunTask};
+use crate::wire::{EventSink, Failure, FailureKind, RunTask};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -839,7 +839,7 @@ fn services(read: &Ctx, port_used: Option<u16>) -> Result<Value, Failure> {
         Err(problem) => {
             return value(ServicesList::Missing {
                 available: false,
-                why: problem.text,
+                why: plain(&problem, "systemctl"),
             })
         }
     };
@@ -1154,7 +1154,7 @@ fn disks(read: &Ctx) -> Result<Value, Failure> {
     let lsblk = tool("lsblk");
     let (tree, why) = match read.run(&[lsblk.as_str(), "--json", "--bytes"]) {
         Ok(out) => (serde_json::from_str::<Value>(out.stdout.trim()).ok(), None),
-        Err(problem) => (None, Some(problem.text)),
+        Err(problem) => (None, Some(plain(&problem, "lsblk"))),
     };
     let disks = tree
         .as_ref()
@@ -1300,7 +1300,7 @@ fn network(read: &Ctx, port_used: Option<u16>) -> Result<Value, Failure> {
                 }
             }
         }
-        Err(problem) => why = Some(problem.text),
+        Err(problem) => why = Some(plain(&problem, "ip")),
     }
     // The first default route: its gateway, and the interface it leaves by.
     let default_route = read
@@ -1364,6 +1364,33 @@ fn active_zones(text: &str) -> Vec<ActiveZone> {
     zones
 }
 
+/// What `firewall` says, as `why`, when the firewall runs and this account may
+/// not read its rules (firewall-cmd asks polkit, which wants an active session).
+pub(crate) const FIREWALL_UNREAD: &str =
+    "The firewall runs, but its open ports cannot be read by this account at the moment.";
+
+/// A failed program in recmcp's own words: what it said when it ended with an
+/// exit status is its business, so only that it did not answer is told. What
+/// stopped it before that (not there, no time) is already ours.
+fn plain(problem: &Failure, program: &str) -> String {
+    if problem.code.is_some() {
+        format!("`{program}` ended with an error and gave no answer.")
+    } else {
+        problem.text.clone()
+    }
+}
+
+fn firewall_trouble(problem: &Failure) -> String {
+    let said = problem.text.to_lowercase();
+    if problem.kind == FailureKind::NeedsAdmin || said.contains("authorization failed") {
+        FIREWALL_UNREAD.to_string()
+    } else if said.contains("not running") {
+        "The firewall is not running.".to_string()
+    } else {
+        plain(problem, "firewall-cmd")
+    }
+}
+
 fn firewall(read: &Ctx, out_by: Option<&str>, port_used: Option<u16>) -> Firewall {
     let firewall_cmd = tool("firewall-cmd");
     let unavailable = |why: String, zone: Option<String>| Firewall {
@@ -1375,11 +1402,11 @@ fn firewall(read: &Ctx, out_by: Option<&str>, port_used: Option<u16>) -> Firewal
     };
     let default_zone = match read.run(&[firewall_cmd.as_str(), "--get-default-zone"]) {
         Ok(out) => out.stdout.trim().to_string(),
-        Err(problem) => return unavailable(problem.text, None),
+        Err(problem) => return unavailable(firewall_trouble(&problem), None),
     };
     let mut active = match read.run(&[firewall_cmd.as_str(), "--get-active-zones"]) {
         Ok(out) => active_zones(&out.stdout),
-        Err(problem) => return unavailable(problem.text, Some(default_zone)),
+        Err(problem) => return unavailable(firewall_trouble(&problem), Some(default_zone)),
     };
     if active.is_empty() {
         active.push(ActiveZone {
@@ -1410,7 +1437,7 @@ fn firewall(read: &Ctx, out_by: Option<&str>, port_used: Option<u16>) -> Firewal
                 // `firewall-cmd --list-…` is what needs administrator access
                 // on a system that does not let everyone read the rules: say
                 // so rather than show an empty firewall.
-                Err(problem) => Err(problem.text),
+                Err(problem) => Err(firewall_trouble(&problem)),
             }
         };
         let names = match listed("--list-services") {

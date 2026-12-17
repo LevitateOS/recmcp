@@ -865,7 +865,19 @@ fn network_part(caller: &Caller, standing: &Standing, full: bool) -> Found {
             if open.is_empty() { "nothing".to_string() } else { open.join(", ") }
         ));
     } else {
-        lines.push(format!("Firewall: {}", super::sentence(text(firewall, "why"), 200)));
+        let why = text(firewall, "why");
+        lines.push(if why == crate::ops::system::FIREWALL_UNREAD {
+            format!(
+                "Firewall: {why} {}",
+                if standing.level >= Level::Change {
+                    "Root's helper could not read them either."
+                } else {
+                    "With the level `change` (`sudo recmcp allow change`) root's helper reads them for this account; so does an active session at this computer."
+                }
+            )
+        } else {
+            format!("Firewall: {}", super::sentence(why, 200))
+        });
     }
     Ok(Part { lines, data: network })
 }
