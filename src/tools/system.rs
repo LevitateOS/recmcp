@@ -279,7 +279,7 @@ pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
     doc.line(if ended.is_some() {
         "It has already finished, and it went well.".to_string()
     } else {
-        format!("Next: `run_status` with run=\"{id}\" and wait_secs=45.")
+        super::next_line(caller, &id)
     });
     reply(doc, json!({"run": id, "confirmed_by": super::confirmed_name(started.confirmed)}))
 }

@@ -13,6 +13,8 @@
 //! always come through.
 
 use crate::ask::{self, Answers, Stop};
+use crate::progress::Progress;
+use crate::tasks::{self, Begun};
 use crate::tools::{self, Reply, Side, Tool, TOOLS};
 use crate::wire::{Failure, FailureKind};
 use crate::{account, clean, web, Surface};
@@ -68,6 +70,7 @@ const NO_SUCH_METHOD: i64 = -32601;
 const BAD_PARAMETERS: i64 = -32602;
 const INTERNAL: i64 = -32603;
 const NO_SUCH_RESOURCE_OLDER: i64 = -32002;
+const NEEDS_ABILITY: i64 = -32021;
 const OTHER_VERSION: i64 = -32022;
 
 /// What the command line says.
@@ -138,6 +141,7 @@ pub fn serve_with(surface: Surface, options: Options, host_asks: bool) -> anyhow
         questions: Mutex::default(),
         reads: Mutex::new(0),
         read_ended: Condvar::new(),
+        begun: Begun::default(),
     });
     let mut lines = Lines::new(input);
     // What `initialize` said. Only this thread knows it: a call is given what
@@ -285,6 +289,8 @@ struct Speaks {
     modern: bool,
     /// It can show the person a form.
     forms: bool,
+    /// It takes a task in place of an answer. Only the newest version has them.
+    tasks: bool,
 }
 
 impl Speaks {
@@ -294,7 +300,12 @@ impl Speaks {
             .get("elicitation")
             .and_then(Value::as_object)
             .is_some_and(|modes| modes.is_empty() || modes.contains_key("form"));
-        Speaks { modern, forms }
+        let tasks = modern && abilities["extensions"][tasks::KEY].is_object();
+        Speaks {
+            modern,
+            forms,
+            tasks,
+        }
     }
 
     /// The host of this request, from the request itself or, where it does not
@@ -347,14 +358,14 @@ fn versions() -> Vec<&'static str> {
 }
 
 /// A request that is broken: a JSON-RPC error.
-struct Wrong {
-    code: i64,
-    text: String,
-    data: Option<Value>,
+pub(crate) struct Wrong {
+    pub(crate) code: i64,
+    pub(crate) text: String,
+    pub(crate) data: Option<Value>,
 }
 
 impl Wrong {
-    fn new(code: i64, text: impl Into<String>) -> Wrong {
+    pub(crate) fn new(code: i64, text: impl Into<String>) -> Wrong {
         Wrong {
             code,
             text: text.into(),
@@ -373,6 +384,11 @@ pub struct Host {
     arguments: Value,
     /// The `requestState` and `inputResponses` of a call that comes back.
     brought: Option<(String, Value)>,
+    /// What tells the host how far the run is that the call waits for, when it
+    /// asked for that.
+    progress: Option<Progress>,
+    /// The run that goes on as a task once the call is answered.
+    task: OnceLock<String>,
 }
 
 /// What became of a question this program asked the host.
@@ -397,6 +413,30 @@ impl Host {
     /// Whether the host took the call back: then it starts nothing any more.
     pub(crate) fn taken_back(&self) -> bool {
         self.under_way.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// [`Host::cancelled`] for a call that waits for the run `id`: it is asked
+    /// again and again, and tells the host in between how far the run is.
+    pub(crate) fn waits_for(&self, id: &str) -> bool {
+        if self.cancelled() {
+            return true;
+        }
+        if let Some(said) = self
+            .progress
+            .as_ref()
+            .and_then(|progress| progress.look(id))
+        {
+            self.server.send(&json!({
+                "jsonrpc": "2.0", "method": "notifications/progress", "params": said
+            }));
+        }
+        false
+    }
+
+    /// Whether the host gets a task for the run `id`, which then takes the
+    /// place of this call's answer.
+    pub(crate) fn gives_task(&self, id: &str) -> bool {
+        self.speaks.tasks && self.task.get_or_init(|| id.to_string()) == id
     }
 
     /// Whether the host can show the person a question.
@@ -497,6 +537,8 @@ struct Server {
     questions: Mutex<HashMap<String, Sender<Heard>>>,
     reads: Mutex<usize>,
     read_ended: Condvar,
+    /// What the calls said that became tasks.
+    begun: Begun,
 }
 
 impl Server {
@@ -618,7 +660,7 @@ impl Server {
                 modern,
                 json!({
                     "supportedVersions": versions(),
-                    "capabilities": abilities_here(),
+                    "capabilities": abilities_modern(),
                     "instructions": instructions(),
                 }),
             ),
@@ -639,6 +681,10 @@ impl Server {
             "resources/read" => self.kept(modern, self.page(&params, modern)?),
             "tools/call" => {
                 self.call(id, params, speaks)?;
+                return Ok(None);
+            }
+            "tasks/get" | "tasks/update" | "tasks/cancel" if modern => {
+                self.task(id, method, &params, &speaks)?;
                 return Ok(None);
             }
             other => {
@@ -742,6 +788,73 @@ impl Server {
             None
         };
 
+        let modern = speaks.modern;
+        let progress = Progress::asked(params.get("_meta"));
+        let server = self.clone();
+        self.beside(id, tool.name == "stop_run", move |under_way| {
+            let host = Host {
+                server: server.clone(),
+                speaks,
+                under_way,
+                tool: tool.name,
+                arguments,
+                brought,
+                progress,
+                task: OnceLock::new(),
+            };
+            let mut result = server.carry_out(tool, &host);
+            if let Some(task) = host
+                .task
+                .get()
+                .filter(|_| result["isError"] == false)
+                .and_then(|id| tasks::instead(&server.begun, id, &result))
+            {
+                result = task;
+            }
+            Ok(server.whole(modern, result))
+        })
+    }
+
+    /// A task's method, each beside the others: reading a long run takes a
+    /// moment, and stopping one of root's goes through its helper.
+    fn task(
+        self: &Arc<Self>,
+        id: &Value,
+        method: &str,
+        params: &Map<String, Value>,
+        speaks: &Speaks,
+    ) -> Result<(), Wrong> {
+        if !speaks.tasks {
+            return Err(Wrong {
+                code: NEEDS_ABILITY,
+                text: format!("This needs a client that declares `{}`.", tasks::KEY),
+                data: Some(json!({ "requiredCapabilities": { "extensions": { tasks::KEY: {} } } })),
+            });
+        }
+        let Some(task) = params.get("taskId").and_then(Value::as_str) else {
+            return Err(Wrong::new(BAD_PARAMETERS, "`taskId` must be text."));
+        };
+        let (server, method, task) = (self.clone(), method.to_string(), task.to_string());
+        self.beside(id, method == "tasks/cancel", move |_| {
+            let found = match method.as_str() {
+                "tasks/get" => tasks::get(&server.begun, &task),
+                "tasks/cancel" => tasks::cancel(&task).then(|| json!({})),
+                _ => tasks::known(&task).then(|| json!({})),
+            };
+            found
+                .map(|result| server.whole(true, result))
+                .ok_or_else(|| Wrong::new(BAD_PARAMETERS, "There is no task of that name here."))
+        })
+    }
+
+    /// Do `work` on a thread of its own and answer the request `id` with what
+    /// comes of it. `always`: however many calls are under way.
+    fn beside(
+        self: &Arc<Self>,
+        id: &Value,
+        always: bool,
+        work: impl FnOnce(Arc<UnderWay>) -> Result<Value, Wrong> + Send + 'static,
+    ) -> Result<(), Wrong> {
         let under_way = Arc::new(UnderWay::default());
         {
             let mut calls = lock(&self.calls);
@@ -752,7 +865,7 @@ impl Server {
                     "Another call with this id has no answer yet. It goes on; this one was not started.",
                 ));
             }
-            if calls.len() >= MOST_CALLS && tool.name != "stop_run" {
+            if calls.len() >= MOST_CALLS && !always {
                 return Err(Wrong::new(
                     INTERNAL,
                     format!("{MOST_CALLS} calls are under way. This one was not started: wait for one of them."),
@@ -760,25 +873,24 @@ impl Server {
             }
             calls.insert(id.to_string(), under_way.clone());
         }
-        let modern = speaks.modern;
-        let host = Host {
-            server: self.clone(),
-            speaks,
-            under_way: under_way.clone(),
-            tool: tool.name,
-            arguments,
-            brought,
-        };
         let server = self.clone();
         let its_id = id.clone();
         let started = thread::Builder::new().spawn(move || {
-            let result = server.carry_out(tool, &host);
-            let result = server.whole(modern, result);
+            let result =
+                catch_unwind(AssertUnwindSafe(|| work(under_way.clone()))).unwrap_or_else(|_| {
+                    Err(Wrong::new(
+                        INTERNAL,
+                        "This program made a mistake and gave up on the call.",
+                    ))
+                });
             // First no longer under way, then answered: the host may use the id
             // again at once, and a call that was taken back gets no answer.
             lock(&server.calls).remove(&its_id.to_string());
             if !under_way.cancelled.load(Ordering::SeqCst) {
-                server.send(&json!({ "jsonrpc": "2.0", "id": its_id, "result": result }));
+                server.send(&match result {
+                    Ok(result) => json!({ "jsonrpc": "2.0", "id": its_id, "result": result }),
+                    Err(wrong) => wrong_answer(its_id, wrong),
+                });
             }
         });
         if started.is_err() {
@@ -924,6 +1036,13 @@ fn abilities_here() -> Value {
     })
 }
 
+/// [`abilities_here`], and the extensions only the newest version has.
+fn abilities_modern() -> Value {
+    let mut abilities = abilities_here();
+    abilities["extensions"][tasks::KEY] = json!({});
+    abilities
+}
+
 #[cfg(feature = "system")]
 fn instructions() -> String {
     crate::instructions::text(system())
@@ -1052,6 +1171,15 @@ fn replied(tool: &Tool, reply: Reply, declined: bool) -> Value {
         "structuredContent": structured,
         "isError": false,
     })
+}
+
+/// An answer for the agent that no call is waiting for: the end of a task.
+pub(crate) fn for_agent(reply: Reply) -> Value {
+    let tool = TOOLS
+        .iter()
+        .find(|tool| tool.name == "run_status")
+        .expect("there is such a tool");
+    replied(tool, reply, false)
 }
 
 fn add_message(tool: &Tool, structured: &mut Value, text: &str, declined: bool) {

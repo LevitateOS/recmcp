@@ -240,7 +240,7 @@ fn make_folder(root: bool, beginner: &Beginner) -> anyhow::Result<PathBuf> {
         .and_then(|()| fs::set_permissions(&base, Permissions::from_mode(mode)))
         .with_context(|| format!("could not make {}", base.display()))?;
     prune(&base, beginner);
-    let dir = base.join(format!("r-{}-{}", unix_secs(), random_hex(4)?));
+    let dir = base.join(format!("r-{}-{}", unix_secs(), random_hex(8)?));
     fs::create_dir(&dir)
         .and_then(|()| fs::set_permissions(&dir, Permissions::from_mode(mode)))
         .with_context(|| format!("could not make {}", dir.display()))?;
@@ -707,6 +707,29 @@ fn look(dir: &Path) -> Option<ListedRun> {
     })
 }
 
+/// A run of this account's, and when it last changed, in Unix seconds: one it
+/// started itself, or one root's helper started for it. None for everything
+/// else, also where everyone may read it.
+pub(crate) fn mine(id: &str) -> Option<(ListedRun, u64)> {
+    let (dir, root) = locate(id).ok()?;
+    let run = look(&dir)?;
+    if root && euid() != 0 {
+        let name = user_info(euid())?.name;
+        if !run.record.by_helper() || run.record.user != name {
+            return None;
+        }
+    }
+    let changed = match &run.end {
+        Some(end) => end.ended,
+        None => fs::metadata(dir.join("output.jsonl"))
+            .and_then(|output| output.modified())
+            .ok()
+            .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+            .map_or(run.record.started, |at| at.as_secs()),
+    };
+    Some((run, changed))
+}
+
 /// Every run this account may see, newest first.
 pub fn list() -> Vec<ListedRun> {
     let mut runs: Vec<ListedRun> = folders()
@@ -820,6 +843,22 @@ pub fn unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// A time as the protocol writes one: `2026-12-17T10:20:30Z`.
+pub(crate) fn utc(seconds: u64) -> String {
+    let mut text = [0u8; 32];
+    let length = unsafe {
+        let mut parts: libc::tm = std::mem::zeroed();
+        libc::gmtime_r(&(seconds as libc::time_t), &mut parts);
+        libc::strftime(
+            text.as_mut_ptr().cast(),
+            text.len(),
+            c"%Y-%m-%dT%H:%M:%SZ".as_ptr(),
+            &parts,
+        )
+    };
+    String::from_utf8_lossy(&text[..length]).into_owned()
 }
 
 /// Random bytes as lowercase hex, from `/dev/urandom`.

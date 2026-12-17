@@ -141,6 +141,18 @@ host or the server has ended. Its folder is under `~/.local/state/recmcp/runs/`,
 root's under `/var/lib/recmcp-runs/`; `src/run.rs` says what is in it. There is
 one list of runs, whichever program started them.
 
+A host that declares `io.modelcontextprotocol/tasks` (Claude Code does) gets a
+task in place of the number when a call's run goes on for longer than three
+seconds. The task is another view of the run: its name is the run's number, so
+it is found again after recmcp was started anew, and its end holds what
+`run_status` says. A call starts one run at most, also `install` with ten names,
+so it has one task. **A task goes on when the server ends:** a host may close
+recmcp at any time without losing work.
+
+A call that waits for a run tells the host in between how far it is
+(`notifications/progress`), when the host sent a progress token: each step of
+Recipe and recab, and the percent of a download, at most once a second.
+
 ## Pages
 
 `web/` holds plain ES modules, without a framework. `src/web.rs` joins them into

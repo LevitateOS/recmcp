@@ -20,7 +20,7 @@ use crate::mcp::{self, Host, Options};
 use crate::ops::container;
 use crate::ops::{self, Context, Op};
 use crate::run;
-use crate::wire::{By, Failure, FailureKind, ListedRun, OutputLine};
+use crate::wire::{By, Failure, FailureKind, ListedRun, OutputLine, RunEnd, RunRecord};
 use crate::Surface;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -89,6 +89,10 @@ pub struct Reply {
 }
 
 type Out = Result<Reply, Stop>;
+
+/// How the line begins that tells an agent that nobody needs to ask for the
+/// run: its host was given a task (`tasks.rs`).
+pub(crate) const FOLLOWED: &str = "Your chat program follows this run by itself";
 
 /// The longest answer in words.
 const TEXT_MAX: usize = 12_000;
@@ -1958,10 +1962,20 @@ fn confirmed_name(confirmed: ConfirmedBy) -> &'static str {
     }
 }
 
+/// What is next for a run that goes on. A host that declared tasks is given one
+/// in place of this answer, and the agent need not ask for the end.
+fn next_line(caller: &Caller, id: &str) -> String {
+    if caller.side == Side::Agent && caller.host.gives_task(id) {
+        format!("{FOLLOWED} and brings its end. Until then `run_status` with run=\"{id}\" shows how far it is.")
+    } else {
+        format!("Next: `run_status` with run=\"{id}\" and wait_secs=45.")
+    }
+}
+
 /// How the run of a change that was just started is doing, when it ended at
 /// once: a change that Recipe refused before it began says so.
 fn quick(caller: &Caller, id: &str) -> Result<Option<Value>, Stop> {
-    let look = run::read(id, u64::MAX, Duration::from_secs(3), &|| caller.host.cancelled())?;
+    let look = run::read(id, u64::MAX, Duration::from_secs(3), &|| caller.host.waits_for(id))?;
     if look.run.running {
         return Ok(None);
     }
@@ -2050,7 +2064,7 @@ fn started_reply_with(
     if ended.is_some() {
         doc.line("It has already finished, and it went well.");
     } else {
-        doc.line(format!("Next: `run_status` with run=\"{id}\" and wait_secs=45."));
+        doc.line(next_line(caller, &id));
     }
     if !plan.left_out.is_empty() {
         doc.line("Left out:");
@@ -2207,7 +2221,7 @@ fn run_only(caller: &Caller, started: Started, present: &str) -> Out {
     doc.line(if ended.is_some() {
         "It has already finished, and it went well.".to_string()
     } else {
-        format!("Next: `run_status` with run=\"{id}\" and wait_secs=45.")
+        next_line(caller, &id)
     });
     reply(doc, json!({"run": id}))
 }
@@ -2277,7 +2291,11 @@ fn run_command(arguments: &Value, caller: &Caller) -> Out {
     let Some(id) = started.run.clone() else {
         return Err(failed("The command did not start a run. This is a fault in this program."));
     };
-    let mut view = run_view(caller, &id, None, Duration::from_secs(wait))?;
+    let mut view = run_view(&id, None, Duration::from_secs(wait), &|| caller.host.waits_for(&id))?;
+    // A pass is told once, so its answer goes to the agent as it is.
+    if view.structured["state"] == "running" && started.pass.is_none() {
+        caller.host.gives_task(&id);
+    }
     let mut doc = Doc::new();
     if let Some(pass) = &started.pass {
         doc.line(format!(
@@ -2419,14 +2437,26 @@ fn stop_run(arguments: &Value, caller: &Caller) -> Out {
 
 // ----------------------------------------------------------------- run status
 
+/// Whether Recipe or recab itself says that it ended because it was told to
+/// stop: Recipe in its result, recab with its exit code for that.
+fn says_stopped(record: &RunRecord, end: &RunEnd) -> bool {
+    const RECAB_STOPPED: i32 = 23;
+    if record.op.starts_with("recab.") {
+        return end.code == Some(RECAB_STOPPED);
+    }
+    record.op.starts_with("recipe.")
+        && end.code != Some(0)
+        && end.answer.as_ref().is_some_and(|answer| answer["stopped"] == true)
+}
+
 /// The state, step and result of a run, from its record and its events.
-fn run_facts(listed: &ListedRun) -> Value {
+pub(crate) fn run_facts(listed: &ListedRun) -> Value {
     let record = &listed.record;
     let state = if listed.running {
         "running"
     } else {
         match &listed.end {
-            Some(end) if end.signal.is_some() => "stopped",
+            Some(end) if end.signal.is_some() || says_stopped(record, end) => "stopped",
             Some(end) if end.code == Some(0) => "finished",
             Some(end) if end.code == Some(143) || end.code == Some(130) => "stopped",
             Some(_) => "failed",
@@ -2465,15 +2495,67 @@ fn run_facts(listed: &ListedRun) -> Value {
     facts
 }
 
-/// The step and progress a Recipe run's events say, from the whole of its
-/// output. Only Recipe's own runs are read this way: a command's output is
-/// text, however it looks.
+/// Where a run is, as the events of Recipe and recab say it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Step {
+    step: Option<String>,
+    /// How much of what this step fetches is there: percent, bytes and total.
+    progress: Option<Value>,
+    /// Which step of how many, where the program counts them.
+    pub(crate) of: Option<(u64, u64)>,
+}
+
+impl Step {
+    /// The next event of a run of `op`. Only Recipe's and recab's own runs are
+    /// read this way: a command's output is text, however it looks.
+    pub(crate) fn hear(&mut self, op: &str, event: &Value) {
+        let (done, total) = match (op.split('.').next(), event["event"].as_str()) {
+            (Some("recipe"), Some("step")) => {
+                self.step = Some(format!(
+                    "{}: {} {}",
+                    word(&text_of(event, "recipe"), 80),
+                    word(&text_of(event, "step"), 40),
+                    word(&text_of(event, "status"), 20)
+                ));
+                self.progress = None;
+                return;
+            }
+            (Some("recab"), Some("step")) if event["text"].is_string() => {
+                self.step = Some(word(&text_of(event, "text"), 120));
+                self.of = event["n"].as_u64().zip(event["of"].as_u64()).filter(|(n, of)| n <= of);
+                self.progress = None;
+                return;
+            }
+            (Some("recipe"), Some("fetch")) => ("bytes", "total"),
+            (Some("recab"), Some("progress")) => ("done", "total"),
+            _ => return,
+        };
+        let (done, total) = (event[done].as_u64().unwrap_or(0), event[total].as_u64().unwrap_or(0));
+        if let Some(percent) = done.saturating_mul(100).checked_div(total) {
+            self.progress = Some(json!({"percent": percent.min(100), "bytes": done, "total": total}));
+        }
+    }
+
+    pub(crate) fn percent(&self) -> Option<u64> {
+        self.progress.as_ref()?["percent"].as_u64()
+    }
+
+    /// The step and how far it is, in one line.
+    pub(crate) fn words(&self) -> Option<String> {
+        let step = self.step.clone()?;
+        Some(match self.percent() {
+            Some(percent) => format!("{step}, {percent}%"),
+            None => step,
+        })
+    }
+}
+
+/// The step and progress a run's events say, from the whole of its output.
 fn step_of(listed: &ListedRun) -> (Option<String>, Option<Value>) {
-    if !listed.record.op.starts_with("recipe.") {
+    if listed.record.op == "command.run" {
         return (None, None);
     }
-    let mut step = None;
-    let mut progress = None;
+    let mut step = Step::default();
     let mut from = 1;
     for _ in 0..40 {
         let Ok(look) = run::read(&listed.record.id, from, Duration::ZERO, &|| false) else {
@@ -2481,24 +2563,7 @@ fn step_of(listed: &ListedRun) -> (Option<String>, Option<Value>) {
         };
         for line in &look.lines {
             if let OutputLine::Event { event, .. } = line {
-                match event["event"].as_str() {
-                    Some("step") => {
-                        step = Some(format!(
-                            "{}: {} {}",
-                            word(&text_of(event, "recipe"), 80),
-                            word(&text_of(event, "step"), 40),
-                            word(&text_of(event, "status"), 20)
-                        ));
-                        progress = None;
-                    }
-                    Some("fetch") => {
-                        let (bytes, total) = (event["bytes"].as_u64().unwrap_or(0), event["total"].as_u64().unwrap_or(0));
-                        if let Some(percent) = (bytes * 100).checked_div(total) {
-                            progress = Some(json!({"percent": percent.min(100), "bytes": bytes, "total": total}));
-                        }
-                    }
-                    _ => {}
-                }
+                step.hear(&listed.record.op, event);
             }
         }
         if !look.more {
@@ -2506,7 +2571,33 @@ fn step_of(listed: &ListedRun) -> (Option<String>, Option<Value>) {
         }
         from = look.next;
     }
-    (step, progress)
+    (step.step, step.progress)
+}
+
+/// A run in one line: what it does, its state, and how far it is.
+fn head_words(listed: &ListedRun, facts: &Value, step: &Option<String>, progress: &Option<Value>) -> String {
+    let mut head = format!("Run {}: {}. {}", listed.record.id, word(&listed.record.title, 120), state_words(facts));
+    if let Some(step) = step {
+        if facts["state"] == "running" {
+            head.push_str(&format!(" Step: {}.", step.trim_end_matches('.')));
+        }
+    }
+    if let Some(percent) = progress.as_ref().and_then(|progress| progress["percent"].as_u64()) {
+        let what = if listed.record.op.starts_with("recab.") { "this step" } else { "the download" };
+        head.push_str(&format!(" {percent}% of {what}."));
+    }
+    head
+}
+
+/// [`head_words`] of a run as it is now.
+pub(crate) fn run_head(listed: &ListedRun, facts: &Value) -> String {
+    let (step, progress) = if listed.running { step_of(listed) } else { (None, None) };
+    head_words(listed, facts, &step, &progress)
+}
+
+/// What `run_status` says of a run now.
+pub(crate) fn run_words(id: &str) -> Out {
+    run_view(id, None, Duration::ZERO, &|| false)
 }
 
 /// Whether a line is what Recipe says for a person at a terminal about a step
@@ -2589,25 +2680,24 @@ fn render_line(line: &OutputLine, recipes: bool) -> Option<(u64, String)> {
 /// A run, as words and JSON. Without `after` the newest lines are shown and
 /// it waits for the run to end; with it, the lines after it, and it waits for
 /// news.
-fn run_view(caller: &Caller, id: &str, after: Option<u64>, wait: Duration) -> Out {
+fn run_view(id: &str, after: Option<u64>, wait: Duration, cancelled: &dyn Fn() -> bool) -> Out {
     if !run::valid_run_id(id) {
         return Err(bad("That is not a run's number. `run_status` without `run` lists them."));
     }
-    let cancelled = || caller.host.cancelled();
     let lines_of = |look: &run::Look| -> Vec<(u64, String)> {
         let recipes = look.run.record.op.starts_with("recipe.");
         look.lines.iter().filter_map(|line| render_line(line, recipes)).collect()
     };
     let (listed, shown, next, more) = match after {
         Some(after) => {
-            let look = run::read(id, after + 1, wait, &cancelled)?;
+            let look = run::read(id, after + 1, wait, cancelled)?;
             let shown = lines_of(&look);
             // What was read and not shown is read all the same.
             (look.run, shown, look.next.saturating_sub(1).max(after), look.more)
         }
         None => {
             // Wait for the end; then the newest lines.
-            run::read(id, u64::MAX, wait, &cancelled)?;
+            run::read(id, u64::MAX, wait, cancelled)?;
             // Its end first: behind an end every line can be read.
             let look = run::read(id, u64::MAX, Duration::ZERO, &|| false)?;
             let mut all: Vec<(u64, String)> = Vec::new();
@@ -2668,16 +2758,7 @@ fn run_view(caller: &Caller, id: &str, after: Option<u64>, wait: Duration) -> Ou
     facts["more"] = json!(more);
     let state = text_of(&facts, "state");
     let mut doc = Doc::new();
-    let mut head = format!("Run {}: {}. {}", id, word(&listed.record.title, 120), state_words(&facts));
-    if let Some(step) = &step {
-        if facts["state"] == "running" {
-            head.push_str(&format!(" Step: {step}."));
-        }
-    }
-    if let Some(percent) = progress.as_ref().and_then(|progress| progress["percent"].as_u64()) {
-        head.push_str(&format!(" {percent}% of the download."));
-    }
-    doc.line(head);
+    doc.line(head_words(&listed, &facts, &step, &progress));
     if !body.is_empty() {
         let origin = if listed.record.op == "command.run" {
             "the output of the command"
@@ -2738,7 +2819,7 @@ fn run_status(arguments: &Value, caller: &Caller) -> Out {
     let a = args(arguments, "run_status", &["run", "after", "wait_secs"])?;
     let wait = Duration::from_secs(a.number("wait_secs", 0, 45)?.unwrap_or(0));
     match a.text("run")? {
-        Some(id) => run_view(caller, id, a.number("after", 0, u64::MAX / 2)?, wait),
+        Some(id) => run_view(id, a.number("after", 0, u64::MAX / 2)?, wait, &|| caller.host.waits_for(id)),
         None => {
             let runs = run::list();
             let mut doc = Doc::new();
@@ -3394,7 +3475,7 @@ fn show(arguments: &Value, caller: &Caller) -> Out {
         "installed" => installed(&json!({}), caller)?.text,
         "run" => {
             let run = a.text("run")?.ok_or_else(|| bad("The page `run` needs `run`."))?;
-            run_view(caller, run, None, Duration::ZERO)?.text
+            run_words(run)?.text
         }
         "storage" => storage_words(caller)?.0.finish(),
         "sources" => sources_words(caller)?.0.finish(),
@@ -3476,7 +3557,7 @@ fn page_read(arguments: &Value, caller: &Caller) -> Out {
             // As in `run_status`: the last line that was seen.
             let after = a.number("after", 0, u64::MAX / 2)?.unwrap_or(0);
             let wait = Duration::from_secs(a.number("wait_secs", 0, 25)?.unwrap_or(0));
-            let look = run::read(id, after + 1, wait, &|| caller.host.cancelled())?;
+            let look = run::read(id, after + 1, wait, &|| caller.host.waits_for(id))?;
             page_answer(serde_json::to_value(&look).map_err(|error| failed(format!("The run cannot be shown: {error}")))?)
         }
         _ => {

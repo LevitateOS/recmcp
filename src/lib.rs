@@ -13,6 +13,8 @@
 //! | [`ask`] | the question, and [`ask::Allowed`], the only way to a change |
 //! | [`tools`] | what the agent and the pages may call |
 //! | [`mcp`] | the protocol, and [`mcp::serve`] |
+//! | `tasks` | a run as a task of the protocol |
+//! | `progress` | how far the run is that a call waits for |
 //! | [`web`] | the files of the pages |
 //! | [`clean`] | strangers' text |
 //! | [`account`] | whose rights this process has |
@@ -34,7 +36,9 @@ mod instructions;
 mod limits;
 pub mod mcp;
 pub mod ops;
+mod progress;
 pub mod run;
+mod tasks;
 pub mod tools;
 pub mod web;
 pub mod wire;
