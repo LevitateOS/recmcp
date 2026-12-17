@@ -7,6 +7,7 @@
 //! through root's helper; the tools say that before anything else, and name
 //! the command the person can type where there is none.
 
+use super::spare::Spare;
 use super::{
     account_name, args, bad, bytes_words, go, nothing_reply, op_named, read, refused, reply, text_of, texts_of, word,
     world_for, Caller, Doc, Out, Plan, Verb,
@@ -297,9 +298,9 @@ fn lost(caller: &Caller, update: bool, reinstall: bool) -> Result<Question, Stop
             } else {
                 text.push_str(&format!("recab does not report anything changed by hand in root {other}. What is there is overwritten all the same.\n"));
             }
-            match status["other_holds"].as_str() {
-                Some("previous") => text.push_str("It holds the previous system. After this there is no previous system to start.\n"),
-                Some("update") => text.push_str("It holds an update that has not run yet. That is overwritten too.\n"),
+            match (status["other_holds"].as_str(), Spare::read(caller, &status).holds()) {
+                (Some("previous"), Some(holds)) => text.push_str(&format!("It holds {holds}. After this there is no previous system to start.\n")),
+                (Some("update"), Some(holds)) => text.push_str(&format!("It holds {holds}. That is overwritten too.\n")),
                 _ => {}
             }
             if status["other_writing"]["since"].is_string() {
@@ -558,15 +559,10 @@ fn roots_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut 
     } else {
         format!("The next start goes into root {once}, once.")
     });
+    let there = Spare::read(caller, &s);
     let mut spare = Vec::new();
-    match text(&s, "other_holds") {
-        "copy" => spare.push("holds a copy of the running root".to_string()),
-        "update" => spare.push(match s["other_serial"].as_u64() {
-            Some(serial) if serial > 0 => format!("holds an update (release serial {serial}) that has not run yet"),
-            _ => "holds an update that has not run yet".to_string(),
-        }),
-        "previous" => spare.push("holds the previous system".to_string()),
-        _ => {}
+    if let Some(holds) = there.holds() {
+        spare.push(format!("holds {holds}"));
     }
     spare.push(match s["other_mount"].as_str() {
         Some(mount) => format!("mounted at {}", word(mount, 80)),
@@ -619,15 +615,18 @@ fn roots_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut 
         attention.push(format!(
             "A restart is due: the next start goes into root {starts}{}, which holds {}. `restart` does it, after the person says yes.",
             if once.is_empty() { "" } else { ", once" },
-            match text(&s, "other_holds") {
-                "update" => "an update that has not run yet",
-                "copy" => "a copy of the running root",
-                "previous" => "the previous system",
-                _ => "something else than the running system",
-            }
+            there.holds().unwrap_or_else(|| "something else than the running system".to_string())
         ));
-    } else if text(&s, "other_holds") == "update" {
-        attention.push(format!("Root {other} holds an update that has not run yet, and the next start does not go into it. `start_root` with `what` `next` picks it."));
+    } else if let (Some(holds), None, "update") = (there.holds(), there.went_back(), text(&s, "other_holds")) {
+        attention.push(format!("Root {other} holds {holds}. The next start does not go into it. `start_root` with `what` `next` picks it."));
+    }
+    if let Some(went_back) = there.went_back() {
+        attention.push(format!(
+            "{} Root {other} still holds {}. `logs` with `service` `recab-started` and `time` `{}` says what recab found.",
+            went_back.told,
+            there.what(),
+            went_back.at
+        ));
     }
     if s["settings_set_aside"]["fstab"].is_string() {
         attention.push("A change to /etc/fstab was set aside at a start: mounts belong to the root on a system with two. `recab` says where it is.".to_string());

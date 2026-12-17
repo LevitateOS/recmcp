@@ -7,6 +7,7 @@
 //! with a call: the arguments; what no grant covers ([`limits`]); the grant that
 //! is missing; that there is nothing to do; and only then the question.
 
+use super::spare::Spare;
 use super::system::{network, status};
 use super::{
     account_name, args, bad, confirmed_name, confirmed_words, failed, go, op_named, plain_word,
@@ -104,18 +105,12 @@ pub(super) fn start_root(arguments: &Value, caller: &Caller) -> Out {
         plain("next_boot_once"),
     );
     let here = mcp::system();
-    let holds = match s["other_holds"].as_str() {
-        Some("update") => match s["other_serial"].as_u64() {
-            Some(serial) if serial > 0 => {
-                format!("It holds an update that has not run yet (release serial {serial}).")
-            }
-            _ => "It holds an update that has not run yet.".to_string(),
-        },
-        Some("copy") => {
-            "It holds a copy of the running system, with what was installed there since."
-                .to_string()
+    let spare = Spare::read(caller, &s);
+    let holds = match (s["other_holds"].as_str(), spare.holds()) {
+        (Some("copy"), Some(holds)) => {
+            format!("It holds {holds}, with what was installed there since the copy.")
         }
-        Some("previous") => "It holds the previous system.".to_string(),
+        (_, Some(holds)) => format!("It holds {holds}."),
         _ => "recab does not say what it holds.".to_string(),
     };
     match what.as_str() {
@@ -133,8 +128,16 @@ pub(super) fn start_root(arguments: &Value, caller: &Caller) -> Out {
                 text.push_str("\n`prepare_root` with `what` `copy` makes it a copy of the running system again.");
                 return Err(refused(text));
             }
+            let about = match spare.went_back() {
+                Some(went_back) => format!(
+                    "It holds {}.\n{} The same can happen again.",
+                    spare.what(),
+                    went_back.told
+                ),
+                None => holds,
+            };
             let mut told = format!(
-                "Start the spare root of {here} at the next start, once:\nRoot {other}. {holds}\n"
+                "Start the spare root of {here} at the next start, once:\nRoot {other}. {about}\n"
             );
             if s["other_changed"].as_bool() == Some(true) {
                 told.push_str("Somebody changed it by hand since recab or Recipe last wrote it.\n");
@@ -589,17 +592,15 @@ pub(super) fn restart(arguments: &Value, caller: &Caller) -> Out {
                     plain("boot_default"),
                 );
                 let next = if once.is_empty() { &default } else { &once };
-                let holds = match s["other_holds"].as_str() {
-                    Some("update") => ", which holds an update that has not run yet",
-                    Some("copy") => ", which holds a copy of the running system",
-                    Some("previous") => ", which holds the previous system",
-                    _ => "",
-                };
+                let holds = Spare::read(caller, &s)
+                    .holds()
+                    .map(|holds| format!(", which holds {holds}"))
+                    .unwrap_or_default();
                 if *next == booted {
                     format!("It starts into root {booted} again, the one that runs now.\n")
                 } else {
                     format!(
-                        "It starts into root {next}{holds}{}.\n",
+                        "It starts into root {next}{}{holds}.\n",
                         if once.is_empty() { "" } else { ", once" }
                     )
                 }

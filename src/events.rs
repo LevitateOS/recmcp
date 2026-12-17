@@ -25,6 +25,7 @@
 //! gets one may do what this account's agent may do at any time.
 
 use crate::account::{euid, user_info};
+use crate::grant::{self, Roots};
 use crate::mcp::Wrong;
 use crate::ops::system::{unit_name, Programs, OPS};
 use crate::ops::{self, Context, Ctx, Read};
@@ -188,7 +189,7 @@ pub(crate) fn list(context: &Context) -> Value {
                 "failed_at": { "type": "string" },
             }), &["service", "result", "failed_at"]),
         }));
-        if Programs::read(context).ab {
+        if grant::roots() == Ok(Roots::Two) {
             events.push(json!({
                 "name": FELL_BACK,
                 "title": "A root did not start well",
@@ -1019,6 +1020,58 @@ fn went_back(entry: &Entry) -> Option<Value> {
         data["back_to"] = json!(back_to);
     }
     Some(data)
+}
+
+/// What became of a root since it was last written.
+pub(crate) enum Tried {
+    /// It was started, did not start well, and recab went back: the same facts
+    /// as in `root_fell_back`.
+    WentBack(Value),
+    /// It was started, and recab said nothing of going back.
+    Started,
+    /// The log reaches back that far and knows no start of it.
+    No,
+    /// The log does not say: it is not there, does not reach back that far, or
+    /// this account may not read it.
+    Unknown,
+}
+
+/// What the log says of `root` since the second `since`. recab's own state
+/// forgets it at the next start, so the log is the only one that knows.
+pub(crate) fn tried(context: &Context, root: &str, since: Option<u64>) -> Tried {
+    let program = journalctl(context);
+    let (Some(since), true) = (since, program.exists()) else {
+        return Tried::Unknown;
+    };
+    let said = ask(&[
+        &program.display().to_string(),
+        "--quiet",
+        "--no-pager",
+        "--output=json",
+        "--output-fields=MESSAGE",
+        "--lines=200",
+        &format!("--since=@{since}"),
+        "_UID=0",
+        "_SYSTEMD_UNIT=recab-started.service",
+    ])
+    .unwrap_or_default();
+    // With a space behind the letter it speaks of its own start, and with a
+    // colon of what it found in the other root.
+    let starts: Vec<Entry> = said
+        .lines()
+        .filter_map(|line| Entry::read(line.as_bytes()))
+        .filter(|entry| entry.message.starts_with(&format!("recab: root {root} ")))
+        .collect();
+    if let Some(facts) = starts.iter().rev().find_map(went_back) {
+        return Tried::WentBack(facts);
+    }
+    if !starts.is_empty() {
+        return Tried::Started;
+    }
+    match first_entry(&program, "--lines=+1") {
+        Ok(Some(oldest)) if oldest / 1_000_000 <= since => Tried::No,
+        _ => Tried::Unknown,
+    }
 }
 
 // ----------------------------------------------------------------- the release

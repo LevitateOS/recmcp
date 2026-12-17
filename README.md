@@ -172,9 +172,12 @@ not told, and a service that keeps failing is told once. The first three have a
 cursor, so a host that was away hears what it missed, as far back as the system
 keeps its log. `service_failed` and `root_fell_back` need an account that may
 read that log (the group `systemd-journal` or `wheel`) and a system with
-systemd. There is no `events/poll` and no webhook. With `--dev`,
-`RECMCP_JOURNALCTL`, `RECMCP_SYSTEMCTL`, `RECMCP_RECUPDATE_STATE`,
-`RECMCP_RELEASE_FILE` and `RECMCP_AB` name stand-ins.
+systemd. `root_fell_back` is there only on a system with two roots, and `system`,
+`start_root`, `restart` and `prepare_root` read the same log for what became of
+the spare root. Where the log does not reach back that far, they say that it
+does not say. There is no `events/poll` and no webhook. With `--dev`,
+`RECMCP_JOURNALCTL`, `RECMCP_SYSTEMCTL`, `RECMCP_RECUPDATE_STATE`
+and `RECMCP_RELEASE_FILE` name stand-ins.
 
 ## Pages
 

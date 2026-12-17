@@ -29,6 +29,8 @@ use std::time::Duration;
 #[cfg(feature = "system")]
 mod change;
 #[cfg(feature = "system")]
+mod spare;
+#[cfg(feature = "system")]
 mod system;
 #[cfg(feature = "system")]
 pub(crate) use system::{nearly_full, newer_release, percent, real_disk, rfc3339};
