@@ -1,13 +1,17 @@
 # recmcp on full systems
 
-Design, 2026-12-15, accepted by the owner the same day. Nothing here is built.
+Design, 2026-12-15, accepted by the owner the same day. Built on 2026-12-17: the
+three levels, the helper, the tools of section 4 and the instructions, for
+systems that run systemd. Not built: AcornOS (OpenRC, `doas`), a page for the
+grant, and what section 7 calls later. Section 3 also says where what is built
+is narrower than what was designed.
 
 recmcp is the MCP server of AcornOCI, the container system. This design brings it
 to LevitateOS, EmberOS and AcornOS, which are made to be run by the person's own
 AI. There an agent needs more than software: the two roots, releases, services,
 logs, disks and the firewall.
 
-## 1. What exists
+## 1. What existed before
 
 - **recmcp**: 16 tools for AcornOCI, the question to the person, and the pages.
 - **recweb**, the web console, is built on recmcp in unreleased code. Its 20
@@ -35,10 +39,11 @@ logs, disks and the firewall.
 | --- | --- | --- |
 | **look** (always there) | Read roots, releases, software, services, logs, disks and network, as far as the person may. Change the person's own software, after a question. | As today |
 | **prepare** | Also: copy the running root to the spare one, install a release there, and install, update or remove system software there | The spare root is spoiled and has to be copied again. Accounts and first-time files of software installed there stay in `/etc` and `/var` |
-| **change** | Also: start, stop and enable services, open and close ports, undo settings, choose the root that starts next, restart | The running system stops doing its work |
+| **change** | Also: start, stop and enable services, open and close ports, set a file in `/etc` back, choose the root that starts next, restart. With one root also: install, update and remove software for everyone | The running system stops doing its work |
 
-- `sudo recmcp allow prepare` gives it for 8 hours. `--for 30d` and
-  `--until-removed` are longer, and `sudo recmcp allow none` takes it back.
+- `sudo recmcp allow prepare` or `sudo recmcp allow change` gives it for 8 hours.
+  `--for 30d` and `--until-removed` are longer, `sudo recmcp allow none` takes it
+  back, and `sudo recmcp allow` lists what is given.
 - The grant names one account. It is a root-owned file in `/var/lib/recmcp/`: both
   roots share it, and no restored `/etc` brings it back. A sudo rule lets that
   account start the root helper and nothing else.
@@ -59,7 +64,45 @@ logs, disks and the firewall.
   them, for instance after a person installed for everyone from a folder in their
   home, and for options it cannot judge, such as `--define`.
 - **One-root installations have no `prepare`.** A change there touches the running
-  system, so it needs `change`.
+  system, so it needs `change`, and `allow prepare` says so.
+- **Which of the two it is** takes three signs that agree: the word
+  `recab.immutable` the kernel was started with, recab's file in the root, and its
+  record of the installation. Where they differ nothing is changed, because one
+  program would write to the running root what another takes for the spare one.
+
+### What `change` does not reach
+
+The helper runs as root for a caller who may be hostile, and some operations give
+away more than their row in the table says. These stay with the person, and each
+refusal names the command (`src/limits.rs`):
+
+- **Services.** Templates, because the part after `@` goes into a command of
+  root's. The parts of systemd, D-Bus, polkit, accounts, the audit and system
+  logs, and everything of ours (`rec*`): they hold recmcp to its grant and write
+  down what it did. Other programs that load firewall rules, and stopping or
+  disabling `firewalld`, which would open every port at once. Root shells. The
+  same goes for a service that would stop one of these.
+- **Services that run what a person can write.** The agent writes as that person,
+  so it would decide what root does, or what the service's own account does. This
+  is asked of the service, and of each one that starts, stops or is enabled along
+  with it. A service that runs as the caller's own account, with no more than it
+  has, may start.
+- **Settings.** One file that everybody may read, that the system ships, and that
+  was changed here, out of a short list: looks, sound, language, keyboard, time
+  and the terminal's programs. Every other file stays with the person. It can
+  decide who gets in, what root runs or who reaches the computer, and what is
+  shipped can be looser than what the person made of it: the shipped
+  `reclogin.conf` can let a guest in again. Of the files of software installed
+  later nobody can know that beforehand. Bringing back the settings saved before an update stays with the person
+  altogether, because it brings back old passwords and sudo rules in one step.
+- **The next root.** Only one that recab finds fit to start. `--unchecked` stays
+  with the person.
+- **A restart** is refused while a change is going on, also one the person started
+  in a terminal: the helper takes the locks of recab and Recipe and holds them
+  until the restart. It is refused in the first two minutes after a start too, so
+  that no program can keep the computer restarting.
+- **The firewall** opens and closes one port, or one service firewalld knows, in
+  one zone. It makes no zones, rules or forwards.
 
 ### What this does not protect
 
@@ -76,7 +119,7 @@ If the account can use `sudo` without a password, no level means anything. The
 
 ## 4. The tools
 
-Nineteen. Eleven are AcornOCI's: `show`, `find_recipes`, `read_recipe`,
+Nineteen, and two for the pages. Eleven are AcornOCI's: `show`, `find_recipes`, `read_recipe`,
 `installed`, `install`, `update`, `remove`, `change_sources`, `clean_up`,
 `run_status` and `stop_run`. `install`, `update` and `remove` get `for`: `me` or
 `everyone`.
@@ -87,7 +130,7 @@ Nineteen. Eleven are AcornOCI's: `show`, `find_recipes`, `read_recipe`,
 | `logs` | Reads logs by service, time, importance and text | look |
 | `prepare_root` | Fills the spare root: a copy of the running one, or the newest release | prepare |
 | `start_root` | Starts the spare root at the next boot, once; takes that back; or keeps the running root as the default | change |
-| `undo_settings` | Sets one setting in `/etc` back to what the system ships, or brings back those saved before an update; applies at the next boot | change |
+| `undo_settings` | Sets one file in `/etc` back to what the system ships; applies at the next boot | change |
 | `service` | Starts, stops, restarts, enables or disables a service | change |
 | `firewall` | Opens or closes a port or a service | change |
 | `restart` | Restarts the computer | change |
@@ -102,8 +145,11 @@ keeps a history of `/etc` with an undo for each change.
 
 ## 5. How an agent works with it
 
-The server's `instructions`, which a host gives to the agent at the start, say the
-following in under 2 KB:
+The server's `instructions` (`src/instructions.rs`), which a host gives to the agent
+at the start, stay under 2 KB. Their first two lines stand on their own in 512
+characters, because some hosts show no more: what this computer is, that its
+software comes through Recipe and these tools, whether it has two roots or one,
+and that `system` is the first call. The rest says:
 
 1. Read `system` first. It names what needs attention.
 2. Change the spare root, not the running one. Nothing there is active until the
@@ -113,6 +159,9 @@ following in under 2 KB:
 4. `/etc` and `/home` are shared. Going back to the other root does not undo a
    setting or bring back a file.
 5. After a restart, read `system` again and compare.
+
+On a one-root installation 2 to 4 are replaced by the fact that a change for
+everyone is made in the running system, after a question.
 
 Every refusal names the way on. Without a grant, it gives the person the exact
 command, and the page of the web console or the app that does the same.
@@ -132,7 +181,7 @@ that hangs very early still needs the power button.
   spare root asks, and is refused where nobody can be asked.
 - **change**: always a question, with the facts. Stopping SSH, closing its port or
   the connection in use says so in the question (recweb REQ-14).
-- **Nobody there**, as in a scheduled job: `prepare` works. What needs a question is
+- **Nobody there**, as in a scheduled job: `prepare` works, on two roots. What needs a question is
   refused and goes into the report, so an unattended agent never restarts the
   computer or touches a service.
 
@@ -157,8 +206,8 @@ what the caller says. recweb and the desktop apps show the same runs.
 1. LevitateOS and EmberOS. AcornOS follows: recweb's operations know systemd only,
    and the helper has to work with `doas` and OpenRC.
 2. `look` and `prepare` first, then `change`.
-3. After LevitateOS 1.2 is published, because every push to a pinned repository
-   stops its build.
+3. Nothing is pushed while an image build runs, because every push to a pinned
+   repository stops it.
 
 Not built: HTTP, several computers in one server, and anything that calls a model
 or starts an agent (REQ-3).

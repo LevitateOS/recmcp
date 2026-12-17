@@ -114,13 +114,23 @@ Built with the feature `system`, recmcp serves a whole computer (LevitateOS,
 EmberOS) instead of the container. It is in no release yet. An agent gets it with
 `claude mcp add --scope user levitate -- recmcp`. The tools read the system
 (`system`, `logs`) and change software for the account alone, asking the person
-each time. To let the agent change more, the person runs `sudo recmcp allow
-prepare`. That lets it fill the spare root (`prepare_root`, and `install`,
-`update` and `remove` with `for` `everyone`) for 8 hours, and nothing there is
-active until the computer starts into that root. It does not let it change the
-running system, restart the computer, or touch services, the firewall or
-settings; a person with a terminal does those. Throwing away what was changed by
-hand in the spare root still asks the person. The design is in
+each time. To let the agent change the system, the person gives it a level, for 8
+hours unless they say otherwise:
+
+| | Two roots | One root |
+| --- | --- | --- |
+| `sudo recmcp allow prepare` | fills the spare root: `prepare_root`, and `install`, `update` and `remove` with `for` `everyone`. Nothing there is active until the computer starts into it | there is no spare root, so this level is not given |
+| `sudo recmcp allow change` | also `start_root`, `undo_settings`, `service`, `firewall` and `restart` | `install`, `update` and `remove` with `for` `everyone`, in the running system, and `service`, `firewall` and `restart` |
+
+`sudo recmcp allow` lists what is given, and `sudo recmcp allow none` takes it
+back. Each change of the running system asks the person in the chat, and so does
+throwing away what was changed by hand in the spare root. Where nobody can be
+asked it is refused, and the answer names the command for a terminal.
+
+The question is not the limit: every program of that account can use the grant
+without it. The limit is a helper that runs as root with a fixed list of
+operations (`src/helper.rs`), and some things it leaves to the person at every
+level (`src/limits.rs`). The design, and what a grant does not reach, is in
 [docs/full-systems.md](docs/full-systems.md).
 
 ## Runs
