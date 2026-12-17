@@ -16,7 +16,7 @@
 //! | [`web`] | the files of the pages |
 //! | [`clean`] | strangers' text |
 //! | [`account`] | whose rights this process has |
-//! | `grant`, `helper` | with the feature `system`: what a person allowed the agent to change in the system, and the part that runs as root and holds it to that |
+//! | `grant`, `helper` | with the feature `system`: what a person allowed the agent to change in the system, and the part that runs as root and holds it to that; `limits` is what it leaves to the person at every level |
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -28,6 +28,8 @@ pub mod clean;
 pub mod grant;
 #[cfg(feature = "system")]
 pub mod helper;
+#[cfg(feature = "system")]
+mod limits;
 pub mod mcp;
 pub mod ops;
 pub mod run;
@@ -64,6 +66,26 @@ pub fn program() -> &'static Path {
 pub fn remember_program() -> anyhow::Result<()> {
     let _ = PROGRAM.set(find_program()?);
     Ok(())
+}
+
+/// The port on this computer that the agent's connection came in by, over SSH,
+/// as it was when this program started: later its environment is gone.
+#[cfg(feature = "system")]
+static CONNECTION: OnceLock<Option<u16>> = OnceLock::new();
+
+/// What `main` does before it serves: see where the agent is.
+#[cfg(feature = "system")]
+pub fn remember_connection() {
+    // The address and port there, and then those here.
+    let port = std::env::var("SSH_CONNECTION")
+        .ok()
+        .and_then(|said| said.split_whitespace().nth(3)?.parse().ok());
+    let _ = CONNECTION.set(port);
+}
+
+#[cfg(feature = "system")]
+pub(crate) fn connection() -> Option<u16> {
+    CONNECTION.get().copied().flatten()
 }
 
 fn find_program() -> anyhow::Result<PathBuf> {

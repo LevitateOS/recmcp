@@ -7,6 +7,7 @@
 //!
 //! ```text
 //! {"op":"recab.copy","args":{"discard":false},"by":"agent"}   {"ok":{"run":"r-1765843200-0a1b2c3d"}}
+//! {"op":"recab.keep","args":{},"by":"agent"}                   {"ok":{"booted":"b", …}}
 //! {"stop":"r-1765843200-0a1b2c3d"}                            {"ok":{}}
 //!                                                             {"failure":{"kind":"needs-admin","text":"…"}}
 //! ```
@@ -25,12 +26,19 @@
 //! lock, checks and the change itself are all there, and nothing there waits
 //! for the caller.
 //!
-//! [`read`], [`may`], `start` and `stop` are the other side: what the server
-//! does to ask the helper.
+//! A change is a run, which goes on by itself, or a command that has ended when
+//! the answer comes ([`Prepared::Read`] that changes something). Both take the
+//! same way: the grant, the one lock, the checks, the grant again, the line in
+//! the log. What an operation may be asked for beyond its arguments, such as
+//! which services, is in [`limits`].
+//!
+//! [`read`], [`may`], `start`, `change` and `stop` are the other side: what the
+//! server does to ask the helper.
 
 use crate::account::euid;
 use crate::ask::Allowed;
-use crate::grant::{self, note, root_alone, Found, Grant, Level, HELPER};
+use crate::grant::{self, note, root_alone, Grant, Level, Roots, HELPER};
+use crate::limits;
 use crate::ops::{self, bad_request, failed, Context, Op, Prepared};
 use crate::run::{self, Beginner, Whose};
 use crate::wire::{By, Failure, FailureKind, NewRun};
@@ -44,19 +52,41 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// What the helper does, and nothing else: the operation, the level it takes
-/// and the arguments it may have. One that is added to a set of operations is
-/// not here until somebody puts it here. `place` is always `everyone`.
-const TABLE: &[(&str, Level, &[&str])] = &[
-    ("recab.status", Level::Prepare, &[]),
-    ("recab.copy", Level::Prepare, &["discard"]),
-    ("recab.update", Level::Prepare, &["reinstall", "discard"]),
-    ("recipe.install", Level::Prepare, &["place", "name"]),
-    ("recipe.update", Level::Prepare, &["place", "names"]),
-    ("recipe.remove", Level::Prepare, &["place", "name"]),
+/// What the helper does, and nothing else: the operation, the level it takes on
+/// an installation with two roots and on one with one (none: it is not done
+/// there), and the arguments it may have. One that is added to a set of
+/// operations is not here until somebody puts it here. `place` is always
+/// `everyone`.
+///
+/// Not here on purpose: `recab.settings-restore`, which brings back a whole
+/// `/etc` with the passwords, accounts and sudo rules it had, and `unchecked`
+/// of `recab.boot-other`, which starts a root that recab found broken.
+const TABLE: &[Row] = &[
+    ("recab.status", PREPARE, None, &[]),
+    ("recab.copy", PREPARE, None, &["discard"]),
+    ("recab.update", PREPARE, None, &["reinstall", "discard"]),
+    ("recab.boot-other", CHANGE, None, &["cancel"]),
+    ("recab.keep", CHANGE, None, &[]),
+    ("recab.settings-reset", CHANGE, None, &["path"]),
+    ("recipe.install", PREPARE, CHANGE, &["place", "name"]),
+    ("recipe.update", PREPARE, CHANGE, &["place", "names"]),
+    ("recipe.remove", PREPARE, CHANGE, &["place", "name"]),
+    ("services.do", CHANGE, CHANGE, &["action", "unit"]),
+    ("network.read", CHANGE, CHANGE, &[]),
+    ("network.port", CHANGE, CHANGE, &["open", "zone", "port"]),
+    ("network.service", CHANGE, CHANGE, &["open", "zone", "name"]),
+    ("system.restart", CHANGE, CHANGE, &[]),
 ];
+type Row = (
+    &'static str,
+    Option<Level>,
+    Option<Level>,
+    &'static [&'static str],
+);
+const PREPARE: Option<Level> = Some(Level::Prepare);
+const CHANGE: Option<Level> = Some(Level::Change);
 /// Where the rows of [`TABLE`] are.
-const SETS: &[&[Op]] = &[ops::recab::OPS, ops::recipe::OPS];
+const SETS: &[&[Op]] = &[ops::recab::OPS, ops::recipe::OPS, ops::system::OPS];
 
 /// The longest request, and how long it may take to come.
 const LONGEST: usize = 64 * 1024;
@@ -69,12 +99,15 @@ const TALKING: u32 = 10;
 const ANSWERING: u32 = 90;
 const WAITING: u32 = 100;
 
-/// Held by a run of the helper from before it starts until it ends.
+/// Held by a change of the helper from before it starts until it ends.
 const ONE_CHANGE: &str = "/run/recmcp.lock";
 /// Where recab keeps the spare root mounted.
 const SPARE: &str = "/run/recab/other";
 /// The system's recipes, sources and records.
-const STORE: &str = "/var/lib/recipe";
+pub(crate) const STORE: &str = "/var/lib/recipe";
+
+/// Recipe's record of what is installed for everyone, in the root it is in.
+const RECEIPT: &str = "usr/lib/recipe/system.json";
 
 /// What the helper is asked.
 #[derive(Serialize, Deserialize)]
@@ -84,15 +117,15 @@ enum Request {
     Stop(Stop),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Do {
-    op: String,
+pub(crate) struct Do {
+    pub op: String,
     #[serde(default)]
-    args: Value,
-    by: By,
+    pub args: Value,
+    pub by: By,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    confirmed_by: Option<String>,
+    pub confirmed_by: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -112,27 +145,35 @@ fn refused(text: impl Into<String>) -> Failure {
     Failure::new(FailureKind::Refused, text)
 }
 
-/// The row of an operation with these arguments, where the helper does that
-/// under this level. Both sides ask: the server to say it before anybody is
-/// asked, the helper because nobody may have.
-fn row(name: &str, args: &Value, level: Level) -> Result<&'static Op, Failure> {
+/// The row of an operation with these arguments, and the level it takes here.
+/// Both sides ask: the server to say it before anybody is asked, the helper
+/// because nobody may have.
+fn row(name: &str, args: &Value) -> Result<(&'static Op, Level), Failure> {
     let found = TABLE.iter().find(|row| row.0 == name);
     let op = SETS
         .iter()
         .flat_map(|set| set.iter())
         .find(|op| op.name == name);
-    let (Some((_, needed, arguments)), Some(op)) = (found, op) else {
+    let (Some((_, two, one, arguments)), Some(op)) = (found, op) else {
         return Err(Failure::new(
             FailureKind::NeedsAdmin,
             format!("Nothing was changed: no grant of this recmcp covers `{}`. The person can do it, with sudo in a terminal or in the web console.", shown(name)),
         ));
     };
-    if level < *needed {
-        return Err(Failure::new(
-            FailureKind::NeedsAdmin,
-            format!("Nothing was changed: `{name}` needs a grant of the level `{needed}`, and this one is `{level}`. The person can give it: `sudo recmcp allow {needed}`."),
-        ));
+    let needed = match grant::roots().map_err(|why| refused(format!("Nothing was changed: {why}.")))? {
+        Roots::Two => *two,
+        Roots::One => *one,
     }
+    .ok_or_else(|| {
+        refused(format!(
+            "Nothing was changed: this computer has one root, and `{name}` is for those with two.{}",
+            match name {
+                "recab.update" => " The person can install the newest release into the running system in a terminal: `sudo recupdate apply`.",
+                "recab.copy" => " `install`, `update` and `remove` with `for` `everyone` change the running system.",
+                _ => "",
+            }
+        ))
+    })?;
     let none = Map::new();
     let given = match args {
         Value::Null => &none,
@@ -154,7 +195,7 @@ fn row(name: &str, args: &Value, level: Level) -> Result<&'static Op, Failure> {
             "`{name}` is done here only with `place` `everyone`. The account's own software needs no root."
         )));
     }
-    Ok(op)
+    Ok((op, needed))
 }
 
 /// What somebody sent, short enough to repeat.
@@ -170,16 +211,61 @@ fn shown(text: &str) -> String {
 /// `recmcp root-helper`, which sudo starts, and with the number of the account
 /// what that starts in a unit.
 pub fn main(account: Option<u32>) -> anyhow::Result<()> {
+    let mut after = None;
     let line = match account {
         None => pass_on(),
-        Some(_) => answer(account).map(|value| Answer::Ok(value).line()),
+        Some(_) => answer(account).map(|done| {
+            after = done.after;
+            Answer::Ok(done.value).line()
+        }),
     }
     .unwrap_or_else(|failure| Answer::Failure(failure).line());
     at_most(TALKING);
     let mut stdout = io::stdout().lock();
     stdout.write_all(&line)?;
     stdout.flush()?;
+    drop(stdout);
+    if let Some(restart) = after {
+        at_most(ANSWERING);
+        restart.go();
+    }
     Ok(())
+}
+
+/// What came of a request: the answer, and what is done once it is out.
+struct Done {
+    value: Value,
+    after: Option<Restart>,
+}
+
+impl From<Value> for Done {
+    fn from(value: Value) -> Self {
+        Done { value, after: None }
+    }
+}
+
+/// A restart that was allowed. It ends whoever waits for the answer, so the
+/// answer goes first. Until then nobody else begins a change.
+struct Restart {
+    read: ops::Read,
+    asked: Do,
+    uid: u32,
+    _locks: (File, (Option<File>, File)),
+}
+
+impl Restart {
+    fn go(self) {
+        std::thread::sleep(limits::BEFORE_RESTART);
+        // The person may have taken the grant back, and something may have
+        // begun that asks nobody for the lock.
+        let name = &self.asked.op;
+        let done = covered(self.uid, name, &self.asked.args)
+            .and_then(|_| limits::restart())
+            .and_then(|()| self.read.carry_out_unasked());
+        if let Err(failure) = done {
+            went_wrong(self.uid, name, &failure);
+        }
+    }
 }
 
 impl Answer {
@@ -215,7 +301,7 @@ fn who_asks(named: Option<u32>) -> Result<u32, Failure> {
     match uid {
         Some(uid) if read == 0 && [real, effective, saved] == [0; 3] => Ok(uid),
         _ => Err(refused(format!(
-            "This is the part of recmcp that runs as root for an agent. recmcp starts it itself, as `sudo -n {} {HELPER}`, for an account that has a grant: `sudo recmcp allow prepare`.",
+            "This is the part of recmcp that runs as root for an agent. recmcp starts it itself, as `sudo -n {} {HELPER}`, for an account that has a grant: `sudo recmcp allow`.",
             crate::program().display()
         ))),
     }
@@ -288,7 +374,7 @@ fn pass_on() -> Result<Vec<u8>, Failure> {
 }
 
 /// What the unit does.
-fn answer(account: Option<u32>) -> Result<Value, Failure> {
+fn answer(account: Option<u32>) -> Result<Done, Failure> {
     at_most(ANSWERING);
     let uid = who_asks(account)?;
     let request = serde_json::from_slice(&hear()?).map_err(|_| {
@@ -297,25 +383,34 @@ fn answer(account: Option<u32>) -> Result<Value, Failure> {
         )
     })?;
     match request {
-        Request::Stop(Stop { stop }) => stop_own(&stop, uid),
+        Request::Stop(Stop { stop }) => stop_own(&stop, uid).map(Done::from),
         Request::Do(asked) => carry_out(asked, uid),
     }
 }
 
-fn grant_of(uid: u32) -> Result<Grant, Failure> {
-    grant::find(uid).valid().map_err(|why| {
+fn grant_of(uid: u32, needed: Level) -> Result<Grant, Failure> {
+    let no = |why: String| {
         Failure::new(
             FailureKind::NeedsAdmin,
             format!("Nothing was changed. {why}"),
         )
-    })
+    };
+    let grant = grant::find(uid).valid(needed).map_err(no)?;
+    if grant.level < needed {
+        return Err(no(format!(
+            "This needs a grant of the level `{needed}`, and this account's is `{}`. {}",
+            grant.level,
+            needed.way_on()
+        )));
+    }
+    Ok(grant)
 }
 
 /// The grant as it is at this moment, where it covers this. That it does not is
 /// written down.
 fn covered(uid: u32, name: &str, args: &Value) -> Result<(&'static Op, Grant), Failure> {
-    grant_of(uid)
-        .and_then(|grant| Ok((row(name, args, grant.level)?, grant)))
+    row(name, args)
+        .and_then(|(op, needed)| Ok((op, grant_of(uid, needed)?)))
         .inspect_err(|failure| {
             if failure.kind == FailureKind::NeedsAdmin {
                 refusal(uid, name, args);
@@ -372,7 +467,7 @@ fn hear() -> Result<Vec<u8>, Failure> {
     }
 }
 
-fn carry_out(asked: Do, uid: u32) -> Result<Value, Failure> {
+fn carry_out(asked: Do, uid: u32) -> Result<Done, Failure> {
     let (op, _) = covered(uid, &asked.op, &asked.args)?;
     if asked.by == By::Browser
         || !matches!(
@@ -384,7 +479,6 @@ fn carry_out(asked: Do, uid: u32) -> Result<Value, Failure> {
             "`by` is `agent` or `page`, and `confirmed_by` is `person`, `host` or not there.",
         ));
     }
-    grant::two_roots().map_err(|why| refused(format!("Nothing was changed: {why}.")))?;
     let context = Context {
         program: "recmcp",
         dev: false,
@@ -392,32 +486,58 @@ fn carry_out(asked: Do, uid: u32) -> Result<Value, Failure> {
         store: None,
         approvals: Vec::new(),
     };
-    let mut task = match ops::prepare(op, &asked.args, &context)? {
-        Prepared::Read(read) => {
+    let prepared = ops::prepare(op, &asked.args, &context)?;
+    if let Prepared::Read(read) = &prepared {
+        if !read.changes() {
             covered(uid, &asked.op, &asked.args)?;
-            return read.read();
+            return read.read().map(Done::from);
         }
-        Prepared::Run(task) => task,
-    };
-    task.confirmed_by = asked.confirmed_by;
+    }
 
-    let lock = one_change()?;
-    if let Some(program) = task.command.first() {
-        root_alone(Path::new(program))
-            .map_err(|why| refused(format!("Nothing was changed: {why}.")))?;
-    }
-    if op.name.starts_with("recipe.") {
-        spare_root()?;
-    }
-    if op.name != "recab.copy" {
-        let names = match op.name {
-            "recipe.update" => texts(&asked.args["names"]),
-            _ => Vec::new(),
-        };
-        only_roots_recipes(&names)?;
-    }
+    let lock = fits(op, &asked.args, &prepared, uid).inspect_err(|failure| {
+        note(
+            uid,
+            &format!("{} refused, with {}: {}", op.name, asked.args, failure.text),
+        );
+    })?;
     // The checks took their time, and the grant may be gone by now.
     let (_, grant) = covered(uid, &asked.op, &asked.args)?;
+    let what = |how: &str| {
+        format!(
+            "{} {how}, level {}, asked by {}, confirmed by {}, with {}",
+            op.name,
+            grant.level,
+            json!(asked.by).as_str().unwrap_or_default(),
+            asked.confirmed_by.as_deref().unwrap_or("nobody"),
+            asked.args
+        )
+    };
+    let mut task = match prepared {
+        Prepared::Run(task) => task,
+        Prepared::Read(read) => {
+            if op.name == "system.restart" {
+                let others =
+                    limits::all_rests().inspect_err(|failure| went_wrong(uid, op.name, failure))?;
+                note(uid, &what("begins"));
+                return Ok(Done {
+                    value: json!({"restarts_in_secs": limits::BEFORE_RESTART.as_secs()}),
+                    after: Some(Restart {
+                        read,
+                        uid,
+                        asked,
+                        _locks: (lock, others),
+                    }),
+                });
+            }
+            // Before it begins: it may take this unit or the log along.
+            note(uid, &what("begins"));
+            return read
+                .carry_out_unasked()
+                .map(Done::from)
+                .inspect_err(|failure| went_wrong(uid, op.name, failure));
+        }
+    };
+    task.confirmed_by = asked.confirmed_by.clone();
     let started = run::detach(
         &task,
         &Beginner {
@@ -433,19 +553,47 @@ fn carry_out(asked: Do, uid: u32) -> Result<Value, Failure> {
     // answer, which nobody may read.
     drop(lock);
     let new = started.map_err(|error| failed(format!("The change could not start: {error:#}")))?;
-    note(
-        uid,
-        &format!(
-            "{} started as {}, level {}, asked by {}, confirmed by {}, with {}",
-            op.name,
-            new.run,
-            grant.level,
-            json!(task.by).as_str().unwrap_or_default(),
-            task.confirmed_by.as_deref().unwrap_or("nobody"),
-            task.args
-        ),
-    );
-    Ok(json!(new))
+    note(uid, &what(&format!("started as {}", new.run)));
+    Ok(json!(new).into())
+}
+
+/// That a change was allowed, began and did not end well.
+fn went_wrong(uid: u32, name: &str, failure: &Failure) {
+    note(uid, &format!("{name} went wrong: {}", failure.text));
+}
+
+/// Whether the change may be made as things are now: no other one goes on, and
+/// nothing it uses is anybody's but root's. The lock is held from here on.
+fn fits(op: &Op, args: &Value, prepared: &Prepared, uid: u32) -> Result<File, Failure> {
+    let no = |why: String| refused(format!("Nothing was changed: {why}."));
+    let lock = one_change()?;
+    let programs: Vec<&str> = match prepared {
+        Prepared::Run(task) => task
+            .command
+            .first()
+            .map(String::as_str)
+            .into_iter()
+            .collect(),
+        Prepared::Read(read) => read.programs(),
+    };
+    // An answer of recmcp's own makes no change.
+    if programs.is_empty() {
+        return Err(no(format!("`{}` names no program", op.name)));
+    }
+    for program in programs {
+        root_alone(Path::new(program)).map_err(no)?;
+    }
+    let roots = grant::roots().map_err(no)?;
+    if op.name.starts_with("recipe.") && roots == Roots::Two {
+        spare_root()?;
+    }
+    match op.name {
+        "recab.copy" => {}
+        "recipe.update" => only_roots_recipes(roots, &texts(&args["names"]))?,
+        "recipe.install" | "recipe.remove" | "recab.update" => only_roots_recipes(roots, &[])?,
+        _ => limits::check(op.name, args, uid)?,
+    }
+    Ok(lock)
 }
 
 fn texts(list: &Value) -> Vec<&str> {
@@ -454,8 +602,8 @@ fn texts(list: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-/// One change at a time, for all accounts together, since there is one spare
-/// root. A second one is refused and does not wait: what it was asked for may
+/// One change at a time, for all accounts together, since there is one system
+/// and one spare root. A second one is refused and does not wait: what it was asked for may
 /// make no sense after the first.
 fn one_change() -> Result<File, Failure> {
     let free = grant::lock(ONE_CHANGE, Duration::ZERO).map_err(|error| {
@@ -471,16 +619,16 @@ fn one_change() -> Result<File, Failure> {
         .find(|run| run.running && run.record.by_helper());
     Err(refused(match going {
         Some(run) => format!(
-            "Nothing was changed: one change of the spare root goes on at a time, and run {} ({}, for `{}`) has not ended. Follow it to its end and then ask again, or stop it.",
+            "Nothing was changed: one change of the system goes on at a time, and run {} ({}, for `{}`) has not ended. Follow it to its end and then ask again, or stop it.",
             run.record.id, run.record.title, run.record.user
         ),
-        None => "Nothing was changed: one change of the spare root goes on at a time, and another one is just starting or ending. Ask again in a moment.".to_string(),
+        None => "Nothing was changed: one change of the system goes on at a time, and another one is just starting or ending. Ask again in a moment.".to_string(),
     }))
 }
 
 /// Stop what this account started through the helper, and no other run.
 fn stop_own(id: &str, uid: u32) -> Result<Value, Failure> {
-    let grant = grant_of(uid).inspect_err(|_| refusal(uid, "stop", &json!(id)))?;
+    let grant = grant_of(uid, grant::least()).inspect_err(|_| refusal(uid, "stop", &json!(id)))?;
     let record = run::valid_run_id(id)
         .then(|| run::read_record(&Path::new(run::ROOT_RUNS).join(id)))
         .flatten();
@@ -519,8 +667,8 @@ fn spare_root() -> Result<(), Failure> {
 /// middle of an update), and from where an installed package came from. A
 /// person who once installed from their home left such a path behind, and
 /// their agent can write there: what it put in would run in the next root as
-/// root.
-fn only_roots_recipes(updated: &[&str]) -> Result<(), Failure> {
+/// root, or in the running one where there is no other.
+fn only_roots_recipes(roots: Roots, updated: &[&str]) -> Result<(), Failure> {
     let no = |text: String| refused(format!("Nothing was changed: {text}"));
     let mut sources = BTreeMap::new();
     for folder in ["/usr/share/recipe/sources", "/var/lib/recipe/sources"] {
@@ -570,8 +718,12 @@ fn only_roots_recipes(updated: &[&str]) -> Result<(), Failure> {
         producer_args: Vec<String>,
     }
     let again = "The person can install it again from a source of the system, or do this themselves with sudo.";
-    let record: Option<Record> = roots_json(&Path::new(STORE).join("other-root.json"))
-        .map_err(|why| no(format!("{why}. {again}")))?;
+    // With one root nothing is ever copied over, and Recipe keeps no such record.
+    let record: Option<Record> = match roots {
+        Roots::Two => roots_json(&Path::new(STORE).join("other-root.json"))
+            .map_err(|why| no(format!("{why}. {again}")))?,
+        Roots::One => None,
+    };
     for change in record.into_iter().flat_map(|record| record.changes) {
         let package = &change.package;
         let recorded = recorded_paths(&change.producer_args).map_err(|why| {
@@ -596,8 +748,12 @@ fn only_roots_recipes(updated: &[&str]) -> Result<(), Failure> {
     struct Package {
         recipe: PathBuf,
     }
-    let receipt: Option<Receipt> = roots_json(&Path::new(SPARE).join("usr/lib/recipe/system.json"))
-        .map_err(|why| no(format!("{why}.")))?;
+    let root = match roots {
+        Roots::Two => SPARE,
+        Roots::One => "/",
+    };
+    let receipt: Option<Receipt> =
+        roots_json(&Path::new(root).join(RECEIPT)).map_err(|why| no(format!("{why}.")))?;
     let packages = receipt.map(|receipt| receipt.packages).unwrap_or_default();
     for name in updated {
         let name = name.rsplit(':').next().unwrap_or_default();
@@ -765,20 +921,17 @@ fn within(path: &Path, ours: &[u64], most: &mut usize) -> Result<(), String> {
 
 // -------------------------------------------------------- asking the helper
 
-/// Whether the helper would do this for the account of this process now, as
-/// far as can be seen from here. It looks again itself.
-pub(crate) fn may(op: &Op, args: &Value) -> Result<(), Failure> {
-    let level = match grant::find(euid()) {
-        Found::Valid(grant) => grant.level,
-        // What no grant covers is said first: a new grant would not help.
-        _ => Level::Prepare,
-    };
-    row(op.name, args, level)?;
-    grant_of(euid()).map(|_| ())
+/// The level this takes, where the helper would do it for the account of this
+/// process now, as far as can be seen from here. It looks again itself. What no
+/// grant covers is said first: a new grant would not help.
+pub(crate) fn may(op: &Op, args: &Value) -> Result<Level, Failure> {
+    let (_, needed) = row(op.name, args)?;
+    grant_of(euid(), needed).map(|_| needed)
 }
 
 /// Read with root's rights what this account may not read itself. Of the
-/// reads [`TABLE`] has `recab.status` alone.
+/// reads [`TABLE`] has `recab.status`, and `network.read`: firewalld tells an
+/// ordinary account its zones and not what they let in.
 pub fn read(name: &'static str) -> Result<Value, Failure> {
     let reads = SETS
         .iter()
@@ -795,8 +948,9 @@ pub fn read(name: &'static str) -> Result<Value, Failure> {
     }))
 }
 
-/// Start a change of the system. Only what `ask.rs` allowed can be started.
-/// Of its task nothing goes over but what was asked: the helper makes its own.
+/// Start a change of the system that goes on as a run. Only what `ask.rs`
+/// allowed can be started. Of its task nothing goes over but what was asked: the
+/// helper makes its own.
 pub(crate) fn start(allowed: Allowed) -> Result<NewRun, Failure> {
     let task = allowed.into_task()?;
     let answer = ask(&Request::Do(Do {
@@ -810,6 +964,12 @@ pub(crate) fn start(allowed: Allowed) -> Result<NewRun, Failure> {
     })
 }
 
+/// Make a change of the system that has ended when the answer comes. `ask.rs`
+/// alone calls this, with what it allowed.
+pub(crate) fn change(asked: Do) -> Result<Value, Failure> {
+    ask(&Request::Do(asked))
+}
+
 /// Stop a run that this account's agent started through the helper.
 pub(crate) fn stop(id: &str) -> Result<(), Failure> {
     ask(&Request::Stop(Stop {
@@ -821,7 +981,7 @@ pub(crate) fn stop(id: &str) -> Result<(), Failure> {
 fn ask(request: &Request) -> Result<Value, Failure> {
     // Without a grant sudo has no rule either, and would only write down that
     // somebody tried.
-    grant_of(euid())?;
+    let grant = grant_of(euid(), grant::least())?;
     let program = crate::program().display().to_string();
     let command = [
         ops::tool("sudo"),
@@ -858,8 +1018,9 @@ fn ask(request: &Request) -> Result<Value, Failure> {
         Err(_) if out.status.code() == Some(1) && out.stdout.is_empty() => Err(Failure {
             kind: FailureKind::NeedsAdmin,
             ..not(format!(
-                "Nothing was changed: sudo did not start the helper. It said: {}\nThe person can write its rule anew: `sudo recmcp allow prepare`.",
-                ops::tail(&String::from_utf8_lossy(&out.stderr)).unwrap_or_else(|| "nothing".to_string())
+                "Nothing was changed: sudo did not start the helper. It said: {}\nThe person can write its rule anew: `sudo recmcp allow {}`.",
+                ops::tail(&String::from_utf8_lossy(&out.stderr)).unwrap_or_else(|| "nothing".to_string()),
+                grant.level
             ))
         }),
         Err(_) => Err(not("The helper ended without an answer. What was asked for may have started: look at the list of runs before you ask again.".to_string())),

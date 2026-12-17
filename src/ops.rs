@@ -712,10 +712,23 @@ impl Read {
 
     /// Carry out a change that is not a run, with no question asked here.
     /// Only `ask::Allowed::carry_out` may call this (the question was asked and
-    /// answered), and recweb's root helper, after its own question page. Nothing
-    /// else may.
+    /// answered), recmcp's root helper under a grant, and recweb's, after its
+    /// own question page. Nothing else may.
     pub fn carry_out_unasked(&self) -> Result<Value, Failure> {
         self.run_it()
+    }
+
+    /// The programs its commands start, for who has to look at them first; none
+    /// where the answer is the program's own.
+    pub fn programs(&self) -> Vec<&str> {
+        match &self.work {
+            Work::Solo { commands, .. } => commands
+                .iter()
+                .filter_map(|command| command.first())
+                .map(String::as_str)
+                .collect(),
+            Work::Own(_) => Vec::new(),
+        }
     }
 
     fn run_it(&self) -> Result<Value, Failure> {

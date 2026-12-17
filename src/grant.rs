@@ -55,6 +55,8 @@ pub enum Level {
     Look,
     /// What is in the spare root.
     Prepare,
+    /// The running system too, within what the helper's table says.
+    Change,
 }
 
 impl fmt::Display for Level {
@@ -62,7 +64,18 @@ impl fmt::Display for Level {
         f.write_str(match self {
             Level::Look => "look",
             Level::Prepare => "prepare",
+            Level::Change => "change",
         })
+    }
+}
+
+impl Level {
+    /// The one command of the person's that gives this level.
+    pub(crate) fn way_on(self) -> &'static str {
+        match self {
+            Level::Change => "The person can allow this account's agent to change this system, for 8 hours, in a terminal: `sudo recmcp allow change`.",
+            _ => "The person can allow this account's agent to prepare the spare root, for 8 hours, in a terminal: `sudo recmcp allow prepare`.",
+        }
     }
 }
 
@@ -94,19 +107,20 @@ pub enum Found {
 }
 
 impl Found {
-    /// The grant, or what the person can do about there being none.
-    pub fn valid(self) -> Result<Grant, String> {
-        const WAY_ON: &str = "The person can allow this account's agent to prepare the spare root, for 8 hours, in a terminal: `sudo recmcp allow prepare`.";
+    /// The grant, or what the person can do about there being none: give one of
+    /// the level that is `needed`.
+    pub fn valid(self, needed: Level) -> Result<Grant, String> {
+        let way_on = needed.way_on();
         match self {
             Found::Valid(grant) => Ok(grant),
             Found::Nothing => Err(format!(
-                "This account has no grant to change the system. {WAY_ON}"
+                "This account has no grant to change the system. {way_on}"
             )),
             Found::Odd(why) => Err(format!(
-                "The grant of this account does not count, because {why}. {WAY_ON}"
+                "The grant of this account does not count, because {why}. {way_on}"
             )),
             Found::Ended(grant) => Err(format!(
-                "The grant of this account ended on {}. {WAY_ON}",
+                "The grant of this account ended on {}. {way_on}",
                 moment(grant.until.unwrap_or_default())
             )),
         }
@@ -205,7 +219,7 @@ pub struct Standing {
 
 /// What this process's account may do now.
 pub fn standing() -> Standing {
-    let (level, until, why) = match find(euid()).valid() {
+    let (level, until, why) = match find(euid()).valid(least()) {
         Ok(grant) => (grant.level, grant.until, None),
         Err(why) => (Level::Look, None, Some(why)),
     };
@@ -309,20 +323,51 @@ pub(crate) fn root_alone(path: &Path) -> Result<PathBuf, String> {
     Ok(here)
 }
 
-/// Whether this is an installation with two roots that has started into one of
-/// them, so that there is a spare one. Recipe goes by the word the kernel was
-/// started with, and recab by the file: without both, one of them would write
-/// to the running root.
-pub(crate) fn two_roots() -> Result<(), String> {
+/// How many roots this installation has, and with that where a change of the
+/// system's software goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Roots {
+    /// Into the spare one; the running one stays as it is.
+    Two,
+    /// Into the running one, because there is no other.
+    One,
+}
+
+/// Which of the two this is. Recipe goes by the word the kernel was started
+/// with, and recab by the file in the root and by its record of the
+/// installation. Each kind is seen by all of them together: where they differ,
+/// one program would write to the running root what another one takes for the
+/// spare one, so then it is neither, and nothing is changed.
+pub(crate) fn roots() -> Result<Roots, String> {
+    const MARKER: &str = "/usr/lib/recab/immutable";
+    const RECORD: &str = "/var/lib/recab/installation.json";
     let started = fs::read_to_string("/proc/cmdline")
         .map_err(|error| format!("/proc/cmdline cannot be read ({error})"))?;
     let word = started
         .split_whitespace()
         .any(|word| word == "recab.immutable");
-    if word && Path::new("/usr/lib/recab/immutable").exists() {
-        return Ok(());
+    // A person may not see the record. Root does, and the helper asks again.
+    let (marker, record) = (Path::new(MARKER).exists(), Path::new(RECORD).exists());
+    let said =
+        |what: &str, there: bool| format!("{what} {}", if there { "is there" } else { "is not" });
+    match (word, marker, record) {
+        (true, true, _) => Ok(Roots::Two),
+        (false, false, false) => Ok(Roots::One),
+        _ => Err(format!(
+            "it cannot be told whether this system runs with two roots or with one: {}, {} and {}. `sudo recab status` in a terminal says more",
+            said("the word `recab.immutable` it starts with", word),
+            said(MARKER, marker),
+            said(RECORD, record)
+        )),
     }
-    Err("this installation has one root, so there is no spare one to prepare: every change would go into the running system".to_string())
+}
+
+/// The first level that changes anything of the system here.
+pub fn least() -> Level {
+    match roots() {
+        Ok(Roots::Two) => Level::Prepare,
+        _ => Level::Change,
+    }
 }
 
 /// Whether the helper can do its work here: in a unit of the system manager. A
@@ -332,7 +377,7 @@ pub(crate) fn systemd() -> Result<(), String> {
     if Path::new("/run/systemd/system").is_dir() && Path::new(&ops::tool("systemd-run")).exists() {
         return Ok(());
     }
-    Err("an agent's change runs in a unit of systemd, where the account of the agent cannot stop it halfway, and systemd does not run this system. The person can do the same with sudo in a terminal: `recab copy`, `recab update` and `recipe --system install NAME`".to_string())
+    Err("an agent's change runs in a unit of systemd, where the account of the agent cannot stop it halfway, and systemd does not run this system. The person can do the same with sudo in a terminal: `recipe --system install NAME`, and with two roots `recab copy` and `recab update`".to_string())
 }
 
 /// A lock that only root can hold: anybody can lock a file they can read, and
@@ -402,6 +447,8 @@ pub struct Asked {
 enum Choice {
     /// Copy the running system to the spare root, install a release there, and install, update and remove system software there
     Prepare,
+    /// Also: start the spare root, undo settings, start and stop services, open and close ports, restart. With one root: install, update and remove system software
+    Change,
     /// Nothing any more
     None,
 }
@@ -430,7 +477,7 @@ fn duration(text: &str) -> Result<u64, String> {
 pub fn allow(asked: Asked) -> anyhow::Result<()> {
     let Some(choice) = asked.level else {
         if asked.time.is_some() || asked.until_removed {
-            bail!("Say what to allow: `sudo recmcp allow prepare`.");
+            bail!("Say what to allow: `sudo recmcp allow {}`.", least());
         }
         return list(asked.json);
     };
@@ -438,10 +485,10 @@ pub fn allow(asked: Asked) -> anyhow::Result<()> {
         bail!("`none` takes no time: it is at once.");
     }
     if euid() != 0 {
-        let word = if choice == Choice::None {
-            "none"
-        } else {
-            "prepare"
+        let word = match choice {
+            Choice::None => "none",
+            Choice::Prepare => "prepare",
+            Choice::Change => "change",
         };
         bail!("This needs root. Run `sudo recmcp allow {word}`.");
     }
@@ -468,7 +515,7 @@ pub fn allow(asked: Asked) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Choice::Prepare => {
+        Choice::Prepare | Choice::Change => {
             let _one = one_at_a_time()?;
             tidy();
             let granted = unix_secs();
@@ -477,7 +524,11 @@ pub fn allow(asked: Asked) -> anyhow::Result<()> {
                 schema_version: SCHEMA,
                 uid,
                 name,
-                level: Level::Prepare,
+                level: if choice == Choice::Change {
+                    Level::Change
+                } else {
+                    Level::Prepare
+                },
                 granted,
                 until,
             };
@@ -547,7 +598,10 @@ fn one_at_a_time() -> anyhow::Result<File> {
 fn give(grant: &Grant) -> anyhow::Result<()> {
     let program = crate::program();
     let wrong = |why: String| anyhow::anyhow!("Nothing was allowed: {why}.");
-    two_roots().map_err(wrong)?;
+    let roots = roots().map_err(wrong)?;
+    if roots == Roots::One && grant.level == Level::Prepare {
+        return Err(wrong("this installation has one root, so there is no spare one to prepare, and every change goes into the running system. `sudo recmcp allow change` is the level for that".to_string()));
+    }
     systemd().map_err(wrong)?;
     root_alone(Path::new(GRANTS)).map_err(wrong)?;
     fs::create_dir_all(GRANTS).with_context(|| format!("could not make {GRANTS}"))?;
@@ -767,13 +821,16 @@ fn list(as_json: bool) -> anyhow::Result<()> {
         return Ok(());
     }
     if found.is_empty() {
-        println!("No agent may change this system. `sudo recmcp allow prepare` lets the agent of your account fill the spare root, for 8 hours.");
+        println!("{}", match least() {
+            Level::Prepare => "No agent may change this system. `sudo recmcp allow prepare` lets the agent of your account fill the spare root, and `sudo recmcp allow change` change the running system too, each for 8 hours.",
+            _ => "No agent may change this system. `sudo recmcp allow change` lets the agent of your account change it, for 8 hours.",
+        });
     }
     for (uid, found) in found {
         match found {
             Found::Valid(grant) => explain(&grant),
             other => {
-                if let Err(why) = other.valid() {
+                if let Err(why) = other.valid(least()) {
                     println!("{}: {why}", account_name(uid));
                 }
             }
@@ -789,8 +846,40 @@ fn explain(grant: &Grant) {
         Some(until) => format!("until {}", moment(until)),
         None => "until you take it back".to_string(),
     };
-    println!(
-        "The agent of `{name}` may prepare the spare root of this system, {until}.
+    let what = match (grant.level, roots()) {
+        (Level::Change, Ok(Roots::One)) => format!(
+            "The agent of `{name}` may change this system, {until}.
+
+It asks you in the chat before each of these:
+- install, update and remove software for everyone, in the running system
+- start, stop, restart, enable and disable services
+- open and close ports of the firewall
+- restart the computer
+
+This installation has one root, so there is no other one to go back to. At worst the
+running system stops doing its work."
+        ),
+        (Level::Change, _) => format!(
+            "The agent of `{name}` may change this system, {until}.
+
+It asks you in the chat before each of these:
+- start the spare root at the next start, or keep the running one
+- set a file in /etc back to what the system ships, at the next start
+- start, stop, restart, enable and disable services
+- open and close ports of the firewall
+- restart the computer
+
+It can do this without asking you:
+- copy the running system to the spare root
+- install a release there, which starts once at the next boot
+- install, update and remove software for everyone there
+
+At worst the running system stops doing its work. Software installed in the spare root
+can add accounts of its own to /etc and first files of its own to /var, and both roots
+share those."
+        ),
+        _ => format!(
+            "The agent of `{name}` may prepare the spare root of this system, {until}.
 
 It can do this without asking you:
 - copy the running system to the spare root
@@ -799,11 +888,17 @@ It can do this without asking you:
 
 The running system keeps running as it is. At worst the spare root has to be copied
 again. What that does not undo: software installed there can add accounts of its own to
-/etc and first files of its own to /var, and both roots share those.
-Every program that runs as `{name}` can do the same, not only the agent.
-
-To take it back: sudo recmcp allow none --account {name}"
-    );
+/etc and first files of its own to /var, and both roots share those."
+        ),
+    };
+    let same = if grant.level == Level::Change {
+        "The question comes from the chat, and this grant does not depend on it: every program
+that runs as `NAME` can do all of this without a question, not only the agent."
+    } else {
+        "Every program that runs as `NAME` can do the same, not only the agent."
+    }
+    .replace("NAME", name);
+    println!("{what}\n{same}\n\nTo take it back: sudo recmcp allow none --account {name}");
 }
 
 /// A time as a person here reads it.

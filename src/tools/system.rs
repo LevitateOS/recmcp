@@ -1,6 +1,7 @@
 //! The tools of a full system: what the computer is and what needs attention
 //! (`system`), its logs, the spare root (`prepare_root`), and software for
-//! everyone, which goes into the spare root. Behind the feature `system`.
+//! everyone, which goes into the spare root, or into the running one where there
+//! is no other. Behind the feature `system`.
 //!
 //! A change here needs the grant of the account ([`crate::grant`]) and goes
 //! through root's helper; the tools say that before anything else, and name
@@ -8,10 +9,10 @@
 
 use super::{
     account_name, args, bad, bytes_words, go, nothing_reply, op_named, read, refused, reply, text_of, texts_of, word,
-    world_for, Caller, Doc, Out, Plan,
+    world_for, Caller, Doc, Out, Plan, Verb,
 };
 use crate::ask::{ConfirmedBy, Question, Stop};
-use crate::grant::{self, Level, Standing};
+use crate::grant::{self, Level, Roots, Standing};
 use crate::helper;
 use crate::ops::{self, Op};
 use crate::run::unix_secs;
@@ -20,15 +21,18 @@ use serde_json::{json, Map, Value};
 
 /// What a change that went into the spare root says, after it began.
 const SPARE: &str = "It goes into the spare root, and the running system stays as it is. Nothing there is active until the computer starts into that root; `system` says which root starts next.";
-/// A change under a grant asks nobody.
+/// The same where there is no spare root.
+const RUNNING: &str = "It goes into the running system: this computer has one root, and no other one to go back to.";
+/// What a change that goes into the spare root says of the question.
 const GRANTED: &str = "The grant of this account allowed it, so nobody was asked.";
 
 // ------------------------------------------------------- software for everyone
 
-/// What a change for everyone comes to: nothing to ask, because the grant was
-/// the yes, and nothing for Recipe to approve, because it refuses `--approve`
-/// with `--system`. Nobody is asked, but the helper holds the change to its
-/// grant ([`crate::ask::need`]).
+/// What a change for everyone comes to: nothing for Recipe to approve, because
+/// it refuses `--approve` with `--system`, and the helper holds the change to
+/// its grant ([`crate::ask::need`]). Into the spare root it asks nobody, because
+/// the grant was the yes. With one root it goes into the running system, and
+/// then the person is asked with the same facts as for their own software.
 pub(super) fn plan_everyone(caller: &Caller, op: &'static Op, args: &Value) -> Result<Plan, Stop> {
     let checked = ops::check(op, args, caller.side.by())?;
     let mut args = checked.args();
@@ -37,7 +41,7 @@ pub(super) fn plan_everyone(caller: &Caller, op: &'static Op, args: &Value) -> R
         "recipe.update" => texts_of(&args, "names"),
         other => {
             return Err(bad(format!(
-                "`{}` is not a change for everyone that goes into the spare root. Those are install, update and remove.",
+                "`{}` is not a change for everyone. Those are install, update and remove.",
                 word(other, 60)
             )))
         }
@@ -57,15 +61,64 @@ pub(super) fn plan_everyone(caller: &Caller, op: &'static Op, args: &Value) -> R
             }
         }
     }
+    let question = if grant::roots() == Ok(Roots::One) {
+        // A grant that is missing is said before Recipe is asked for the facts.
+        helper::may(op, &args)?;
+        Some(at_once(caller, op, &args, &names)?)
+    } else {
+        None
+    };
     Ok(Plan {
         op,
         args,
-        question: None,
+        question,
         approvals: Vec::new(),
         programs: names.into_iter().map(|name| (name, String::new())).collect(),
         nothing: None,
         left_out: Vec::new(),
     })
+}
+
+/// The question of a change for everyone that goes into the running system.
+fn at_once(caller: &Caller, op: &Op, args: &Value, names: &[String]) -> Result<Question, Stop> {
+    let whole = format!("for everyone on {}, in the running system", crate::mcp::system());
+    let command = crate::ask::in_terminal(op.name, args);
+    const NO_WAY_BACK: &str = "This computer has one root, so there is no other one to go back to.";
+    if op.name == "recipe.remove" {
+        let plain = names[0].rsplit(':').next().unwrap_or(&names[0]);
+        let installed = read(caller, "recipe.installed", json!({"place": "everyone"}))?;
+        let version = installed["packages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|package| text_of(package, "name") == plain)
+            .map(|package| text_of(package, "version"))
+            .unwrap_or_default();
+        return super::question(
+            format!(
+                "Remove {whole}:\n{} {}\nEverybody who uses it loses it at once. What it wrote in /etc and /var stays.\n{NO_WAY_BACK}\nCommand: {command}",
+                super::plain_word(plain, 130),
+                super::plain_word(&version, 60)
+            ),
+            "Remove",
+            "Do not remove",
+        );
+    }
+    let verb = if op.name == "recipe.update" { Verb::Update } else { Verb::Install };
+    let world = world_for(caller, true)?;
+    let wanted: Vec<_> = names.iter().map(|name| (name.clone(), None)).collect();
+    let (facts, named) = super::gather(caller, &world, &wanted)?;
+    super::runnable(&facts, named)?;
+    let new = super::new_in(&read(caller, "recipe.updates", json!({"place": "everyone"}))?);
+    super::fetch_question(verb, &whole, &facts, named, &new, &format!("{command}\n{NO_WAY_BACK}"))
+}
+
+/// Where a change for everyone goes, for its answer.
+fn where_it_goes() -> &'static str {
+    match grant::roots() {
+        Ok(Roots::One) => RUNNING,
+        _ => SPARE,
+    }
 }
 
 /// Begin one change for everyone and say what it is.
@@ -81,7 +134,7 @@ fn started(caller: &Caller, tool: &'static str, plan: &Plan, present: &str) -> O
     if started.confirmed == ConfirmedBy::Nobody {
         more.push(GRANTED.to_string());
     }
-    more.push(SPARE.to_string());
+    more.push(where_it_goes().to_string());
     super::started_reply_with(caller, plan, started, present, &more)
 }
 
@@ -192,6 +245,7 @@ pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
     let op = op_named(caller, name)?;
     let change = Value::Object(change);
     let checked = ops::check(op, &change, caller.side.by())?;
+    helper::may(op, &checked.args())?;
     let question = if discard { Some(lost(caller, name == "recab.update", reinstall)?) } else { None };
     let plan = Plan {
         op,
@@ -220,7 +274,7 @@ pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
     doc.line(if name == "recab.copy" {
         "The spare root is a copy only when the run has finished. The running system stays as it is, and the spare root starts only if somebody chooses it."
     } else {
-        "When the run has finished the spare root holds the release. Nothing there is active until the computer starts into it; `system` says which root starts next."
+        "When the run has finished the spare root holds the release, and the next start goes into it, once. Nothing there is active until then: `restart` does it after the person says yes, or they do it when it suits them."
     });
     doc.line(if ended.is_some() {
         "It has already finished, and it went well.".to_string()
@@ -276,7 +330,7 @@ fn why(stop: Stop) -> String {
 
 /// What recab says of the roots. Where this account may not read it and has a
 /// grant, root's helper reads it.
-fn status(caller: &Caller, standing: &Standing) -> Result<Value, String> {
+pub(super) fn status(caller: &Caller, standing: &Standing) -> Result<Value, String> {
     let answer = match read(caller, "recab.status", json!({})) {
         Ok(answer) => answer,
         Err(Stop::Failed(failure)) if failure.kind == FailureKind::NeedsAdmin && standing.level >= Level::Prepare => {
@@ -322,16 +376,12 @@ pub(super) fn system(arguments: &Value, caller: &Caller) -> Out {
     let mut failed_units: Vec<String> = Vec::new();
 
     let mut found: Vec<(&str, &str, Found)> = Vec::new();
-    // `system.about` also says how many roots there are.
-    let about = (only.is_none() || only == Some("roots")).then(|| read(caller, "system.about", json!({})).map_err(why));
     if only.is_none() {
-        if let Some(about) = &about {
-            found.push(("system", "System", about.as_ref().map(|about| about_part(about, &mut failed_units)).map_err(Clone::clone)));
-        }
+        let about = read(caller, "system.about", json!({})).map_err(why);
+        found.push(("system", "System", about.map(|about| about_part(&about, &mut failed_units))));
     }
-    let roots = about.as_ref().and_then(|about| about.as_ref().ok()).and_then(|about| about["roots"].as_u64());
     if wants("roots") {
-        found.push(("roots", "Roots", roots_part(caller, &standing, roots, full, &mut attention)));
+        found.push(("roots", "Roots", roots_part(caller, &standing, full, &mut attention)));
     }
     if wants("release") {
         found.push(("release", "Release", release_part(caller, full, &mut attention)));
@@ -343,7 +393,7 @@ pub(super) fn system(arguments: &Value, caller: &Caller) -> Out {
         found.push(("disks", "Disks", disks_part(caller, full, &mut attention)));
     }
     if wants("network") {
-        found.push(("network", "Network", network_part(caller, full)));
+        found.push(("network", "Network", network_part(caller, &standing, full)));
     }
     failed_units.sort();
     failed_units.dedup();
@@ -410,16 +460,26 @@ pub(super) fn system(arguments: &Value, caller: &Caller) -> Out {
 fn standing_lines(standing: &Standing) -> Vec<String> {
     let mut lines = Vec::new();
     let account = account_name();
+    let until = match standing.until {
+        Some(until) => format!("until {}", grant::moment(until)),
+        None => "until the person takes the grant back".to_string(),
+    };
     lines.push(match (standing.level, &standing.why) {
         (Level::Prepare, _) => format!(
-            "This agent (account {account}) may read the system and prepare the spare root, {}.",
-            match standing.until {
-                Some(until) => format!("until {}", grant::moment(until)),
-                None => "until the person takes the grant back".to_string(),
-            }
+            "This agent (account {account}) has the level `prepare`, {until}: it may read the system and prepare the spare root. {}",
+            Level::Change.way_on()
+        ),
+        (Level::Change, _) => format!(
+            "This agent (account {account}) has the level `change`, {until}: it may read and change this system. What changes the running system asks the person each time."
         ),
         (_, Some(why)) => format!(
-            "This agent (account {account}) may read the system, and change this account's own software after the person says yes. It may change nothing else. {why}"
+            "This agent (account {account}) may read the system, and change this account's own software after the person says yes. It may change nothing else. {why}{}",
+            // With two roots the level named is the smaller of the two.
+            if grant::least() == Level::Prepare {
+                " To start that root, and for services, the firewall, settings and a restart: `sudo recmcp allow change`."
+            } else {
+                ""
+            }
         ),
         (_, None) => format!("This agent (account {account}) may read the system and change nothing else."),
     });
@@ -474,10 +534,10 @@ fn about_part(about: &Value, failed: &mut Vec<String>) -> Part {
     Part { lines, data: about.clone() }
 }
 
-fn roots_part(caller: &Caller, standing: &Standing, roots: Option<u64>, full: bool, attention: &mut Vec<String>) -> Found {
-    if roots == Some(1) {
+fn roots_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut Vec<String>) -> Found {
+    if grant::roots().map_err(|why| format!("{why}."))? == Roots::One {
         return Ok(Part {
-            lines: vec!["This system has one root. There is no spare root, so `prepare_root` and software for everyone have nowhere to go; a change of the system itself needs the person.".to_string()],
+            lines: vec!["This computer has one root, so there is no spare one: `install`, `update` and `remove` with `for` `everyone` change the running system at once, with the level `change` and after the person says yes. `prepare_root`, `start_root` and `undo_settings` are for computers with two.".to_string()],
             data: Value::Null,
         });
     }
@@ -537,7 +597,7 @@ fn roots_part(caller: &Caller, standing: &Standing, roots: Option<u64>, full: bo
         "held_back" => {
             let back = if default.is_empty() || default == booted { other.clone() } else { default.clone() };
             attention.push(format!(
-                "Root {booted} is running and is not kept{}. The next start goes back to root {back}. The person can keep it: `sudo recab keep`.",
+                "Root {booted} is running and is not kept{}. The next start goes back to root {back}. `start_root` with `what` `keep` keeps it, after the person says yes.",
                 if failures.is_empty() { ": a service failed that worked on the other root".to_string() } else { format!(": {failures} failed, which worked on the other root") }
             ));
         }
@@ -557,7 +617,7 @@ fn roots_part(caller: &Caller, standing: &Standing, roots: Option<u64>, full: bo
     }
     if !starts.is_empty() && starts != booted && !not_default {
         attention.push(format!(
-            "A restart is due: the next start goes into root {starts}{}, which holds {}.",
+            "A restart is due: the next start goes into root {starts}{}, which holds {}. `restart` does it, after the person says yes.",
             if once.is_empty() { "" } else { ", once" },
             match text(&s, "other_holds") {
                 "update" => "an update that has not run yet",
@@ -567,7 +627,7 @@ fn roots_part(caller: &Caller, standing: &Standing, roots: Option<u64>, full: bo
             }
         ));
     } else if text(&s, "other_holds") == "update" {
-        attention.push(format!("Root {other} holds an update that has not run yet, and the next start does not go into it."));
+        attention.push(format!("Root {other} holds an update that has not run yet, and the next start does not go into it. `start_root` with `what` `next` picks it."));
     }
     if s["settings_set_aside"]["fstab"].is_string() {
         attention.push("A change to /etc/fstab was set aside at a start: mounts belong to the root on a system with two. `recab` says where it is.".to_string());
@@ -634,7 +694,9 @@ fn release_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Fou
     if newer {
         let newest = word(text(available, "version"), 40);
         lines.push(format!("Newest known: {newest}{}.", if text(available, "date").is_empty() { String::new() } else { format!(", of {}", word(text(available, "date"), 20)) }));
-        attention.push(if unfinished.is_empty() {
+        attention.push(if grant::roots() == Ok(Roots::One) {
+            format!("A newer release is known: {newest}. The person installs it into the running system in a terminal: `sudo recupdate apply`.")
+        } else if unfinished.is_empty() {
             format!("A newer release is known: {newest}. `prepare_root` with `what` `update` installs it into the spare root.")
         } else {
             format!("Release {newest} is partly installed. `prepare_root` with `what` `update` finishes it in the spare root.")
@@ -742,8 +804,18 @@ fn disks_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Found
     Ok(Part { lines, data: disks })
 }
 
-fn network_part(caller: &Caller, full: bool) -> Found {
-    let network = read(caller, "network.read", json!({})).map_err(why)?;
+/// The network and the firewall. Where the firewall does not tell this account
+/// what it lets in and the grant covers the firewall, root's helper reads it.
+pub(super) fn network(caller: &Caller, standing: &Standing) -> Result<Value, Stop> {
+    let own = read(caller, "network.read", json!({}))?;
+    if own["firewall"]["available"].as_bool() == Some(false) && standing.level >= Level::Change {
+        return Ok(helper::read("network.read").unwrap_or(own));
+    }
+    Ok(own)
+}
+
+fn network_part(caller: &Caller, standing: &Standing, full: bool) -> Found {
+    let network = network(caller, standing).map_err(why)?;
     let mut lines = Vec::new();
     let links = network["links"].as_array().cloned().unwrap_or_default();
     for link in links.iter().filter(|link| full || text(link, "name") != "lo").take(if full { 40 } else { 6 }) {

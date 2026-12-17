@@ -27,6 +27,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 #[cfg(feature = "system")]
+mod change;
+#[cfg(feature = "system")]
 mod system;
 
 /// Whose tool it is. Known from the tool's name, and from nothing the caller
@@ -137,7 +139,7 @@ const SHOWN: &[&str] = &["overview", "browse", "program", "installed", "run", "s
 const SHOWN: &[&str] = &["overview", "browse", "program", "installed", "run", "storage", "sources"];
 
 /// What `for` says on the tools that change software.
-const WHOSE: &str = "`me` (the default): this account's own software, which the person is asked about. `everyone`: the system's, put into the spare root under the grant; one program per call for install and remove.";
+const WHOSE: &str = "`me` (the default): this account's own software, which the person is asked about. `everyone`: the system's own, under the grant: into the spare root with two roots, into the running system with one. One program per call for install and remove.";
 
 /// What a tool takes: on a full system `for` as well, where the tool is about
 /// whose software it is.
@@ -193,7 +195,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "system",
         title: "About this system",
-        description: "Facts about this computer in one answer: first what needs attention (failed services, an update that is ready, a root that fell back or waits for the next start, a nearly full disk, a restart that is due), then the roots, the release, the services, the disks and the network in short. Its first lines say what you may change here and until when. `part` gives one of them in full. It asks nobody and reaches no network.",
+        description: "The first call on this computer. Facts about it in one answer: first what needs attention (failed services, an update that is ready, a root that fell back or waits for the next start, a nearly full disk, a restart that is due), then the roots, the release, the services, the disks and the network in short. Its first lines say what you may change here and until when. `part` gives one of them in full. It asks nobody and reaches no network.",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -326,7 +328,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "prepare_root",
         title: "Prepare the spare root",
-        description: "Fills the spare root, so that the running system stays as it is: `copy` makes it a copy of the running root, `update` installs the newest release into it, and `reinstall` (with `update`) installs the release it has again. Nothing there is active until the computer starts into that root. It needs the grant `prepare`, and then asks nobody. `discard` throws away what somebody changed in the spare root by hand, and the person is asked first. It returns a run at once: follow it with `run_status`.",
+        description: "Fills the spare root, so that the running system stays as it is: `copy` makes it a copy of the running root, `update` installs the newest release into it, and `reinstall` (with `update`) installs the release it has again. Nothing there is active until the computer starts into that root. It needs the level `prepare`, which the person gives with `sudo recmcp allow prepare`, and then asks nobody. Only on a computer with two roots. `discard` throws away what somebody changed in the spare root by hand, and the person is asked first. It returns a run at once: follow it with `run_status`.",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -455,7 +457,7 @@ pub static TOOLS: &[Tool] = &[
         title: "Install programs",
         description: sys(
             "Installs one to ten programs, with what they need. The person is asked first, once, with all the programs. It returns a run at once: follow it with `run_status`.",
-            "Installs one to ten programs for this account, with what they need. The person is asked first, once, with all the programs. With `for` `everyone` it installs one program, from the system's own recipes, into the spare root: nobody is asked, the grant was the yes, and it is active only after the computer starts into that root. It returns a run at once: follow it with `run_status`.",
+            "Installs software on this computer, with Recipe: one to ten programs for this account, with what they need. The person is asked first, once, with all the programs. With `for` `everyone` it installs one program for the whole system, from the system's own recipes. On a computer with two roots that goes into the spare root: it needs the level `prepare` (`sudo recmcp allow prepare`), asks nobody, and is active after `start_root` and a restart. With one root it goes into the running system: it needs the level `change` (`sudo recmcp allow change`), and the person is asked. It returns a run at once: follow it with `run_status`.",
         ),
         side: Side::Agent,
         visible_to: &[Side::Agent],
@@ -477,7 +479,7 @@ pub static TOOLS: &[Tool] = &[
         title: "Update programs",
         description: sys(
             "Updates the named programs, or, without names, every program whose update asks for nothing new. Updates that ask for more are left out and named, so that you can ask for them by name. The person is asked first.",
-            "Updates the named programs, or, without names, every program whose update asks for nothing new. Updates that ask for more are left out and named, so that you can ask for them by name. The person is asked first. With `for` `everyone` it updates the system's own programs in the spare root, every one that has an update when no names are given: nobody is asked, and it is active only after the computer starts into that root.",
+            "Updates the named programs, or, without names, every program whose update asks for nothing new. Updates that ask for more are left out and named, so that you can ask for them by name. The person is asked first. With `for` `everyone` it updates the system's own programs, every one that has an update when no names are given: in the spare root, where nobody is asked and it is active after a start into that root, or with one root in the running system, where the person is asked. A new release of the whole system comes with `prepare_root`.",
         ),
         side: Side::Agent,
         visible_to: &[Side::Agent],
@@ -500,7 +502,7 @@ pub static TOOLS: &[Tool] = &[
         title: "Remove programs",
         description: sys(
             "Removes installed programs. The person is asked first. `keep_files` keeps the downloads and build material of the programs too.",
-            "Removes installed programs of this account. The person is asked first. `keep_files` keeps the downloads and build material of the programs too. With `for` `everyone` it removes one of the system's own programs from the spare root: nobody is asked, `keep_files` is not taken, and it is active only after the computer starts into that root.",
+            "Removes installed programs of this account. The person is asked first. `keep_files` keeps the downloads and build material of the programs too. With `for` `everyone` it removes one of the system's own programs, without `keep_files`: from the spare root, where nobody is asked and it is active after a start into that root, or with one root from the running system, where the person is asked.",
         ),
         side: Side::Agent,
         visible_to: &[Side::Agent],
@@ -527,6 +529,104 @@ pub static TOOLS: &[Tool] = &[
             "confirmed_by": {"type": "string"}
         }), &["runs", "programs", "confirmed_by"]),
         run: remove,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "start_root",
+        title: "Choose the root that starts",
+        description: "Chooses what the computer starts into, with recab. `next`: the spare root at the next start, once; when that start goes badly, the one after it goes back by itself. `cancel`: takes that back. `keep`: the running root becomes the one that every start goes into. The person is asked first. Nothing restarts: `restart` does. It needs the level `change` (`sudo recmcp allow change`), and a computer with two roots.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: true,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({"what": {"type": "string", "enum": ["next", "cancel", "keep"], "description": "`next`: start the spare root once. `cancel`: take that back. `keep`: make the running root the default."}}), &["what"]),
+        output: changed,
+        run: change::start_root,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "undo_settings",
+        title: "Set a setting back",
+        description: "Sets one file in /etc back to what the system ships, at the next start, with recab. The changed file is moved aside, not deleted. The person is asked first. It needs the level `change` (`sudo recmcp allow change`), and a computer with two roots. It covers how the system looks and sounds, its language, keyboard and time, such as /etc/chrony.conf or /etc/locale.conf. Every other file stays with the person, because it can decide who gets in or what root runs: `sudo recab settings reset /etc/FILE`. So does bringing back the whole /etc from before an update: `sudo recab status` names the saved ones, and `sudo recab settings restore NAME` brings one back.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: true,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({"path": text_schema("The whole path of the file, as /etc/chrony.conf.")}), &["path"]),
+        output: changed,
+        run: change::undo_settings,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "service",
+        title: "Start or stop a service",
+        description: "Starts, stops or restarts a service of this system now, or lets it start with the computer (`enable`) or not (`disable`). `system` with `part` `services` lists them. The person is asked first. It needs the level `change` (`sudo recmcp allow change`). Services that hold the system together, guard it or keep its log stay with the person, and the answer names the command for them.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: true,
+        idempotent: true,
+        open_world: false,
+        input: || {
+            obj(
+                json!({
+                    "action": {"type": "string", "enum": ["start", "stop", "restart", "enable", "disable"]},
+                    "name": text_schema("The service, as `sshd` or `sshd.service`.")
+                }),
+                &["action", "name"],
+            )
+        },
+        output: changed,
+        run: change::service,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "firewall",
+        title: "Open or close a port",
+        description: "Opens or closes one port, or one service the firewall knows by name, now and after a restart. `system` with `part` `network` says what is open. The person is asked first. It needs the level `change` (`sudo recmcp allow change`).",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: true,
+        idempotent: true,
+        open_world: false,
+        input: || {
+            obj(
+                json!({
+                    "action": {"type": "string", "enum": ["open", "close"]},
+                    "port": text_schema("The port and its protocol, as `8443/tcp`. This or `service`."),
+                    "service": text_schema("A service of the firewall, as `https`. This or `port`."),
+                    "zone": text_schema("The zone of the firewall. Without it: the one this computer's network is in.")
+                }),
+                &["action"],
+            )
+        },
+        output: changed,
+        run: change::firewall,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "restart",
+        title: "Restart the computer",
+        description: "Restarts this computer, a few seconds after the answer. The person is asked first, and told who is signed in, what is cut off and which root starts. It is refused while a change of the system is under way. It needs the level `change` (`sudo recmcp allow change`).",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: false,
+        input: || obj(json!({}), &[]),
+        output: changed,
+        run: change::restart,
     },
     Tool {
         name: "change_sources",
@@ -636,7 +736,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "stop_run",
         title: "Stop a run",
-        description: "Stops a run. Always allowed.",
+        description: sys("Stops a run. Always allowed.", "Stops a run. One that changes the whole system (`for` `everyone`, `prepare_root`) needs the level it was started with, and goes on to its end without it."),
         side: Side::Agent,
         visible_to: &[Side::Agent, Side::Page],
         shows: false,
@@ -716,6 +816,12 @@ fn obj(properties: Value, required: &[&str]) -> Value {
 
 fn out(properties: Value, required: &[&str]) -> Value {
     json!({"type": "object", "properties": properties, "required": required})
+}
+
+/// The answer of the tools in `tools/change.rs`.
+#[cfg(feature = "system")]
+fn changed() -> Value {
+    out(json!({"done": {"type": "string"}, "confirmed_by": {"type": "string"}}), &["done", "confirmed_by"])
 }
 
 fn text_schema(description: &str) -> Value {
@@ -1408,8 +1514,9 @@ fn new_in(updates: &Value) -> New {
 
 /// The question of an install, update, download or build, from the facts of
 /// every recipe that would run. `new` is what each newer recipe newly asks for.
-fn fetch_question(verb: Verb, facts: &[Facts], named: usize, new: &New, command: &str) -> Result<Question, Stop> {
-    let mut text = format!("{} {}:\n", verb.word(), at());
+/// `place` is whose software it becomes.
+fn fetch_question(verb: Verb, place: &str, facts: &[Facts], named: usize, new: &New, command: &str) -> Result<Question, Stop> {
+    let mut text = format!("{} {place}:\n", verb.word());
     for each in &facts[..named] {
         let version = plain_word(&each.version, 60);
         let versions = match &each.installed_version {
@@ -1528,7 +1635,7 @@ fn plan_fetch(caller: &Caller, op: &'static Op, verb: Verb, args: Value, wanted:
         });
     }
     let command = format!("recipe {} {}{}", verb.command(), wanted.join(" "), keep_shown(&args));
-    let question = fetch_question(verb, &facts, named, &new, &command)?;
+    let question = fetch_question(verb, &at(), &facts, named, &new, &command)?;
     Ok(Plan {
         op,
         args,
@@ -1603,7 +1710,7 @@ fn plan_update(caller: &Caller, op: &'static Op, named: Vec<String>, extra: Opti
     let (facts, named) = gather(caller, &world, &asked)?;
     runnable(&facts, named)?;
     let command = format!("recipe update {}{}", chosen.join(" "), keep_shown(&args));
-    let question = fetch_question(Verb::Update, &facts, named, &new, &command)?;
+    let question = fetch_question(Verb::Update, &at(), &facts, named, &new, &command)?;
     Ok(Plan {
         op,
         args,

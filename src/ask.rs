@@ -131,14 +131,26 @@ pub enum ConfirmedBy {
     Nobody,
 }
 
+impl ConfirmedBy {
+    /// As the record of a run has it.
+    fn kept(self) -> Option<String> {
+        match self {
+            ConfirmedBy::Person => Some("person".to_string()),
+            ConfirmedBy::Host => Some("host".to_string()),
+            ConfirmedBy::Nobody => None,
+        }
+    }
+}
+
 /// A change that may happen, once.
 pub struct Allowed {
     prepared: Prepared,
     confirmed_by: ConfirmedBy,
     new_pass: Option<String>,
-    /// It needs root, and root's helper does it under the account's grant.
+    /// It needs root, and root's helper does it under the account's grant: what
+    /// the helper is asked.
     #[cfg(feature = "system")]
-    through_helper: bool,
+    through_helper: Option<crate::helper::Do>,
 }
 
 /// What became of an [`Allowed`].
@@ -162,6 +174,10 @@ impl Allowed {
 
     /// Do it: start its run, or carry it out here.
     pub fn carry_out(self) -> Result<Done, Failure> {
+        #[cfg(feature = "system")]
+        if let (Prepared::Read(_), Some(asked)) = (&self.prepared, &self.through_helper) {
+            return crate::helper::change(asked.clone()).map(Done::Answer);
+        }
         match self.prepared {
             Prepared::Run(_) => run::start(self).map(Done::Run),
             Prepared::Read(read) => read.carry_out_unasked().map(Done::Answer),
@@ -171,18 +187,14 @@ impl Allowed {
     /// Whether [`run::start`] hands it to root's helper.
     #[cfg(feature = "system")]
     pub(crate) fn through_helper(&self) -> bool {
-        self.through_helper
+        self.through_helper.is_some()
     }
 
     /// The task of its run.
     pub(crate) fn into_task(self) -> Result<RunTask, Failure> {
         match self.prepared {
             Prepared::Run(mut task) => {
-                task.confirmed_by = match self.confirmed_by {
-                    ConfirmedBy::Person => Some("person".to_string()),
-                    ConfirmedBy::Host => Some("host".to_string()),
-                    ConfirmedBy::Nobody => None,
-                };
+                task.confirmed_by = self.confirmed_by.kept();
                 Ok(task)
             }
             Prepared::Read(_) => Err(Failure::new(
@@ -237,10 +249,13 @@ pub fn need(
     let through_helper = ops::needs_root(op, &binding.args) && caller.options.admin_at.is_none();
     #[cfg(not(feature = "system"))]
     let through_helper = false;
+    // The level that takes: `prepare` was the yes to what can be thrown away
+    // again, and `change` is a yes to nothing yet.
     #[cfg(feature = "system")]
-    if through_helper {
-        crate::helper::may(op, &binding.args)?;
-    }
+    let prepares =
+        through_helper && crate::helper::may(op, &binding.args)? == crate::grant::Level::Prepare;
+    #[cfg(not(feature = "system"))]
+    let prepares = false;
     if ops::needs_root(op, &binding.args) && !through_helper {
         return Err(ops::needs_admin(caller.options.admin_at.as_deref()).into());
     }
@@ -258,14 +273,18 @@ pub fn need(
             confirmed_by,
             new_pass,
             #[cfg(feature = "system")]
-            through_helper,
+            through_helper: through_helper.then(|| crate::helper::Do {
+                op: op.name.to_string(),
+                args: binding.args.clone(),
+                by: caller.side.by(),
+                confirmed_by: ConfirmedBy::kept(confirmed_by),
+            }),
         })
     };
 
-    // The grant was the yes to what can be thrown away again. What somebody
-    // changed in the spare root by hand cannot.
-    let granted =
-        through_helper && binding.args.get("discard").and_then(Value::as_bool) != Some(true);
+    // What somebody changed in the spare root by hand cannot be thrown away
+    // again, whatever the grant says.
+    let granted = prepares && binding.args.get("discard").and_then(Value::as_bool) != Some(true);
     if granted || unasked(&binding) {
         return allowed(ConfirmedBy::Nobody, None);
     }
@@ -294,20 +313,26 @@ pub fn need(
         return match caller.side {
             // The host need not have asked anybody before a page's call.
             Side::Page => Err(Failure::new(FailureKind::AskAgent, wish(&binding)).into()),
-            Side::Agent if caller.options.strict => Err(Failure::new(
-                FailureKind::Refused,
-                "Nothing was changed. This host cannot show the person a question, and this server was started with --strict, which changes nothing without one. The person can do it in a terminal of this system, or start the server without --strict.",
-            )
-            .into()),
-            // What the grant does not cover is a loss that nobody can undo: the
-            // host's own approval is not asked for, unless it says it is.
+            // A grant is not a yes to these: the running system, or a loss that
+            // nobody can undo. The host's own approval is not asked for, unless
+            // it says it is.
             #[cfg(feature = "system")]
             Side::Agent if through_helper && !host_asks => Err(Failure::new(
                 FailureKind::Refused,
                 format!(
-                    "Nothing was changed. Throwing away what was changed by hand in the spare root asks the person first, and this host cannot show them a question. The person can do it in a terminal: `{}`. Or they can start recmcp with `--host-asks`, so that the chat program asks them.",
-                    in_terminal(&binding)
+                    "Nothing was changed. {} asks the person first, and this host cannot show them a question. The person can do it in a terminal: `{}`. Or they can start recmcp with `--host-asks`, so that the chat program asks them.",
+                    if prepares {
+                        "Throwing away what was changed by hand in the spare root"
+                    } else {
+                        "Each change of the running system"
+                    },
+                    in_terminal(op.name, &binding.args)
                 ),
+            )
+            .into()),
+            Side::Agent if caller.options.strict => Err(Failure::new(
+                FailureKind::Refused,
+                "Nothing was changed. This host cannot show the person a question, and this server was started with --strict, which changes nothing without one. The person can do it in a terminal of this system, or start the server without --strict.",
             )
             .into()),
             Side::Agent => allowed(ConfirmedBy::Host, None),
@@ -363,14 +388,46 @@ fn fault(text: String) -> Stop {
     ))
 }
 
-/// What the person types for a change that asks, as recab's own commands read.
+/// What the person types for a change that asks: the one command, or the two,
+/// that do the same.
 #[cfg(feature = "system")]
-fn in_terminal(binding: &Binding) -> String {
-    let set = |name: &str| binding.args.get(name).and_then(Value::as_bool) == Some(true);
-    match binding.op.name {
+pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
+    let set = |name: &str| args.get(name).and_then(Value::as_bool) == Some(true);
+    let text = |name: &str| args.get(name).and_then(Value::as_str).unwrap_or_default();
+    let firewall = |what: &str, name: &str| {
+        let change = format!(
+            "sudo firewall-cmd --zone={} --{}-{what}={name}",
+            text("zone"),
+            if set("open") { "add" } else { "remove" }
+        );
+        format!("{change} && {change} --permanent")
+    };
+    match op {
         "recab.copy" => "sudo recab copy --discard-changes".to_string(),
-        "recab.update" if set("reinstall") => "sudo recab update --reinstall --discard-changes".to_string(),
+        "recab.update" if set("reinstall") => {
+            "sudo recab update --reinstall --discard-changes".to_string()
+        }
         "recab.update" => "sudo recab update --discard-changes".to_string(),
+        "recab.boot-other" if set("cancel") => "sudo recab boot-other --cancel".to_string(),
+        "recab.boot-other" => "sudo recab boot-other".to_string(),
+        "recab.keep" => "sudo recab keep".to_string(),
+        "recab.settings-reset" => format!("sudo recab settings reset {}", text("path")),
+        "recipe.install" => format!("sudo recipe --system install {}", text("name")),
+        "recipe.remove" => format!("sudo recipe --system remove {}", text("name")),
+        "recipe.update" => format!(
+            "sudo recipe --system update {}",
+            args.get("names")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        "services.do" => format!("sudo systemctl {} {}", text("action"), text("unit")),
+        "network.port" => firewall("port", text("port")),
+        "network.service" => firewall("service", text("name")),
+        "system.restart" => "sudo reboot".to_string(),
         other => format!("sudo recab, for {other}"),
     }
 }
@@ -378,8 +435,10 @@ fn in_terminal(binding: &Binding) -> String {
 /// The sentence a page hands to the agent where this host shows no question:
 /// made from the operation and its checked names, and from nothing else.
 fn wish(binding: &Binding) -> String {
-    let here = mcp::system();
     let args = &binding.args;
+    // Only a full system has software for everyone.
+    let everyone = args.get("place").and_then(Value::as_str) == Some("everyone");
+    let here = format!("{}{}", mcp::system(), if everyone { " for everyone" } else { "" });
     let one = |name: &str| args.get(name).and_then(Value::as_str);
     let names = match args.get("names").and_then(Value::as_array) {
         Some(names) => names
