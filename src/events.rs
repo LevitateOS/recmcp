@@ -1,0 +1,1340 @@
+//! The extension `io.modelcontextprotocol/events` (beta): what happens on this
+//! computer, told to a host that asked for it, so that an agent need not look
+//! again and again. Only with the feature `system`, and only for 2026-07-28.
+//!
+//! | Event | Where it comes from | A place to go on from |
+//! | --- | --- | --- |
+//! | `release_available` | the file the daily check writes | the release's serial |
+//! | `service_failed` | systemd's own entries in the system log | the time in the log |
+//! | `root_fell_back` | recab's entries in the system log | the time in the log |
+//! | `disk_nearly_full` | the file systems | none |
+//!
+//! Each stream has a thread that sleeps until its source changes: the log and
+//! the file wake it. Only the disks have nothing that says they fill up, so
+//! they are looked at once a minute, with one system call for each. Without a
+//! stream there is no thread, no file open and no program running.
+//!
+//! The tool `system` says what is so now, and this says when it began. Both
+//! ask the same functions what a newer release, a failed service and a nearly
+//! full disk are. What held already when the stream was opened is not told, and
+//! what still holds is not told twice.
+//!
+//! An event is names, numbers and times from fixed fields, checked, and never a
+//! text out of the log: anybody may write there, and the agent that reads this
+//! may have no person beside it. It has no rights of its own either: whoever
+//! gets one may do what this account's agent may do at any time.
+
+use crate::account::{euid, user_info};
+use crate::mcp::Wrong;
+use crate::ops::system::{unit_name, Programs, OPS};
+use crate::ops::{self, Context, Ctx, Read};
+use crate::run::{unix_secs, utc};
+use crate::tools;
+use crate::wire::Failure;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{self, Read as _};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// The extension's name.
+pub(crate) const KEY: &str = "io.modelcontextprotocol/events";
+/// Which stream a message belongs to: the id of the request that opened it.
+pub(crate) const STREAM_KEY: &str = "io.modelcontextprotocol/subscriptionId";
+
+/// How many streams may be open. They are not counted among the calls.
+const MOST_STREAMS: usize = 32;
+/// How long a stream may be silent, when the host names no time, and the
+/// bounds for the time it names.
+const HEARTBEAT: u64 = 30_000;
+const HEARTBEATS: std::ops::RangeInclusive<u64> = 1_000..=300_000;
+
+const BAD_PARAMETERS: i64 = -32602;
+const NOT_A_REQUEST: i64 = -32600;
+const INTERNAL: i64 = -32603;
+const NO_SUCH_EVENT: i64 = -32023;
+const FORBIDDEN: i64 = -32024;
+const TOO_MANY: i64 = -32025;
+
+// ----------------------------------------------------------------- the streams
+
+/// The streams that are open, by the id of their request.
+#[derive(Default)]
+pub(crate) struct Streams(Mutex<HashMap<String, Arc<Open>>>);
+
+/// One open stream, for whoever wants it to end.
+pub(crate) struct Open {
+    ended: AtomicBool,
+    /// Wakes the stream's thread.
+    wake: OwnedFd,
+}
+
+impl Open {
+    pub(crate) fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    fn end(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+        let one = 1u64.to_ne_bytes();
+        unsafe { libc::write(self.wake.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+    }
+}
+
+impl Streams {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Arc<Open>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn open(&self, id: &Value) -> Result<Arc<Open>, Wrong> {
+        let mut streams = self.lock();
+        if streams.contains_key(&id.to_string()) {
+            return Err(Wrong::new(
+                NOT_A_REQUEST,
+                "A stream with this id is still open.",
+            ));
+        }
+        if streams.len() >= MOST_STREAMS {
+            return Err(Wrong {
+                code: TOO_MANY,
+                text: format!("{MOST_STREAMS} event streams are open. Close one of them first."),
+                data: Some(json!({ "limit": "subscriptions", "max": MOST_STREAMS })),
+            });
+        }
+        let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if wake < 0 {
+            return Err(Wrong::new(INTERNAL, "The stream could not start."));
+        }
+        let open = Arc::new(Open {
+            ended: AtomicBool::new(false),
+            wake: unsafe { OwnedFd::from_raw_fd(wake) },
+        });
+        streams.insert(id.to_string(), open.clone());
+        Ok(open)
+    }
+
+    /// The host took the request back.
+    pub(crate) fn end(&self, id: &Value) {
+        if let Some(open) = self.lock().get(&id.to_string()) {
+            open.end();
+        }
+    }
+
+    /// The host is gone.
+    pub(crate) fn end_all(&self) {
+        self.lock().values().for_each(|open| open.end());
+    }
+
+    /// A stream's thread is done.
+    pub(crate) fn close(&self, id: &Value) {
+        self.lock().remove(&id.to_string());
+    }
+
+    pub(crate) fn none_open(&self) -> bool {
+        self.lock().is_empty()
+    }
+}
+
+// ------------------------------------------------------------------- the types
+
+const RELEASE: &str = "release_available";
+const FELL_BACK: &str = "root_fell_back";
+const SERVICE: &str = "service_failed";
+const DISK: &str = "disk_nearly_full";
+
+/// `events/list`: what this computer can tell. Without systemd there is no log
+/// to follow, and a system with one root has none to go back to.
+///
+/// The schemas are kept plain: OpenCode drops an event without a word to the
+/// agent when a schema has a `pattern` it cannot check.
+pub(crate) fn list(context: &Context) -> Value {
+    let nothing = json!({ "type": "object", "properties": {}, "additionalProperties": false });
+    let mut events = vec![json!({
+        "name": RELEASE,
+        "title": "A newer release is known",
+        "description": "The daily check of this computer found a release newer than the installed one. `system` with `part` `release` says what it brings; with a grant, `prepare_root` with `what` `update` installs it into the spare root.",
+        "delivery": ["push"],
+        "inputSchema": nothing,
+        "payloadSchema": payload(json!({
+            "version": { "type": "string", "description": "The newer release." },
+            "serial": { "type": "integer", "description": "Its number: the larger one is the newer." },
+            "installed_serial": { "type": "integer", "description": "The number of the installed release; 0 when it is not known." },
+            "checked_at": { "type": "string", "description": "When the check was made." },
+        }), &["version", "serial", "installed_serial"]),
+    })];
+    if has_log(context) {
+        events.push(json!({
+            "name": SERVICE,
+            "title": "A service failed",
+            "description": "A service of the system ended in failure and systemd does not start it again by itself. `logs` with `service` says why. A service that keeps failing is told once, and again only after it ran for a minute or ended well.",
+            "delivery": ["push"],
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Only this service, such as `sshd`. Without it, every service." },
+                },
+                "additionalProperties": false,
+            },
+            "payloadSchema": payload(json!({
+                "service": { "type": "string", "description": "The service, as `logs` and `system` name it." },
+                "result": { "type": "string", "description": "How it ended, in systemd's word: `exit-code`, `signal`, `timeout`, `oom-kill` and others." },
+                "failed_at": { "type": "string" },
+            }), &["service", "result", "failed_at"]),
+        }));
+        if Programs::read(context).ab {
+            events.push(json!({
+                "name": FELL_BACK,
+                "title": "A root did not start well",
+                "description": "The computer started into a root that was not the boot default, it did not start well, and recab goes back to the other root. `system` with `part` `roots` says what runs now, and `logs` with `service` `recab-started` what recab found.",
+                "delivery": ["push"],
+                "inputSchema": nothing,
+                "payloadSchema": payload(json!({
+                    "root": { "type": "string", "enum": ["A", "B"], "description": "The root that did not start well." },
+                    "back_to": { "type": "string", "enum": ["A", "B"], "description": "The root recab goes back to; left out when the computer starts something else." },
+                    "how": { "type": "string", "enum": ["restarted", "next_start"], "description": "`restarted`: the start did not finish, and the computer restarted into the other root at once. `next_start`: it finished, but a service failed that works on the other root; this root runs until the next start, which goes back." },
+                    "found_at": { "type": "string" },
+                }), &["root", "how", "found_at"]),
+            }));
+        }
+    }
+    events.push(json!({
+        "name": DISK,
+        "title": "A disk is nearly full",
+        "description": "A file system of this computer passed 90% full. Told once, and again only after it was below 88%. One that is nearly full already is not told: `system` lists it. Network folders and removable disks are left out.",
+        "delivery": ["push"],
+        "inputSchema": nothing,
+        "payloadSchema": payload(json!({
+            "mount": { "type": "string", "description": "Where it is mounted." },
+            "percent": { "type": "integer" },
+            "size_bytes": { "type": "integer" },
+            "free_bytes": { "type": "integer" },
+        }), &["mount", "percent", "size_bytes", "free_bytes"]),
+    }));
+    json!({ "events": events })
+}
+
+fn payload(properties: Value, required: &[&str]) -> Value {
+    json!({ "type": "object", "properties": properties, "required": required })
+}
+
+fn journalctl(context: &Context) -> PathBuf {
+    context
+        .named("JOURNALCTL")
+        .unwrap_or_else(|| PathBuf::from(ops::tool("journalctl")))
+}
+
+fn systemctl(context: &Context) -> PathBuf {
+    context
+        .named("SYSTEMCTL")
+        .unwrap_or_else(|| PathBuf::from(ops::tool("systemctl")))
+}
+
+fn has_log(context: &Context) -> bool {
+    journalctl(context).exists() && systemctl(context).exists()
+}
+
+enum What {
+    Release,
+    FellBack,
+    Service(Option<String>),
+    Disk,
+}
+
+/// What `events/stream` asks for, checked.
+pub(crate) struct Asked {
+    name: &'static str,
+    what: What,
+    cursor: Option<String>,
+    /// Nothing older than this is told.
+    max_age: Option<Duration>,
+    heartbeat: Duration,
+    context: Context,
+}
+
+impl Asked {
+    pub(crate) fn read(params: &Map<String, Value>, context: &Context) -> Result<Asked, Wrong> {
+        let bad = |text: &str| Wrong::new(BAD_PARAMETERS, text);
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad("`name` must be text."))?;
+        // What is not in the list is not there.
+        let offered = list(context)["events"]
+            .as_array()
+            .is_some_and(|events| events.iter().any(|event| event["name"] == name));
+        let name = [RELEASE, FELL_BACK, SERVICE, DISK]
+            .into_iter()
+            .find(|known| offered && *known == name)
+            .ok_or_else(|| Wrong {
+                code: NO_SUCH_EVENT,
+                text: "There is no event of that name here. `events/list` names them.".to_string(),
+                data: Some(json!({ "kind": "event" })),
+            })?;
+        let none = Map::new();
+        let arguments = match params.get("arguments") {
+            None | Some(Value::Null) => &none,
+            Some(Value::Object(arguments)) => arguments,
+            Some(_) => return Err(bad("`arguments` must be an object.")),
+        };
+        let mut service = None;
+        for (key, value) in arguments {
+            if name != SERVICE || key != "service" {
+                return Err(bad(
+                    "That event takes no such argument. `events/list` says what it takes.",
+                ));
+            }
+            let named = value
+                .as_str()
+                .filter(|named| unit_name(named))
+                .ok_or_else(|| bad("`service` must be the name of a service, such as `sshd`."))?;
+            // As systemctl reads a name without its kind.
+            service = Some(if named.ends_with(".service") {
+                named.to_string()
+            } else {
+                format!("{named}.service")
+            });
+        }
+        let millis = |key: &str| match params.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_u64()
+                .map(Some)
+                .ok_or_else(|| bad(&format!("`{key}` must be a whole number."))),
+        };
+        let heartbeat = millis("heartbeatMs")?
+            .unwrap_or(HEARTBEAT)
+            .clamp(*HEARTBEATS.start(), *HEARTBEATS.end());
+        Ok(Asked {
+            name,
+            what: match name {
+                RELEASE => What::Release,
+                FELL_BACK => What::FellBack,
+                SERVICE => What::Service(service),
+                _ => What::Disk,
+            },
+            cursor: match params.get("cursor") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(cursor)) => Some(cursor.clone()),
+                Some(_) => return Err(bad("`cursor` must be text or null.")),
+            },
+            max_age: millis("maxAgeMs")?.map(Duration::from_millis),
+            heartbeat: Duration::from_millis(heartbeat),
+            context: context.clone(),
+        })
+    }
+}
+
+// ------------------------------------------------------------------ one stream
+
+/// Something that happened, as a source tells it.
+struct Event {
+    /// The same for the same happening, however often it is read.
+    id: String,
+    /// Unix seconds.
+    at: u64,
+    data: Value,
+    /// Where to go on after it.
+    cursor: Option<String>,
+}
+
+/// Where events come from. Letting go of it ends whatever it started.
+trait Source {
+    /// What becomes ready when there is news, for `poll`.
+    fn wakes(&self) -> Option<RawFd>;
+    /// When to look although nothing became ready.
+    fn due(&self) -> Option<Instant>;
+    /// What happened since the last look. `Err` is a fault that may pass.
+    fn look(&mut self) -> Result<Vec<Event>, String>;
+    /// Where a later stream goes on when nothing more happens.
+    fn cursor(&mut self) -> Option<String>;
+}
+
+/// Tell the host everything, until it takes the stream back or `send` says that
+/// nobody hears it.
+pub(crate) fn run(
+    asked: &Asked,
+    id: &Value,
+    open: &Open,
+    send: &dyn Fn(&Value) -> bool,
+) -> Result<(), Wrong> {
+    let (mut source, truncated): (Box<dyn Source>, bool) = match &asked.what {
+        What::Release => boxed(Releases::new(asked)?),
+        What::FellBack => boxed(Log::new(asked, Reading::Recab)?),
+        What::Service(service) => boxed(Log::new(
+            asked,
+            Reading::Services(Services::new(&asked.context, service.clone())),
+        )?),
+        What::Disk => boxed((Disks::new(), false)),
+    };
+    let say = |method: &str, mut params: Value| {
+        if open.ended() {
+            return false;
+        }
+        params["_meta"] = json!({ STREAM_KEY: id });
+        send(&json!({
+            "jsonrpc": "2.0",
+            "method": format!("notifications/events/{method}"),
+            "params": params,
+        }))
+    };
+    let heartbeat = u64::try_from(asked.heartbeat.as_millis()).unwrap_or(HEARTBEAT);
+    let mut going = say(
+        "active",
+        json!({ "cursor": source.cursor(), "truncated": truncated, "heartbeatMs": heartbeat }),
+    );
+    let mut said = Instant::now();
+    let mut fault = false;
+    while going {
+        let beat = said + asked.heartbeat;
+        let until = source.due().map_or(beat, |due| due.min(beat));
+        let ready = sleep(open, source.wakes(), until);
+        if open.ended() {
+            break;
+        }
+        if ready || source.due().is_some_and(|due| due <= Instant::now()) {
+            match source.look() {
+                Ok(events) => {
+                    fault = false;
+                    for event in events {
+                        going = say(
+                            "event",
+                            json!({
+                                "eventId": event.id,
+                                "name": asked.name,
+                                "timestamp": utc(event.at),
+                                "data": event.data,
+                                "cursor": event.cursor,
+                            }),
+                        );
+                        said = Instant::now();
+                    }
+                }
+                // Once, until it works again.
+                Err(_) if fault => {}
+                Err(why) => {
+                    fault = true;
+                    going = say(
+                        "error",
+                        json!({ "error": { "code": INTERNAL, "message": why } }),
+                    );
+                    said = Instant::now();
+                }
+            }
+        }
+        if going && said + asked.heartbeat <= Instant::now() {
+            going = say("heartbeat", json!({ "cursor": source.cursor() }));
+            said = Instant::now();
+        }
+    }
+    Ok(())
+}
+
+fn boxed(source: (impl Source + 'static, bool)) -> (Box<dyn Source>, bool) {
+    (Box::new(source.0), source.1)
+}
+
+/// Sleep until the source has news, the stream ends or the time is there.
+/// Whether the source has news.
+fn sleep(open: &Open, source: Option<RawFd>, until: Instant) -> bool {
+    let mut waits = [open.wake.as_raw_fd(), source.unwrap_or(-1)].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    // One more, so that the time is there when it wakes.
+    let millis = until
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .saturating_add(1);
+    let millis = i32::try_from(millis).unwrap_or(i32::MAX);
+    let ready = unsafe { libc::poll(waits.as_mut_ptr(), 2, millis) };
+    ready > 0 && waits[1].revents != 0
+}
+
+// ------------------------------------------------------------------- the log
+
+/// How long the log must have been followed in silence before the place to go on
+/// from moves along with the clock, and how far behind the clock it stays. A
+/// journalctl that just started can need many seconds for the old entries, and
+/// is silent until then: what it did not say yet would be lost.
+const MOVE_ON: Duration = Duration::from_secs(10 * 60);
+const BEHIND: u64 = 60 * 1_000_000;
+/// How long to wait before a journalctl that ended is started again.
+const START_AGAIN: Duration = Duration::from_secs(5);
+const START_AGAIN_MOST: Duration = Duration::from_secs(300);
+/// The longest line of the log that is read. The fields that are asked for are
+/// short; what is longer is not what this looks for.
+const LONGEST_ENTRY: usize = 64 * 1024;
+
+/// What the entries mean.
+enum Reading {
+    Services(Services),
+    Recab,
+}
+
+/// The system log, followed by a `journalctl` that sleeps until there is
+/// something new.
+struct Log {
+    program: PathBuf,
+    reading: Reading,
+    following: Option<Following>,
+    /// Every entry before this moment was read, in microseconds since 1970.
+    /// That is the cursor.
+    from: u64,
+    again: Option<Instant>,
+    patience: Duration,
+}
+
+struct Following {
+    child: Child,
+    output: ChildStdout,
+    read: Vec<u8>,
+    /// Inside a line that was too long.
+    skipping: bool,
+    /// When it was started, or said something last.
+    said: Instant,
+}
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Log {
+    fn new(asked: &Asked, reading: Reading) -> Result<(Log, bool), Wrong> {
+        let program = journalctl(&asked.context);
+        // Any entry of systemd's own: an account that may not read the system's
+        // log gets none, and would wait in silence for what it never sees.
+        let newest = first_entry(&program, "--lines=1");
+        if !matches!(newest, Ok(Some(_))) {
+            let account = user_info(euid()).map_or_else(|| "NAME".to_string(), |info| info.name);
+            return Err(Wrong {
+                code: FORBIDDEN,
+                text: format!("This account may not read the system's log, where this event comes from. The person can allow it with `sudo usermod -aG systemd-journal {account}`; it holds from the next sign-in."),
+                data: Some(json!({ "reason": "the system's log is not readable" })),
+            });
+        }
+        let now = micros_now();
+        let mut from = now;
+        let mut truncated = false;
+        if let Some(cursor) = &asked.cursor {
+            let place = cursor.parse::<u64>().ok().map(|place| place.min(now));
+            let floor = asked
+                .max_age
+                .and_then(|age| u64::try_from(age.as_micros()).ok())
+                .map_or(0, |age| now.saturating_sub(age));
+            // What the log no longer holds cannot be told.
+            let oldest = first_entry(&program, "--lines=+1").ok().flatten();
+            let begins = floor.max(oldest.unwrap_or(0));
+            truncated = place.is_none_or(|place| place < begins);
+            from = place.map_or(now, |place| place.max(floor));
+        }
+        Ok((
+            Log {
+                program,
+                reading,
+                following: None,
+                from,
+                again: Some(Instant::now()),
+                patience: START_AGAIN,
+            },
+            truncated,
+        ))
+    }
+
+    fn follow(&self) -> io::Result<Following> {
+        let mut command = Command::new(&self.program);
+        command
+            .args([
+                "--quiet",
+                "--no-pager",
+                "--follow",
+                "--no-tail",
+                "--output=json",
+                "--output-fields=MESSAGE_ID,UNIT,UNIT_RESULT,MESSAGE",
+            ])
+            .arg(format!(
+                "--since=@{}.{:06}",
+                self.from / 1_000_000,
+                self.from % 1_000_000
+            ));
+        // The fields that begin with `_` are the log's own and nobody else can
+        // write them: these entries are systemd's and recab's.
+        match &self.reading {
+            Reading::Services(services) => {
+                command.arg("_PID=1");
+                for id in [UNIT_FAILED, UNIT_RESTARTS, UNIT_DONE] {
+                    command.arg(format!("MESSAGE_ID={id}"));
+                }
+                if let Some(only) = &services.only {
+                    command.arg(format!("UNIT={only}"));
+                }
+            }
+            Reading::Recab => {
+                command.args(["_UID=0", "_SYSTEMD_UNIT=recab-started.service"]);
+            }
+        }
+        command
+            .current_dir("/")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0);
+        // It ends with the thread that started it, also when this program is
+        // killed and cannot end it.
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+        let mut child = command.spawn()?;
+        let output = child.stdout.take().expect("standard output is piped");
+        unsafe { libc::fcntl(output.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        Ok(Following {
+            child,
+            output,
+            read: Vec::new(),
+            skipping: false,
+            said: Instant::now(),
+        })
+    }
+
+    /// The entries that have come. False at the end when journalctl is gone.
+    fn entries(&mut self) -> (Vec<Entry>, bool) {
+        let mut entries = Vec::new();
+        let Some(following) = &mut self.following else {
+            return (entries, true);
+        };
+        let mut piece = [0u8; 16 * 1024];
+        let alive = loop {
+            match following.output.read(&mut piece) {
+                Ok(0) => break false,
+                Ok(read) => {
+                    following.said = Instant::now();
+                    following.read.extend_from_slice(&piece[..read]);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => break error.kind() == io::ErrorKind::WouldBlock,
+            }
+            while let Some(end) = following.read.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = following.read.drain(..=end).collect();
+                if !std::mem::take(&mut following.skipping) {
+                    entries.extend(Entry::read(&line));
+                }
+            }
+            if following.read.len() > LONGEST_ENTRY {
+                following.read.clear();
+                following.skipping = true;
+            }
+        };
+        (entries, alive)
+    }
+}
+
+impl Source for Log {
+    fn wakes(&self) -> Option<RawFd> {
+        self.following
+            .as_ref()
+            .map(|following| following.output.as_raw_fd())
+    }
+
+    fn due(&self) -> Option<Instant> {
+        let settled = match &self.reading {
+            Reading::Services(services) => services.due(),
+            Reading::Recab => None,
+        };
+        [self.again, settled].into_iter().flatten().min()
+    }
+
+    fn look(&mut self) -> Result<Vec<Event>, String> {
+        let mut fault = false;
+        if self.again.is_some_and(|again| again <= Instant::now()) {
+            self.again = None;
+            match self.follow() {
+                Ok(following) => self.following = Some(following),
+                Err(_) => fault = true,
+            }
+        }
+        let (entries, alive) = self.entries();
+        if !entries.is_empty() {
+            self.patience = START_AGAIN;
+        }
+        if !alive {
+            self.following = None;
+            fault = true;
+        }
+        if fault {
+            self.again = Some(Instant::now() + self.patience);
+            self.patience = (self.patience * 2).min(START_AGAIN_MOST);
+        }
+        let mut events = Vec::new();
+        for entry in entries {
+            self.from = self.from.max(entry.at + 1);
+            match &mut self.reading {
+                Reading::Services(services) => services.hear(entry),
+                Reading::Recab => events.extend(went_back(&entry).map(|data| Event {
+                    id: entry.id.clone(),
+                    at: entry.at / 1_000_000,
+                    data,
+                    cursor: Some((entry.at + 1).to_string()),
+                })),
+            }
+        }
+        if let Reading::Services(services) = &mut self.reading {
+            events.extend(services.settle(self.from));
+        }
+        if fault && events.is_empty() {
+            return Err(
+                "The system's log could not be followed. It is tried again, and what happens until then is told later."
+                    .to_string(),
+            );
+        }
+        Ok(events)
+    }
+
+    fn cursor(&mut self) -> Option<String> {
+        let quiet = |following: &Following| following.said.elapsed() >= MOVE_ON;
+        if self.following.as_ref().is_some_and(quiet) {
+            self.from = self.from.max(micros_now().saturating_sub(BEHIND));
+        }
+        Some(match &self.reading {
+            Reading::Services(services) => services.place(self.from),
+            Reading::Recab => self.from.to_string(),
+        })
+    }
+}
+
+/// The time of the first entry journalctl gives of systemd's own, if any.
+fn first_entry(program: &Path, which: &str) -> Result<Option<u64>, Failure> {
+    let said = ask(&[
+        &program.display().to_string(),
+        "--quiet",
+        "--no-pager",
+        "--output=json",
+        "--output-fields=MESSAGE_ID",
+        which,
+        "_PID=1",
+    ])?;
+    Ok(said
+        .lines()
+        .find_map(|line| Entry::read(line.as_bytes()))
+        .map(|entry| entry.at))
+}
+
+/// What a program says on standard output, under the rules and the time limit
+/// of every read here.
+fn ask(argv: &[&str]) -> Result<String, Failure> {
+    #[derive(Debug)]
+    struct One(Vec<String>);
+    impl ops::Own for One {
+        fn compose(&self, ctx: &Ctx) -> Result<Value, Failure> {
+            Ok(Value::String(ctx.run_words(&self.0)?.stdout))
+        }
+    }
+    let argv = argv.iter().map(|word| (*word).to_string()).collect();
+    match Read::own(One(argv)).read()? {
+        Value::String(said) => Ok(said),
+        _ => Ok(String::new()),
+    }
+}
+
+fn micros_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|since| u64::try_from(since.as_micros()).ok())
+        .unwrap_or(0)
+}
+
+/// One entry of the log, as far as anything here needs it.
+struct Entry {
+    /// Microseconds since 1970, and since the computer started.
+    at: u64,
+    since_start: u64,
+    boot: String,
+    /// From its place in the log: the same entry has the same one always.
+    id: String,
+    message_id: String,
+    unit: String,
+    result: String,
+    /// Only recab's is looked at, and only for the words it is known to say.
+    message: String,
+}
+
+impl Entry {
+    fn read(line: &[u8]) -> Option<Entry> {
+        let fields: Value = serde_json::from_slice(line).ok()?;
+        let text = |key: &str| fields[key].as_str().unwrap_or_default().to_string();
+        let cursor = text("__CURSOR");
+        // The log's own number and the entry's in it.
+        let place: Vec<&str> = cursor
+            .split(';')
+            .filter(|part| part.starts_with("s=") || part.starts_with("i="))
+            .collect();
+        Some(Entry {
+            at: text("__REALTIME_TIMESTAMP").parse().ok()?,
+            since_start: text("__MONOTONIC_TIMESTAMP").parse().unwrap_or(0),
+            boot: text("_BOOT_ID"),
+            id: short_hash(&place.join(";")),
+            message_id: text("MESSAGE_ID"),
+            unit: text("UNIT"),
+            result: text("UNIT_RESULT"),
+            message: text("MESSAGE"),
+        })
+    }
+}
+
+fn short_hash(text: &str) -> String {
+    Sha256::digest(text.as_bytes())[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+// ---------------------------------------------------------------- the services
+
+/// What systemd marks its entries with (`systemd/sd-messages.h`): a unit ended
+/// in failure, one will be started again, and one ended well.
+const UNIT_FAILED: &str = "d9b373ed55a64feb8242e02dbe79a49c";
+const UNIT_RESTARTS: &str = "5eb03494b6584870a536b337290809b3";
+const UNIT_DONE: &str = "7ad2d189f7e94e70a38c781354912448";
+
+/// How long a failure waits for systemd to start the service again, which is
+/// then no failure that stays.
+const SETTLES: Duration = Duration::from_secs(1);
+/// How long a service must have run, in microseconds, before its next failure is
+/// another one and not the same.
+const WORKED: u64 = 60 * 1_000_000;
+/// How many services are remembered.
+const MOST_SERVICES: usize = 500;
+
+struct Services {
+    systemctl: PathBuf,
+    only: Option<String>,
+    /// Failures that were not told yet, the last of each service.
+    waiting: BTreeMap<String, Waiting>,
+    /// When a service that was told failed: the start of the computer, and the
+    /// time from there. It is forgotten when the service ends well.
+    told: HashMap<String, (String, u64)>,
+}
+
+struct Waiting {
+    entry: Entry,
+    due: Instant,
+    looked: bool,
+}
+
+impl Services {
+    fn new(context: &Context, only: Option<String>) -> Services {
+        Services {
+            systemctl: systemctl(context),
+            only,
+            waiting: BTreeMap::new(),
+            told: HashMap::new(),
+        }
+    }
+
+    fn due(&self) -> Option<Instant> {
+        self.waiting.values().map(|waiting| waiting.due).min()
+    }
+
+    fn hear(&mut self, entry: Entry) {
+        if !unit_name(&entry.unit) || !entry.unit.ends_with(".service") {
+            return;
+        }
+        match entry.message_id.as_str() {
+            UNIT_RESTARTS => {
+                self.waiting.remove(&entry.unit);
+            }
+            UNIT_DONE => {
+                self.told.remove(&entry.unit);
+            }
+            UNIT_FAILED => {
+                self.waiting.insert(
+                    entry.unit.clone(),
+                    Waiting {
+                        entry,
+                        due: Instant::now() + SETTLES,
+                        looked: false,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// The failures that stayed, oldest first.
+    fn settle(&mut self, from: u64) -> Vec<Event> {
+        let now = Instant::now();
+        let mut due: Vec<(u64, String)> = self
+            .waiting
+            .iter()
+            .filter(|(_, waiting)| waiting.due <= now)
+            .map(|(unit, waiting)| (waiting.entry.at, unit.clone()))
+            .collect();
+        due.sort();
+        let mut events = Vec::new();
+        for (_, unit) in due {
+            let state = self.state(&unit);
+            let Some(mut waiting) = self.waiting.remove(&unit) else {
+                continue;
+            };
+            let (active, sub) = state.as_ref().map_or(("", ""), |state| {
+                (state.active.as_str(), state.sub.as_str())
+            });
+            if sub.starts_with("auto-restart") {
+                continue;
+            }
+            // It may run again because systemd started it just now, and the
+            // entry that says so is on its way. Or it failed some time ago and
+            // was repaired since, and then it still is news.
+            if active != "failed" && !waiting.looked {
+                waiting.looked = true;
+                waiting.due = now + SETTLES;
+                self.waiting.insert(unit, waiting);
+                continue;
+            }
+            let entry = waiting.entry;
+            // systemd calls a service active from its start, so one that is
+            // started again and again by hand or by an agent would be news
+            // each time. It must have run for a while in between.
+            let worked_since = |start: u64| {
+                state.as_ref().is_none_or(|state| {
+                    state.worked_from > start
+                        && entry.since_start.saturating_sub(state.worked_from) >= WORKED
+                })
+            };
+            let holds = self
+                .told
+                .get(&unit)
+                .is_some_and(|(boot, start)| *boot == entry.boot && !worked_since(*start));
+            if holds {
+                continue;
+            }
+            if self.told.len() >= MOST_SERVICES {
+                self.told.clear();
+            }
+            self.told
+                .insert(unit.clone(), (entry.boot, entry.since_start));
+            events.push(Event {
+                id: entry.id,
+                at: entry.at / 1_000_000,
+                data: json!({
+                    "service": unit,
+                    "result": plain_result(&entry.result),
+                    "failed_at": utc(entry.at / 1_000_000),
+                }),
+                cursor: Some(self.place(from)),
+            });
+        }
+        events
+    }
+
+    /// Where to go on: at the oldest failure that still waits.
+    fn place(&self, from: u64) -> String {
+        self.waiting
+            .values()
+            .map(|waiting| waiting.entry.at)
+            .min()
+            .map_or(from, |oldest| oldest.min(from))
+            .to_string()
+    }
+
+    fn state(&self, unit: &str) -> Option<UnitState> {
+        let said = ask(&[
+            &self.systemctl.display().to_string(),
+            "show",
+            "--no-pager",
+            "--property=ActiveState,SubState,ActiveEnterTimestampMonotonic",
+            "--",
+            unit,
+        ])
+        .ok()?;
+        let value = |key: &str| {
+            said.lines()
+                .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+                .unwrap_or_default()
+                .to_string()
+        };
+        Some(UnitState {
+            active: value("ActiveState"),
+            sub: value("SubState"),
+            worked_from: value("ActiveEnterTimestampMonotonic").parse().unwrap_or(0),
+        })
+    }
+}
+
+struct UnitState {
+    active: String,
+    sub: String,
+    /// When it last ran well, in microseconds since the computer started.
+    worked_from: u64,
+}
+
+/// systemd's word for how a service ended, or none of it.
+fn plain_result(result: &str) -> &str {
+    let plain = !result.is_empty()
+        && result.len() <= 40
+        && result
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'-');
+    if plain {
+        result
+    } else {
+        "unknown"
+    }
+}
+
+// ------------------------------------------------------------------ the roots
+
+/// What recab says when a root did not start well (`recab started`, once for
+/// each start): which root, and which one it goes back to.
+fn went_back(entry: &Entry) -> Option<Value> {
+    let said = entry.message.strip_prefix("recab: root ")?;
+    let letter = |text: &str| ["A", "B"].into_iter().find(|root| text.starts_with(root));
+    let root = letter(said)?;
+    let (how, before) = if said[1..].starts_with(" finished starting, but ") {
+        ("next_start", "which goes back to root ")
+    } else {
+        ("restarted", "so the machine restarts into the default (")
+    };
+    let target = said.rsplit_once(before)?.1;
+    let mut data = json!({
+        "root": root,
+        "how": how,
+        "found_at": utc(entry.at / 1_000_000),
+    });
+    if let Some(back_to) = letter(target.strip_prefix("root ").unwrap_or(target)) {
+        data["back_to"] = json!(back_to);
+    }
+    Some(data)
+}
+
+// ----------------------------------------------------------------- the release
+
+/// What the daily check of `recupdate` writes, watched by the kernel.
+struct Releases {
+    context: Context,
+    folder: PathBuf,
+    watch: OwnedFd,
+    /// The newest release that was told or was known before: the cursor.
+    serial: u64,
+    due: Option<Instant>,
+}
+
+impl Releases {
+    fn new(asked: &Asked) -> Result<(Releases, bool), Wrong> {
+        let watch = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if watch < 0 {
+            return Err(Wrong::new(INTERNAL, "The stream could not start."));
+        }
+        let mut releases = Releases {
+            context: asked.context.clone(),
+            folder: Programs::read(&asked.context).recupdate_state,
+            watch: unsafe { OwnedFd::from_raw_fd(watch) },
+            serial: 0,
+            due: Some(Instant::now()),
+        };
+        // First the watch, then the look: nothing is missed between them.
+        releases.watch();
+        let place = asked.cursor.as_ref().map(|cursor| cursor.parse::<u64>());
+        let truncated = matches!(place, Some(Err(_)));
+        releases.serial = match place {
+            Some(Ok(serial)) => serial,
+            _ => releases.known().ok().map_or(0, |(newest, _)| newest),
+        };
+        Ok((releases, truncated))
+    }
+
+    /// Watch the folder, or the nearest one above it until it is made.
+    fn watch(&self) {
+        const NEWS: u32 = libc::IN_CLOSE_WRITE
+            | libc::IN_MOVED_TO
+            | libc::IN_CREATE
+            | libc::IN_DELETE_SELF
+            | libc::IN_MOVE_SELF;
+        for folder in self.folder.ancestors() {
+            let Ok(path) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+                return;
+            };
+            if unsafe { libc::inotify_add_watch(self.watch.as_raw_fd(), path.as_ptr(), NEWS) } >= 0
+            {
+                return;
+            }
+        }
+    }
+
+    /// The newest release this computer knows, and the event for it when it is
+    /// newer than the installed one.
+    fn known(&self) -> Result<(u64, Option<Value>), Failure> {
+        let op = OPS
+            .iter()
+            .find(|op| op.name == "release.known")
+            .expect("it is in the table");
+        let known = ops::read(op, &json!({}), &self.context)?;
+        let installed = known["installed"]["serial"].as_u64().unwrap_or(0);
+        // One that is only partly installed is no news: `system` names it.
+        let Some(available) = tools::newer_release(&known)
+            .filter(|available| available["serial"].as_u64() > Some(installed))
+        else {
+            return Ok((installed, None));
+        };
+        let serial = available["serial"].as_u64().unwrap_or(0);
+        let version = available["version"].as_str().unwrap_or_default();
+        let mut data = json!({
+            "version": tools::plain_word(version, 40),
+            "serial": serial,
+            "installed_serial": installed,
+        });
+        let checked = known["check"]["checked_at"].as_str();
+        if let Some(checked) = checked.and_then(tools::rfc3339) {
+            data["checked_at"] = json!(utc(checked));
+        }
+        Ok((serial, Some(data)))
+    }
+}
+
+impl Source for Releases {
+    fn wakes(&self) -> Option<RawFd> {
+        Some(self.watch.as_raw_fd())
+    }
+
+    fn due(&self) -> Option<Instant> {
+        self.due
+    }
+
+    fn look(&mut self) -> Result<Vec<Event>, String> {
+        self.due = None;
+        let mut piece = [0u8; 4096];
+        while unsafe {
+            libc::read(
+                self.watch.as_raw_fd(),
+                piece.as_mut_ptr().cast(),
+                piece.len(),
+            )
+        } > 0
+        {}
+        self.watch();
+        let (serial, data) = self
+            .known()
+            .map_err(|_| "What the daily check wrote could not be read.".to_string())?;
+        let Some(data) = data.filter(|_| serial > self.serial) else {
+            return Ok(Vec::new());
+        };
+        self.serial = serial;
+        Ok(vec![Event {
+            id: format!("release-{serial}"),
+            // When this computer says so: a release that is still the newest is
+            // news for whoever was away, however old the check is.
+            at: unix_secs(),
+            data,
+            cursor: Some(serial.to_string()),
+        }])
+    }
+
+    fn cursor(&mut self) -> Option<String> {
+        Some(self.serial.to_string())
+    }
+}
+
+// ------------------------------------------------------------------- the disks
+
+/// How often the file systems are looked at: nothing tells when one fills up.
+const DISKS_EVERY: Duration = Duration::from_secs(60);
+/// Below this many percent a disk counts as no longer nearly full, so that one
+/// that goes up and down around the limit is not told each time.
+const ROOM_AGAIN: u64 = 88;
+
+struct Disks {
+    /// The devices that were nearly full at the last look. None before the
+    /// first: what is so then is not news.
+    full: Option<HashSet<String>>,
+    due: Instant,
+}
+
+/// One file system: its device, and where it is mounted.
+struct Mounted {
+    device: String,
+    at: PathBuf,
+}
+
+impl Disks {
+    fn new() -> Disks {
+        Disks {
+            full: None,
+            due: Instant::now(),
+        }
+    }
+
+    /// The file systems of this computer's own disks, each once.
+    fn mounted() -> Vec<Mounted> {
+        let table = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+        let mut found: Vec<Mounted> = Vec::new();
+        for line in table.split(|byte| *byte == b'\n') {
+            let fields: Vec<&[u8]> = line.split(|byte| *byte == b' ').collect();
+            let Some(dash) = fields.iter().position(|field| *field == b"-") else {
+                continue;
+            };
+            let (Some(device), Some(at), Some(kind)) =
+                (fields.get(2), fields.get(4), fields.get(dash + 1))
+            else {
+                continue;
+            };
+            let kind = String::from_utf8_lossy(kind);
+            if !tools::real_disk(&kind) || far(&kind) {
+                continue;
+            }
+            let at = PathBuf::from(std::ffi::OsStr::from_bytes(&unescaped(at)));
+            // A person's stick: it is made to be filled, and its name, which a
+            // stranger may have given it, is part of the path.
+            if at.starts_with("/run/media") || at.starts_with("/media") {
+                continue;
+            }
+            let device = String::from_utf8_lossy(device).into_owned();
+            // The shortest of its places, as `df` names it.
+            match found.iter_mut().find(|known| known.device == device) {
+                Some(known) if at.as_os_str().len() < known.at.as_os_str().len() => known.at = at,
+                Some(_) => {}
+                None => found.push(Mounted { device, at }),
+            }
+        }
+        found
+    }
+}
+
+/// The file systems behind a network, where a look can wait for ever.
+fn far(kind: &str) -> bool {
+    matches!(
+        kind,
+        "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "ceph" | "9p" | "afs" | "lustre" | "autofs"
+    ) || (kind.starts_with("fuse.") && !matches!(kind, "fuse.ext4" | "fuse.ntfs" | "fuse.exfat"))
+}
+
+/// A path of `mountinfo`, where a space is `\040`.
+fn unescaped(text: &[u8]) -> Vec<u8> {
+    let mut plain = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((first, more)) = rest.split_first() {
+        let code = (*first == b'\\' && more.len() >= 3)
+            .then(|| std::str::from_utf8(&more[..3]).ok())
+            .flatten()
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        match code {
+            Some(byte) => {
+                plain.push(byte);
+                rest = &more[3..];
+            }
+            None => {
+                plain.push(*first);
+                rest = more;
+            }
+        }
+    }
+    plain
+}
+
+impl Source for Disks {
+    fn wakes(&self) -> Option<RawFd> {
+        None
+    }
+
+    fn due(&self) -> Option<Instant> {
+        Some(self.due)
+    }
+
+    fn look(&mut self) -> Result<Vec<Event>, String> {
+        self.due = Instant::now() + DISKS_EVERY;
+        let mut events = Vec::new();
+        let mut full = HashSet::new();
+        for Mounted { device, at } in Disks::mounted() {
+            let Some(room) = Room::of(&at) else {
+                continue;
+            };
+            let was = self
+                .full
+                .as_ref()
+                .is_some_and(|full| full.contains(&device));
+            let nearly = tools::nearly_full(room.used, room.free);
+            let still = was && tools::percent(room.used, room.free) >= ROOM_AGAIN;
+            if nearly.is_none() && !still {
+                continue;
+            }
+            if let Some(percent) = nearly.filter(|_| !was && self.full.is_some()) {
+                let now = unix_secs();
+                events.push(Event {
+                    id: short_hash(&format!("{DISK} {device} {now}")),
+                    at: now,
+                    data: json!({
+                        "mount": shown(&at),
+                        "percent": percent,
+                        "size_bytes": room.size,
+                        "free_bytes": room.free,
+                    }),
+                    cursor: None,
+                });
+            }
+            full.insert(device);
+        }
+        self.full = Some(full);
+        Ok(events)
+    }
+
+    fn cursor(&mut self) -> Option<String> {
+        None
+    }
+}
+
+/// A path in plain characters.
+fn shown(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .take(200)
+        .map(|each| {
+            if each.is_ascii_alphanumeric() || "/._-+@:".contains(each) {
+                each
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+/// The size of a file system as `df` counts it, in bytes.
+struct Room {
+    size: u64,
+    used: u64,
+    free: u64,
+}
+
+impl Room {
+    fn of(at: &Path) -> Option<Room> {
+        let path = std::ffi::CString::new(at.as_os_str().as_bytes()).ok()?;
+        let mut says: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(path.as_ptr(), &mut says) } != 0 {
+            return None;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let (block, blocks, free, ours) = (
+            says.f_frsize as u64,
+            says.f_blocks as u64,
+            says.f_bfree as u64,
+            says.f_bavail as u64,
+        );
+        Some(Room {
+            size: blocks.saturating_mul(block),
+            used: blocks.saturating_sub(free).saturating_mul(block),
+            free: ours.saturating_mul(block),
+        })
+    }
+}

@@ -246,7 +246,7 @@ fn cursor(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure>
 
 /// A unit as `systemctl` writes it. It is always given after `--`, and a unit
 /// is never a word systemd reads as an option.
-fn unit_name(text: &str) -> bool {
+pub(crate) fn unit_name(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= 256
         && !text.starts_with('-')

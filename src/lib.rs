@@ -15,6 +15,7 @@
 //! | [`mcp`] | the protocol, and [`mcp::serve`] |
 //! | `tasks` | a run as a task of the protocol |
 //! | `progress` | how far the run is that a call waits for |
+//! | `events` | with the feature `system`: what a host is told without asking |
 //! | [`web`] | the files of the pages |
 //! | [`clean`] | strangers' text |
 //! | [`account`] | whose rights this process has |
@@ -26,6 +27,8 @@ use std::sync::OnceLock;
 pub mod account;
 pub mod ask;
 pub mod clean;
+#[cfg(feature = "system")]
+mod events;
 #[cfg(feature = "system")]
 pub mod grant;
 #[cfg(feature = "system")]

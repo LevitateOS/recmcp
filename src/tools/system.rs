@@ -636,7 +636,7 @@ fn roots_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut 
 }
 
 /// A time of the form `2026-12-15T10:20:30Z`, as Unix seconds.
-fn rfc3339(text: &str) -> Option<u64> {
+pub(crate) fn rfc3339(text: &str) -> Option<u64> {
     let (date, rest) = text.split_once('T')?;
     let mut day = date.split('-').map(|part| part.parse::<i32>().ok());
     let (year, month, mday) = (day.next()??, day.next()??, day.next()??);
@@ -665,6 +665,15 @@ fn rfc3339(text: &str) -> Option<u64> {
     u64::try_from(seconds - offset).ok()
 }
 
+/// The release the daily check found, out of what `release.known` says, when it
+/// is newer than the installed one, or is that one and only partly installed.
+pub(crate) fn newer_release(known: &Value) -> Option<&Value> {
+    let available = &known["check"]["available"];
+    let installed = known["installed"]["serial"].as_u64().unwrap_or(0);
+    let old = installed > 0 && available["serial"].as_u64().unwrap_or(0) <= installed && texts_of(available, "unfinished").is_empty();
+    (available.is_object() && !old).then_some(available)
+}
+
 fn release_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Found {
     // What the system already knows: nothing here asks the network.
     let known = read(caller, "release.known", json!({})).map_err(why)?;
@@ -686,12 +695,8 @@ fn release_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Fou
         Some(at) if at <= unix_secs() => format!("{} ago", elapsed(unix_secs() - at)),
         _ => format!("at {}", word(text(&check, "checked_at"), 40)),
     };
-    let available = &check["available"];
-    let installed_serial = installed["serial"].as_u64().unwrap_or(0);
-    let unfinished = texts_of(available, "unfinished");
-    let newer = available.is_object()
-        && !(installed_serial > 0 && available["serial"].as_u64().unwrap_or(0) <= installed_serial && unfinished.is_empty());
-    if newer {
+    if let Some(available) = newer_release(&known) {
+        let unfinished = texts_of(available, "unfinished");
         let newest = word(text(available, "version"), 40);
         lines.push(format!("Newest known: {newest}{}.", if text(available, "date").is_empty() { String::new() } else { format!(", of {}", word(text(available, "date"), 20)) }));
         attention.push(if grant::roots() == Ok(Roots::One) {
@@ -754,17 +759,28 @@ fn services_part(caller: &Caller, full: bool, failed: &mut Vec<String>) -> Found
 }
 
 /// The file systems that are real disks, not what the system makes up.
-fn real(fs_type: &str) -> bool {
-    !matches!(fs_type, "tmpfs" | "devtmpfs" | "ramfs" | "squashfs" | "erofs" | "overlay" | "efivarfs" | "proc" | "sysfs" | "cgroup2")
+pub(crate) fn real_disk(fs_type: &str) -> bool {
+    !matches!(fs_type, "tmpfs" | "devtmpfs" | "ramfs" | "squashfs" | "erofs" | "iso9660" | "udf" | "overlay" | "efivarfs" | "proc" | "sysfs" | "cgroup2")
+}
+
+/// How full a file system is, as `df` says it: of what an ordinary account may
+/// use, because the rest is kept for root.
+pub(crate) fn percent(used: u64, free: u64) -> u64 {
+    let room = used.saturating_add(free);
+    if room == 0 { 0 } else { used.saturating_mul(100).div_ceil(room) }
+}
+
+/// How full it is, in percent, when that needs attention.
+pub(crate) fn nearly_full(used: u64, free: u64) -> Option<u64> {
+    Some(percent(used, free)).filter(|percent| *percent >= 90)
 }
 
 fn disks_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Found {
     let disks = read(caller, "disks.read", json!({})).map_err(why)?;
     let mut lines = Vec::new();
-    let mounts: Vec<&Value> = disks["mounts"].as_array().into_iter().flatten().filter(|mount| real(text(mount, "type"))).collect();
+    let mounts: Vec<&Value> = disks["mounts"].as_array().into_iter().flatten().filter(|mount| real_disk(text(mount, "type"))).collect();
     for mount in mounts.iter().take(if full { 60 } else { 8 }) {
         let (size, used, free) = (mount["size"].as_u64().unwrap_or(0), mount["used"].as_u64().unwrap_or(0), mount["free"].as_u64().unwrap_or(0));
-        let percent = (used * 100).checked_div(size).unwrap_or(0);
         lines.push(format!(
             "{} ({}): {} of {} used, {} free",
             word(text(mount, "target"), 80),
@@ -773,7 +789,7 @@ fn disks_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Found
             bytes_words(size),
             bytes_words(free)
         ));
-        if size > 0 && percent >= 90 {
+        if let Some(percent) = nearly_full(used, free) {
             attention.push(format!("{} is {percent}% full, with {} free.", word(text(mount, "target"), 80), bytes_words(free)));
         }
     }

@@ -153,6 +153,29 @@ A call that waits for a run tells the host in between how far it is
 (`notifications/progress`), when the host sent a progress token: each step of
 Recipe and recab, and the percent of a download, at most once a second.
 
+## Events
+
+Only with the feature `system`, and only for 2026-07-28: the extension
+`io.modelcontextprotocol/events`, which is a beta. A host opens a stream with
+`events/stream`, and the agent need not look again and again.
+
+| Event | When |
+| --- | --- |
+| `release_available` | the daily check found a newer release |
+| `service_failed` | a service failed and systemd does not start it again; `service` names one |
+| `root_fell_back` | a root did not start well, and recab goes back to the other one |
+| `disk_nearly_full` | a disk of this computer passed 90% |
+
+An event holds names, numbers and times, and never a text from the log: whoever
+wants the reason asks `logs`. What held already when the stream was opened is
+not told, and a service that keeps failing is told once. The first three have a
+cursor, so a host that was away hears what it missed, as far back as the system
+keeps its log. `service_failed` and `root_fell_back` need an account that may
+read that log (the group `systemd-journal` or `wheel`) and a system with
+systemd. There is no `events/poll` and no webhook. With `--dev`,
+`RECMCP_JOURNALCTL`, `RECMCP_SYSTEMCTL`, `RECMCP_RECUPDATE_STATE`,
+`RECMCP_RELEASE_FILE` and `RECMCP_AB` name stand-ins.
+
 ## Pages
 
 `web/` holds plain ES modules, without a framework. `src/web.rs` joins them into

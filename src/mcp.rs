@@ -13,6 +13,8 @@
 //! always come through.
 
 use crate::ask::{self, Answers, Stop};
+#[cfg(feature = "system")]
+use crate::events::{self, Streams};
 use crate::progress::Progress;
 use crate::tasks::{self, Begun};
 use crate::tools::{self, Reply, Side, Tool, TOOLS};
@@ -142,6 +144,8 @@ pub fn serve_with(surface: Surface, options: Options, host_asks: bool) -> anyhow
         reads: Mutex::new(0),
         read_ended: Condvar::new(),
         begun: Begun::default(),
+        #[cfg(feature = "system")]
+        streams: Streams::default(),
     });
     let mut lines = Lines::new(input);
     // What `initialize` said. Only this thread knows it: a call is given what
@@ -539,6 +543,9 @@ struct Server {
     read_ended: Condvar,
     /// What the calls said that became tasks.
     begun: Begun,
+    /// The event streams that are open.
+    #[cfg(feature = "system")]
+    streams: Streams,
 }
 
 impl Server {
@@ -624,6 +631,8 @@ impl Server {
             if let Some(call) = lock(&self.calls).get(&id.to_string()) {
                 call.cancelled.store(true, Ordering::SeqCst);
             }
+            #[cfg(feature = "system")]
+            self.streams.end(id);
         }
         self.read_ended.notify_all();
     }
@@ -685,6 +694,13 @@ impl Server {
             }
             "tasks/get" | "tasks/update" | "tasks/cancel" if modern => {
                 self.task(id, method, &params, &speaks)?;
+                return Ok(None);
+            }
+            #[cfg(feature = "system")]
+            "events/list" if modern => self.whole(modern, events::list(&self.context())),
+            #[cfg(feature = "system")]
+            "events/stream" if modern => {
+                self.stream(id, &params)?;
                 return Ok(None);
             }
             other => {
@@ -967,6 +983,61 @@ impl Server {
         Some(Turn(self))
     }
 
+    /// What the operations read here, for whoever asks outside a call.
+    #[cfg(feature = "system")]
+    fn context(&self) -> crate::ops::Context {
+        crate::ops::Context::new(&self.surface, self.options.dev, crate::wire::By::Agent)
+    }
+
+    /// Open an event stream. It stands outside the count of the calls, and
+    /// ends when the host takes the request back or goes.
+    #[cfg(feature = "system")]
+    fn stream(self: &Arc<Self>, id: &Value, params: &Map<String, Value>) -> Result<(), Wrong> {
+        let asked = events::Asked::read(params, &self.context())?;
+        if lock(&self.calls).contains_key(&id.to_string()) {
+            return Err(Wrong::new(
+                NOT_A_REQUEST,
+                "Another call with this id has no answer yet. It goes on; this one was not started.",
+            ));
+        }
+        let open = self.streams.open(id)?;
+        let server = self.clone();
+        let its_id = id.clone();
+        let started = thread::Builder::new().spawn(move || {
+            // Whatever happens in there, the stream is closed behind it.
+            let ended = catch_unwind(AssertUnwindSafe(|| {
+                events::run(&asked, &its_id, &open, &|message| {
+                    server.send(message);
+                    !server.closed.load(Ordering::SeqCst)
+                })
+            }));
+            server.streams.close(&its_id);
+            if open.ended() {
+                return;
+            }
+            server.send(&match ended {
+                Ok(Err(wrong)) => wrong_answer(its_id, wrong),
+                Ok(Ok(())) => {
+                    let mut result = server.whole(true, json!({}));
+                    result["_meta"][events::STREAM_KEY] = its_id.clone();
+                    json!({ "jsonrpc": "2.0", "id": its_id, "result": result })
+                }
+                Err(_) => wrong_answer(
+                    its_id,
+                    Wrong::new(
+                        INTERNAL,
+                        "This program made a mistake and gave up on the stream.",
+                    ),
+                ),
+            });
+        });
+        if started.is_err() {
+            self.streams.close(id);
+            return Err(Wrong::new(INTERNAL, "The stream could not start."));
+        }
+        Ok(())
+    }
+
     /// One message on one line. A host that no longer reads is gone.
     fn send(&self, message: &Value) {
         let mut line = message.to_string();
@@ -981,8 +1052,17 @@ impl Server {
     /// still works may finish what it does. Runs are processes of their own.
     fn finish(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        #[cfg(feature = "system")]
+        self.streams.end_all();
         let until = Instant::now() + LAST_ANSWERS;
-        while !lock(&self.calls).is_empty() && Instant::now() < until {
+        let under_way = || {
+            #[cfg(feature = "system")]
+            if !self.streams.none_open() {
+                return true;
+            }
+            !lock(&self.calls).is_empty()
+        };
+        while under_way() && Instant::now() < until {
             thread::sleep(Duration::from_millis(10));
         }
         // An answer that is being written is written whole.
@@ -1040,6 +1120,10 @@ fn abilities_here() -> Value {
 fn abilities_modern() -> Value {
     let mut abilities = abilities_here();
     abilities["extensions"][tasks::KEY] = json!({});
+    #[cfg(feature = "system")]
+    {
+        abilities["extensions"][events::KEY] = json!({});
+    }
     abilities
 }
 

@@ -30,6 +30,8 @@ use std::time::Duration;
 mod change;
 #[cfg(feature = "system")]
 mod system;
+#[cfg(feature = "system")]
+pub(crate) use system::{nearly_full, newer_release, percent, real_disk, rfc3339};
 
 /// Whose tool it is. Known from the tool's name, and from nothing the caller
 /// says.
@@ -1367,7 +1369,7 @@ fn source_words(source: &Value) -> String {
 
 /// A stranger's version, host or name for a question. Nothing that could be
 /// read as a sentence of ours fits through: no blank, no comma, no bracket.
-fn plain_word(text: &str, most: usize) -> String {
+pub(crate) fn plain_word(text: &str, most: usize) -> String {
     text.chars()
         .take(most)
         .map(|c| if c.is_ascii_alphanumeric() || "._+~:@/-*[]".contains(c) { c } else { '?' })
