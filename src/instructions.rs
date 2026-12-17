@@ -37,7 +37,7 @@ pub(crate) fn text(here: &str) -> String {
             "recab keeps two roots: changes of the system go into the spare one (`prepare_root`, `install` with `for` `everyone`) and are started from there (`start_root`, `restart`). Call `system` first.",
             "- `look`, always: read everything, and change this account's own software (`for` `me`).\n\
              - `prepare`, from `sudo recmcp allow prepare`: fill the spare root. The running system stays as it is, and nobody is asked each time.\n\
-             - `change`, from `sudo recmcp allow change`: also `start_root`, `undo_settings`, `service`, `firewall` and `restart`.\n\
+             - `change`, from `sudo recmcp allow change`: everything `prepare` allows, and `start_root`, `undo_settings`, `service`, `firewall` and `restart`: one command is enough for all.\n\
              Both roots share /etc and /home: going back to the other root undoes no setting and brings back no file.",
         ),
         Ok(Roots::One) => (
