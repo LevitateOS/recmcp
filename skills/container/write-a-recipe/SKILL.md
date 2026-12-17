@@ -10,7 +10,7 @@ A recipe is a Rhai file of plain declarations: where the program comes from, its
 ## Steps
 
 1. Find upstream's release for x86_64 Linux, a static musl build or a plain archive of binaries. Note the version, the download URL, its host and the published SHA-256. Without one, download the file with `run_command(command="curl -fLo /tmp/release.tgz URL")` and compute it with `run_command(command="sha256sum /tmp/release.tgz")`.
-2. Write the recipe: `write_file(path="/work/recipes/NAME.rhai", content="...")`, with the shape below. The person is asked, as for a command.
+2. Write the recipe: `write_file(path="/work/recipes/NAME.rhai", text="...")`, with the shape below. The person is asked, as for a command.
 3. Add the folder: `change_sources(action="add", folder="/work/recipes")`. The person is asked.
 4. `read_recipe(name="NAME")` shows what Recipe understood, and names a host that is missing from `network`.
 5. `install(names=["NAME"])`, then `run_status(run="...", wait_secs=30)`. Run the program with `run_command` to see that it works.
@@ -51,5 +51,5 @@ const FILES = [
 - `package` is a Rhai keyword, so the output key is quoted.
 - Every host of every `SOURCES` URL, and every redirect host, is in `network`.
 - With several sources, a path starts with the source's name: `["docs/COPYING", "share/licenses/prog/COPYING"]`.
-- A program that must be compiled needs `build(src, out)` code and a compiler. Real recipes to copy from: `read_recipe(name="ripgrep", text=true)`.
+- A program that must be compiled needs a `build` function and a compiler. Real recipes to copy from: `read_recipe(name="ripgrep", text=true)`.
 - The container has musl: take static or musl builds.

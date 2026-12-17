@@ -54,5 +54,5 @@ const FILES = [
 - `package` is a Rhai keyword, so the output key is quoted.
 - Every host of every `SOURCES` URL, and every redirect host, is in `network`.
 - With several sources, a path starts with the source's name: `["docs/COPYING", "share/licenses/prog/COPYING"]`.
-- A program that must be compiled needs `build(src, out)` code and a compiler; ask what the recipes in the system's own sources do before you write one. Real recipes to copy from: `read_recipe(name="ripgrep", text=true)`, `read_recipe(name="jq", text=true)`.
+- A program that must be compiled needs a `build` function and a compiler; ask what the recipes in the system's own sources do before you write one. Real recipes to copy from: `read_recipe(name="ripgrep", text=true)`, `read_recipe(name="jq", text=true)`.
 - A recipe that is wrong fails with the line to change. Nothing is installed by a failed run.

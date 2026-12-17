@@ -136,7 +136,9 @@ pub(crate) fn get(params: &Map<String, Value>) -> Result<Value, Wrong> {
         .iter()
         .find(|skill| Some(uri(skill).as_str()) == wanted)
         .map(|skill| json!({ "skill": entry(skill) }))
-        .ok_or_else(|| bad("There is no skill with that `uri`. `skills/list` names them.".to_string()))
+        .ok_or_else(|| {
+            bad("There is no skill with that `uri`. `skills/list` names them.".to_string())
+        })
 }
 
 /// The file of a skill that `uri` names, for `resources/read`. None where it is
@@ -173,7 +175,9 @@ pub(crate) fn prompt(params: &Map<String, Value>) -> Result<Value, Wrong> {
                 }],
             })
         })
-        .ok_or_else(|| bad("There is no prompt of that name. `prompts/list` names them.".to_string()))
+        .ok_or_else(|| {
+            bad("There is no prompt of that name. `prompts/list` names them.".to_string())
+        })
 }
 
 // ------------------------------------------------------------------- the icon
@@ -211,10 +215,9 @@ fn base64(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
-        let group = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |all, (at, byte)| all | (u32::from(*byte) << (16 - 8 * at)));
+        let group = chunk.iter().enumerate().fold(0u32, |all, (at, byte)| {
+            all | (u32::from(*byte) << (16 - 8 * at))
+        });
         for at in 0..4 {
             if at <= chunk.len() {
                 text.push(char::from(DIGITS[(group >> (18 - 6 * at) & 63) as usize]));
