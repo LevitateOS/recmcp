@@ -149,6 +149,39 @@ pub(crate) fn read(uri_asked: &str) -> Option<Value> {
     })
 }
 
+/// The `SKILL.md` of each skill as a resource, for `resources/list`.
+pub(crate) fn resources() -> Vec<Value> {
+    all()
+        .iter()
+        .map(|skill| {
+            json!({
+                "uri": uri(skill),
+                "name": skill.name,
+                "description": skill.frontmatter.get("description"),
+                "mimeType": TYPE,
+                "size": skill.text.len(),
+            })
+        })
+        .collect()
+}
+
+/// `resources/directory/read`: the direct children of a folder of a skill. A
+/// skill is one file, so its root holds that and nothing else is a folder.
+pub(crate) fn directory(params: &Map<String, Value>) -> Result<Value, Wrong> {
+    let wanted = params.get("uri").and_then(Value::as_str);
+    all()
+        .iter()
+        .find(|skill| Some(format!("skill://{}", skill.name).as_str()) == wanted)
+        .map(|skill| {
+            json!({ "resources": [{
+                "uri": uri(skill),
+                "name": "SKILL.md",
+                "mimeType": TYPE,
+            }] })
+        })
+        .ok_or_else(|| bad("There is no such folder. `skills/list` names the skills.".to_string()))
+}
+
 /// `prompts/list`: one prompt for each skill, by the skill's name. The list is
 /// the same for every host, so a host that shows skills and prompts both shows
 /// each skill twice; the standard has no way to say otherwise.

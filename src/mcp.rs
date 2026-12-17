@@ -645,7 +645,14 @@ impl Server {
         params: Map<String, Value>,
         older: &mut Option<Speaks>,
     ) -> Result<Option<Value>, Wrong> {
-        if method == "initialize" {
+        // `initialize` and `ping` are gone from 2026-07-28: a request that says
+        // it is of that version gets what any unknown method gets.
+        let says_modern = params
+            .get("_meta")
+            .and_then(|meta| meta.get(VERSION_KEY))
+            .and_then(Value::as_str)
+            == Some(MODERN);
+        if method == "initialize" && !says_modern {
             let wanted = params.get("protocolVersion").and_then(Value::as_str);
             let version = OLDER
                 .iter()
@@ -660,7 +667,7 @@ impl Server {
                 "instructions": instructions(),
             })));
         }
-        if method == "ping" {
+        if method == "ping" && !says_modern {
             return Ok(Some(json!({})));
         }
         let speaks = Speaks::of(&params, older)?;
@@ -682,17 +689,21 @@ impl Server {
                 modern,
                 json!({ "tools": TOOLS.iter().map(|tool| listed(tool, self.host_asks)).collect::<Vec<_>>() }),
             ),
-            "resources/list" => self.kept(
-                modern,
-                json!({ "resources": [{
+            "resources/list" => {
+                let mut resources = vec![json!({
                     "uri": PAGES,
                     "name": "app",
                     "title": system(),
                     "description": pages_words(),
                     "mimeType": PAGES_TYPE,
-                }] }),
-            ),
+                })];
+                resources.extend(skills::resources());
+                self.kept(modern, json!({ "resources": resources }))
+            }
             "resources/read" => self.kept(modern, self.page(&params, modern)?),
+            // There are no templates; a server that has the capability answers.
+            "resources/templates/list" => self.kept(modern, json!({ "resourceTemplates": [] })),
+            "resources/directory/read" if modern => self.kept(modern, skills::directory(&params)?),
             "skills/list" if modern => self.kept(modern, skills::list()),
             "skills/get" if modern => self.kept(modern, skills::get(&params)?),
             "prompts/list" => self.kept(modern, skills::prompts()),
@@ -769,14 +780,17 @@ impl Server {
             return Ok(file);
         }
         if params.get("uri").and_then(Value::as_str) != Some(PAGES) {
-            return Err(Wrong::new(
+            // The standard asks the error to say which resource it was.
+            let mut wrong = Wrong::new(
                 if modern {
                     BAD_PARAMETERS
                 } else {
                     NO_SUCH_RESOURCE_OLDER
                 },
                 format!("There is one resource here: `{PAGES}`, and the files of the skills, `skills/list` names them."),
-            ));
+            );
+            wrong.data = params.get("uri").map(|uri| json!({ "uri": uri }));
+            return Err(wrong);
         }
         Ok(json!({ "contents": [{
             "uri": PAGES,
@@ -1144,7 +1158,7 @@ fn abilities_here() -> Value {
 fn abilities_modern() -> Value {
     let mut abilities = abilities_here();
     abilities["extensions"][tasks::KEY] = json!({});
-    abilities["extensions"][skills::KEY] = json!({});
+    abilities["extensions"][skills::KEY] = json!({ "directoryRead": true });
     #[cfg(feature = "system")]
     {
         abilities["extensions"][events::KEY] = json!({});
