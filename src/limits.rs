@@ -14,7 +14,7 @@
 //! command with which the person can do it all the same.
 
 use crate::account;
-use crate::grant::root_alone;
+use crate::grant::{root_alone, roots, Roots};
 use crate::helper::STORE;
 use crate::ops::{self, bad_request, failed};
 use crate::run;
@@ -892,11 +892,12 @@ pub(crate) fn restart() -> Result<(), Failure> {
     Ok(())
 }
 
-/// The lock of recab and Recipe, while nobody writes to the other root, so that
-/// nobody begins to before the restart. None where there is no such lock: on a
-/// system with one root, or where neither has run since the start.
+/// The lock of recab and Recipe.
+const LOCK: &str = "/run/lock/recab.lock";
+
+/// [`LOCK`], while nobody writes to the other root. None where there is no such
+/// lock: on a system with one root, or where neither has run since the start.
 pub(crate) fn nobody_writes() -> Result<Option<File>, Failure> {
-    const LOCK: &str = "/run/lock/recab.lock";
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -910,8 +911,47 @@ pub(crate) fn nobody_writes() -> Result<Option<File>, Failure> {
             )))
         }
     };
+    hold(file).map(Some)
+}
+
+/// The same lock, made where it is not there yet: the first `recab copy` since
+/// the start would make it, and find nobody who holds it. Only for a system
+/// with two roots, and only root can.
+///
+/// Nothing is written into it: what stands there names who holds it, for the
+/// recab or Recipe that waits.
+fn nobody_begins() -> Result<File, Failure> {
+    let not = |why: &dyn Display| failed(format!("Nothing was changed: {LOCK}: {why}."));
+    let open = |new: bool| {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(new)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(LOCK)
+    };
+    let file = match open(true) {
+        // Everybody may look, whatever was asked of this process: the server
+        // asks this lock too.
+        Ok(file) => file
+            .set_permissions(fs::Permissions::from_mode(0o644))
+            .map(|()| file),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => open(false),
+        Err(error) => Err(error),
+    }
+    .map_err(|error| not(&error))?;
+    let about = file.metadata().map_err(|error| not(&error))?;
+    if !about.is_file() || about.uid() != 0 {
+        return Err(not(&"it is no ordinary file of root's"));
+    }
+    hold(file)
+}
+
+/// recab's lock, when nobody else holds it.
+fn hold(file: File) -> Result<File, Failure> {
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(file));
+        return Ok(file);
     }
     Err(refused("Nothing was changed: recab or Recipe is writing to the other root, started in a terminal or by the system. Ask again when it has ended."))
 }
@@ -960,7 +1000,11 @@ fn recipe_rests() -> Result<File, Failure> {
 /// Both locks, so that from here to the restart nobody begins to write to
 /// either root.
 pub(crate) fn all_rests() -> Result<(Option<File>, File), Failure> {
-    Ok((nobody_writes()?, recipe_rests()?))
+    let recab = match roots() {
+        Ok(Roots::One) => nobody_writes()?,
+        _ => Some(nobody_begins()?),
+    };
+    Ok((recab, recipe_rests()?))
 }
 
 /// How long the answer has to reach the person before the restart.
