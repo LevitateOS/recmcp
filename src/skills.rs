@@ -184,7 +184,9 @@ pub(crate) fn directory(params: &Map<String, Value>) -> Result<Value, Wrong> {
 
 /// `prompts/list`: one prompt for each skill, by the skill's name. The list is
 /// the same for every host, so a host that shows skills and prompts both shows
-/// each skill twice; the standard has no way to say otherwise.
+/// each skill twice: as a skill the agent loads and as a command the person
+/// types. That is two roles for one text, and the standard has no way to say
+/// "only one of them" per host.
 pub(crate) fn prompts() -> Value {
     json!({ "prompts": all().iter().map(|skill| json!({
         "name": skill.name,

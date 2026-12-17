@@ -218,6 +218,47 @@ A call that waits for a run tells the host in between how far it is
 (`notifications/progress`), when the host sent a progress token: each step of
 Recipe and recab, and the percent of a download, at most once a second.
 
+## Skills and prompts
+
+The skills are short instructions for the work an agent does here, in the Agent
+Skills format: `skills/system/` for a full system (software with Recipe, changing the
+system with recab, updating the whole system, finding out what is wrong, writing a
+recipe, reacting to events) and `skills/container/` for the container (software and
+writing a recipe). They are packed into the program (`src/skills.rs`), and a host
+that speaks the extension `io.modelcontextprotocol/skills` of 2026-07-28 gets them
+with `skills/list` and `skills/get`, and the files by `resources/read` (and
+`resources/directory/read`), with sizes and SHA-256 digests. The older versions have
+no such extension, so they only get the files as resources.
+
+The same files are prompts (`prompts/list`, `prompts/get`), one for each skill. The
+list is the same for every host, as the standard asks, so a host that shows both shows
+each skill twice: OpenCode as the skill `levitate:write-a-recipe` that the agent loads
+and as the command `/levitate:write-a-recipe` that the person types; Claude Code as
+a slash command `/mcp__levitate__write-a-recipe` beside its skill. They are two
+roles for one text (the agent picks a skill, the person picks a command), and a
+host that wants only one can leave the other out.
+Nothing an agent needs at the start stands only in a skill: that is in `instructions`.
+
+The server's `serverInfo` has the mark of the system as an icon (a data URI from
+`icons/`, about a kilobyte), in the answer to `initialize` and `server/discover` only.
+
+`scripts/check.sh` is the quick check: clippy for both builds, and
+`scripts/check-skills.py`, which asks the built program for its skills and checks that
+every tool, argument and command line a skill names exists (`recipe` and `recab`
+against their `--help`, skipped where they are not installed).
+
+## The official tests
+
+`scripts/conformance.sh [RECMCP [SPEC-VERSION...]]` runs the MCP conformance tests
+(github.com/modelcontextprotocol/conformance, version 0.2.0) for 2026-07-28 and
+2025-11-25, and the scenarios of the skills and tasks extensions. They speak HTTP, so
+`tests/conformance/bridge.py` stands between: it listens on 127.0.0.1 for as long as
+the run takes, starts recmcp with a throwaway HOME and a clean environment, and is no
+part of the product. What may fail is in `tests/conformance/expected-failures.yml`
+with the reason. Most of it is tests that call tools, prompts and resources of the
+suite's own example server. The tests for events and the pages (`ui`) do not exist in
+that version.
+
 ## Events
 
 Only with the feature `system`, and only for 2026-07-28: the extension
