@@ -74,7 +74,7 @@ impl Level {
     pub(crate) fn way_on(self) -> &'static str {
         match self {
             Level::Change => "The person can allow this account's agent to change this system, for 8 hours, in a terminal: `sudo recmcp allow change`.",
-            _ => "The person can allow this account's agent to prepare the spare root, for 8 hours, in a terminal: `sudo recmcp allow prepare`. The command sudo recmcp allow change instead also lets it start the spare root, undo settings, manage services and restart, so that one command is enough.",
+            _ => "The person can allow this account's agent to prepare the spare root, for 8 hours, in a terminal: `sudo recmcp allow prepare`. With change in place of prepare, the agent may also start the spare root, undo settings, manage services and restart: then one command is enough.",
         }
     }
 }
