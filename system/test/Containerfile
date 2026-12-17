@@ -1,0 +1,6 @@
+# Fedora with systemd as its first process and two ordinary accounts, for connect.sh.
+FROM quay.io/fedora/fedora:44
+RUN dnf -y install systemd procps-ng curl tar gzip which findutils util-linux sudo nodejs jq bash ca-certificates libstdc++ && dnf clean all
+RUN useradd -m -u 1000 alice && useradd -m -u 1001 bob
+STOPSIGNAL SIGRTMIN+3
+CMD ["/usr/sbin/init"]

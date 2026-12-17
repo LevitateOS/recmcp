@@ -133,6 +133,68 @@ operations (`src/helper.rs`), and some things it leaves to the person at every
 level (`src/limits.rs`). The design, and what a grant does not reach, is in
 [docs/full-systems.md](docs/full-systems.md).
 
+## How an agent program gets it
+
+On a full system nobody types a command for this. The person installs an agent
+program (Claude Code, Codex, OpenCode, pi or Muse), with Recipe or in the way
+its maker says, and starts it: the server is there, named after the system
+(`levitate`, `ember`, `acorn`). Nothing is run as root, no model is called, and
+the person's own servers are not touched.
+
+- **Codex** reads `/etc/codex/config.toml` for every account. The image carries
+  the server there; Codex merges it under the person's own file.
+- **Claude Code, OpenCode, pi and Muse** have no file for the whole system that
+  leaves the person's own servers alone (Claude Code's `managed-mcp.json` shuts
+  them out; OpenCode 2's cannot be switched off by the person; pi has none; Muse's
+  refuses MCP servers). So `recmcp connect` adds the server to the settings of
+  the account that runs it, through the program's own command where it has one
+  (`claude mcp add`), else by one careful change of its file (pi, Muse, whose
+  own command would start the whole program, and OpenCode): whole or not at all, nothing else in it touched, comments,
+  order and permissions kept, a link followed only to a file of the account, a
+  file it cannot read left as it is with a line that says why.
+- A user unit of systemd runs `recmcp connect --quiet` at every login and
+  whenever something changes in a folder where agent programs appear
+  (`/usr/bin`, `/usr/local/bin`, `~/.local/bin`, `~/.opencode/bin`, ...), so a
+  program installed a minute ago has it in the same session, also one that
+  Recipe did not install. It costs nothing while idle, shows nothing, and when
+  it fails (a program still being written, a broken file) the next change tries
+  again. Where the person already has an entry of that name, also a changed one,
+  it does nothing.
+
+To see it: `recmcp connect --list` (per program: not installed, connected,
+switched off by you, or what is wrong), or the program's own command
+(`claude mcp list`, `codex mcp list`, `opencode mcp list`, `pi mcp list`,
+`muse mcp list`).
+
+To switch it off for good: `recmcp connect --remove` (or only one program:
+`recmcp connect --remove claude`). It takes the entry out, and that account
+remembers, in `~/.local/state/recmcp/connect.json`, that it must not come back.
+Taking it out with the program's own command (`claude mcp remove levitate`)
+works the same: recmcp sees that its entry is gone and leaves it gone. For Codex
+the entry is the system's, so `--remove` writes `enabled = false` for it in
+`~/.codex/config.toml`, which you can also do by hand. `recmcp connect --again`
+puts it back.
+
+To add it by hand, as the account that is to have it (`levitate` is the name of
+this system's server; use `ember` or `acorn` there):
+
+```sh
+claude mcp add --scope user levitate -- recmcp
+codex mcp add levitate -- recmcp
+opencode mcp add levitate --global -- recmcp      # OpenCode 2
+pi mcp add levitate -- recmcp                     # then add "exposure": "direct" to its entry in ~/.pi/agent/mcp.json
+muse mcp add levitate --user -- recmcp
+```
+
+From another computer, over SSH, the agent program runs there and starts recmcp
+on the system through the connection. Put the command in the program's settings
+as the one to start, with `ssh` in front: `claude mcp add --scope user levitate
+-- ssh -T you@that-computer recmcp`. recmcp speaks on standard input and output
+and asks the person in the chat program, so nothing else is needed on that
+side; on the system itself `recmcp connect` is not needed for it. (This path
+was not run in the test; the connection is the program's own, as for any
+server that is started over `ssh`.)
+
 ## Runs
 
 Each change and each command is a run. `recmcp run` reads one task on standard

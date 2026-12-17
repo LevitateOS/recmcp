@@ -18,7 +18,7 @@ path = "src/main.rs"
 [features]
 # The operations for recab, releases, services, logs, disks and the network,
 # for a program on a full system. AcornOCI's build leaves them out.
-system = []
+system = ["dep:toml"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -28,3 +28,4 @@ libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+toml = { workspace = true, optional = true }

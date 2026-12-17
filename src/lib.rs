@@ -28,6 +28,8 @@ pub mod account;
 pub mod ask;
 pub mod clean;
 #[cfg(feature = "system")]
+pub mod connect;
+#[cfg(feature = "system")]
 mod events;
 #[cfg(feature = "system")]
 pub mod grant;

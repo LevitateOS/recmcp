@@ -1,0 +1,6 @@
+# This system's MCP server for Codex, for every account. Codex merges this
+# file under the person's own: their servers work as before, and
+# `enabled = false` in [mcp_servers.@SYSTEM@] of their ~/.codex/config.toml
+# switches this one off.
+[mcp_servers.@SYSTEM@]
+command = "/usr/bin/recmcp"
