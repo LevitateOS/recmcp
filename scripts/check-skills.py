@@ -12,7 +12,7 @@ what is packed in it:
     event;
   - every command line (`recipe ...`, `recab ...`, `recmcp ...`, with or
     without sudo) names a subcommand and options that the program's --help has.
-    recipe and recab come from $RECIPE_BIN and $RECAB_BIN or the path; where
+    recipe, recab and recupdate come from $RECIPE_BIN, $RECAB_BIN and $RECUPDATE_BIN or the path; where
     they are not there their lines are skipped, and the output says so.
 """
 import hashlib
@@ -51,9 +51,27 @@ def ask(binary, home, methods):
     return [answers[i] for i in range(len(methods))]
 
 
-def frontmatter(text):
+def frontmatter(text, folder="-"):
+    """The frontmatter as src/skills.rs reads it (`key: value` lines), refused
+    where YAML would read it differently: a value with ": " or " #" in it, or
+    one that begins with a character YAML gives a meaning."""
+    if not text.startswith("---\n") or "\n---\n" not in text[4:]:
+        bad(folder, "the file does not begin with a frontmatter between two lines of ---")
+        return {}
     head, _, _ = text[4:].partition("\n---\n")
-    return dict(line.split(": ", 1) for line in head.splitlines() if ": " in line)
+    fields = {}
+    for line in head.splitlines():
+        found = re.fullmatch(r"([A-Za-z][A-Za-z0-9_-]*): (\S.*)", line)
+        if not found:
+            bad(folder, f"frontmatter line `{line}` is not `key: value`")
+            continue
+        key, value = found.groups()
+        if ": " in value or " #" in value or value.endswith(":"):
+            bad(folder, f"frontmatter `{key}` has `: ` or ` #` in it, which YAML reads as more than text")
+        if value[0] in "-?:,[]{}#&*!|>'\"%@`":
+            bad(folder, f"frontmatter `{key}` begins with a character YAML gives a meaning")
+        fields[key] = value
+    return fields
 
 
 def spans(text):
@@ -114,7 +132,7 @@ def check_command(skill, line, programs):
     words = line.split()
     if words and words[0] == "sudo":
         words = words[1:]
-    if not words or words[0] not in ("recipe", "recab", "recmcp"):
+    if not words or words[0] not in ("recipe", "recab", "recupdate", "recmcp"):
         return
     program = programs.get(words[0])
     if program is None:
@@ -178,7 +196,7 @@ def main():
     if os.path.exists(source):
         words |= set(re.findall(r'"([a-z]+(?:_[a-z]+)+)"', open(source).read()))
     programs = {"recmcp": binary}
-    for name in ("recipe", "recab"):
+    for name in ("recipe", "recab", "recupdate"):
         found = os.environ.get(name.upper() + "_BIN") or shutil.which(name)
         if found:
             programs[name] = found
@@ -194,7 +212,7 @@ def main():
         (manifest,) = skill["resources"]
         if manifest["size"] != len(data) or manifest["digest"] != "sha256:" + hashlib.sha256(data).hexdigest():
             bad(folder, "size or digest of the manifest is not that of the file")
-        head = frontmatter(text)
+        head = frontmatter(text, folder)
         if head != skill["frontmatter"]:
             bad(folder, "frontmatter of the entry is not that of the file")
         if head.get("name") != folder:
@@ -227,7 +245,7 @@ def main():
                         if wanted and text_value is not None and text_value not in wanted:
                             bad(folder, f"`{span}`: `{key}` is one of {wanted}, not `{text_value}`")
                 continue
-            if kind == "line" or re.match(r"(sudo )?(recipe|recab|recmcp) ", span):
+            if kind == "line" or re.match(r"(sudo )?(recipe|recab|recupdate|recmcp) ", span):
                 check_command(folder, span, programs)
             if kind == "span":
                 for word in re.findall(r"\b[a-z]+_[a-z_]+\b", span):

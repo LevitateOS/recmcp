@@ -7,6 +7,9 @@
 # still held to the standard.
 
 server:
+  # Through these entries the official tests cover almost nothing of the tasks
+  # extension (27 of the 67 entries are its checks, and its scenarios never ran on a real task): a green run is no proof for it.
+  #
   # 1. The test calls a tool, prompt or resource that only the conformance
   # suite's example server has (`test_simple_text`, `test_image_content`,
   # `test_simple_prompt`, `test://static-text`, `failing_job`, ...). recmcp's

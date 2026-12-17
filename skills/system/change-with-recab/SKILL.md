@@ -12,7 +12,7 @@ recab keeps two roots, A and B. The running root is read-only. The other, the sp
 1. Read first: `system()`. Its first lines say your level and until when. The steps below need `prepare` for 1 to 3 and `change` for 4 to 6; the person gives them with `sudo recmcp allow prepare` or `sudo recmcp allow change`.
 2. Copy: `prepare_root(what="copy")` makes the spare root a copy of the running one. It returns a run: follow it with `run_status(run="...", wait_secs=30)`.
 3. Change the spare root:
-   - software: `install(names=["htop"], for="everyone")`, `update(for="everyone")` or `remove(names=["htop"], for="everyone")`;
+   - software: `install(names=["micro"], for="everyone")`, `update(for="everyone")` or `remove(names=["micro"], for="everyone")`;
    - a whole new release: see `update-the-system`.
 4. Start it once: `start_root(what="next")`, then `restart()`. The person is asked for both and told who is signed in.
 5. Check after the start: `system()` first lists what needs attention. `logs(time="boot", importance=3)` shows errors since the start. A root that starts well becomes the default by itself once startup finished with nothing new failing. `start_root(what="keep")` makes the running root the default at once.

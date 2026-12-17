@@ -25,4 +25,4 @@ A release replaces the whole system, not one program. It goes into the spare roo
 ## Facts
 
 - An update brings settings along: `recab settings restore` brings back the `/etc` that was saved before an update. `sudo recab status` names the saved ones. It is for the person: it changes files that decide who gets in.
-- With one root there is nothing to go back to, so a release is installed by the person.
+- With one root there is no spare root to go back to, so `prepare_root` is not for it. The person installs the release into the running system in a terminal: `recupdate check` asks the update channel, `sudo recupdate apply` installs it.

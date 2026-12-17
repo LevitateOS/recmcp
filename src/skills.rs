@@ -10,8 +10,8 @@
 //! `skills/list` and `skills/get` answered. The files themselves are ordinary
 //! resources: `resources/read` gives them in every version, so a host that
 //! knows nothing of the extension can still read a skill it was pointed to.
-//! `resources/list` names only the pages, and the prompts are the same in every
-//! version: neither depends on who asks.
+//! `resources/list` names the pages and the skills' files, and the prompts are the
+//! same in every version: neither depends on who asks.
 
 use crate::mcp::Wrong;
 use serde_json::{json, Map, Value};

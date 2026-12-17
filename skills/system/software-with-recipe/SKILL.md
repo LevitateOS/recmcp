@@ -23,7 +23,7 @@ No recipe for the program? Use the skill `write-a-recipe`.
 
 ## For everyone (`for` is `everyone`)
 
-- `install(names=["htop"], for="everyone")`, `update(for="everyone")` and `remove(names=["htop"], for="everyone")` change the system's own software, one program per call for install and remove. Only recipes from the system's own sources are taken.
+- `install(names=["micro"], for="everyone")`, `update(for="everyone")` and `remove(names=["micro"], for="everyone")` change the system's own software, one program per call for install and remove. Only recipes from the system's own sources are taken.
 - With two roots the change goes into the spare root. It needs the level `prepare`, nobody is asked, and nothing is active until the computer starts into that root: see `change-with-recab`.
 - With one root the change goes into the running system at once. It needs the level `change`, and the person is asked.
 - `system` says which level you have. A refusal names the command the person can run: `sudo recmcp allow prepare` or `sudo recmcp allow change`.

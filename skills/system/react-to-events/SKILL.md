@@ -1,6 +1,6 @@
 ---
 name: react-to-events
-description: Have the agent react by itself when something happens on this computer: a service fails, a root falls back, a new release is ready, a disk is nearly full. Use when the person wants to be told, or wants the agent to look into it, without asking each time.
+description: Have the agent react by itself when something happens on this computer, such as a failed service, a root that fell back, a new release or a nearly full disk. Use when the person wants to be told, or wants the agent to look into it, without asking each time.
 ---
 
 # React to an event
@@ -35,6 +35,6 @@ tools.automation.create({
 
 ## Facts
 
-- An event the system still holds is not sent again and again. A service that keeps failing is told once, and a nearly full disk once until it fell below 88%.
+- Each event is sent once, not repeated while the problem lasts. A service that keeps failing is told once, and again only after it ran for a minute or ended well. A nearly full disk is told once, and again only after it was below 88% and passed 90% again.
 - An agent that was away gets what it missed when it comes back, where the system log gives a position to continue from.
 - Other agent programs that speak the events extension of MCP can subscribe the same way: `events/list` names what is offered.
