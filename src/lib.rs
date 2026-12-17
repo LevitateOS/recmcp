@@ -29,6 +29,8 @@ pub mod grant;
 #[cfg(feature = "system")]
 pub mod helper;
 #[cfg(feature = "system")]
+mod instructions;
+#[cfg(feature = "system")]
 mod limits;
 pub mod mcp;
 pub mod ops;
