@@ -850,7 +850,7 @@ pub(crate) fn utc(seconds: u64) -> String {
     let mut text = [0u8; 32];
     let length = unsafe {
         let mut parts: libc::tm = std::mem::zeroed();
-        libc::gmtime_r(&(seconds as libc::time_t), &mut parts);
+        libc::gmtime_r(&(seconds as _), &mut parts);
         libc::strftime(
             text.as_mut_ptr().cast(),
             text.len(),
