@@ -1,0 +1,31 @@
+---
+name: change-with-recab
+description: Change the system on a computer with two roots the safe way. Copy the running root to the spare one, change the spare one, start it, check it, and go back if it is wrong. Use for any change to the system itself.
+---
+
+# Change the system with recab
+
+recab keeps two roots, A and B. The running root is read-only. The other, the spare, is where changes go. The running system stays as it is until the person starts into the spare root. `system(part="roots")` says which is which.
+
+## Steps
+
+1. Read first: `system()`. Its first lines say your level and until when. The steps below need `prepare` for 1 to 3 and `change` for 4 to 6; the person gives them with `sudo recmcp allow prepare` or `sudo recmcp allow change`.
+2. Copy: `prepare_root(what="copy")` makes the spare root a copy of the running one. It returns a run: follow it with `run_status(run="...", wait_secs=30)`.
+3. Change the spare root:
+   - software: `install(names=["htop"], for="everyone")`, `update(for="everyone")` or `remove(names=["htop"], for="everyone")`;
+   - a whole new release: see `update-the-system`.
+4. Start it once: `start_root(what="next")`, then `restart()`. The person is asked for both and told who is signed in.
+5. Check after the start: `system()` first lists what needs attention. `logs(time="boot", importance=3)` shows errors since the start. A root that starts well becomes the default by itself once startup finished with nothing new failing. `start_root(what="keep")` makes the running root the default at once.
+6. Go back: from the new root, `start_root(what="next")` and `restart()` start the other root, the old system. Before the restart, `start_root(what="cancel")` takes the choice back.
+
+## When the start goes badly
+
+The one after it goes back to the old root by itself. `system` then lists `root_fell_back` among what needs attention. See `update-the-system`.
+
+## Facts
+
+- Both roots share `/etc` and `/home`. Going back undoes no setting and brings back no file. `undo_settings(path="/etc/chrony.conf")` sets one file back to what the system ships, at the next start. The changed file is moved aside, not deleted.
+- Software installed in the spare root may bring accounts and first-time files of its own into `/etc` and `/var`. They stay when the root is copied again.
+- `prepare_root(what="copy", discard=true)` throws away what somebody changed in the spare root by hand. The person is asked.
+- `recab status` shows the roots from a shell; `recab compare` says how alike they are.
+- With one root there is no spare: `install` with `for` `everyone` changes the running system, after the person says yes.

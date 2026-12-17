@@ -15,6 +15,7 @@
 //! | [`mcp`] | the protocol, and [`mcp::serve`] |
 //! | `tasks` | a run as a task of the protocol |
 //! | `progress` | how far the run is that a call waits for |
+//! | `skills` | the skills of `skills/`, the prompts made from them, and the icon |
 //! | `events` | with the feature `system`: what a host is told without asking |
 //! | [`web`] | the files of the pages |
 //! | [`clean`] | strangers' text |
@@ -43,6 +44,7 @@ pub mod mcp;
 pub mod ops;
 mod progress;
 pub mod run;
+mod skills;
 mod tasks;
 pub mod tools;
 pub mod web;

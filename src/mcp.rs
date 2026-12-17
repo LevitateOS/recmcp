@@ -16,6 +16,7 @@ use crate::ask::{self, Answers, Stop};
 #[cfg(feature = "system")]
 use crate::events::{self, Streams};
 use crate::progress::Progress;
+use crate::skills;
 use crate::tasks::{self, Begun};
 use crate::tools::{self, Reply, Side, Tool, TOOLS};
 use crate::wire::{Failure, FailureKind};
@@ -69,7 +70,7 @@ const KEEP_MILLIS: u64 = 60 * 60 * 1000;
 const NOT_JSON: i64 = -32700;
 const NOT_A_REQUEST: i64 = -32600;
 const NO_SUCH_METHOD: i64 = -32601;
-const BAD_PARAMETERS: i64 = -32602;
+pub(crate) const BAD_PARAMETERS: i64 = -32602;
 const INTERNAL: i64 = -32603;
 const NO_SUCH_RESOURCE_OLDER: i64 = -32002;
 const NEEDS_ABILITY: i64 = -32021;
@@ -655,7 +656,7 @@ impl Server {
             return Ok(Some(json!({
                 "protocolVersion": version,
                 "capabilities": abilities_here(),
-                "serverInfo": self.who(),
+                "serverInfo": self.who(true),
                 "instructions": instructions(),
             })));
         }
@@ -665,14 +666,18 @@ impl Server {
         let speaks = Speaks::of(&params, older)?;
         let modern = speaks.modern;
         let result = match method {
-            "server/discover" => self.kept(
-                modern,
-                json!({
-                    "supportedVersions": versions(),
-                    "capabilities": abilities_modern(),
-                    "instructions": instructions(),
-                }),
-            ),
+            "server/discover" => {
+                let mut result = self.kept(
+                    modern,
+                    json!({
+                        "supportedVersions": versions(),
+                        "capabilities": abilities_modern(),
+                        "instructions": instructions(),
+                    }),
+                );
+                result["_meta"][SERVER_KEY] = self.who(true);
+                result
+            }
             "tools/list" => self.kept(
                 modern,
                 json!({ "tools": TOOLS.iter().map(|tool| listed(tool, self.host_asks)).collect::<Vec<_>>() }),
@@ -688,6 +693,10 @@ impl Server {
                 }] }),
             ),
             "resources/read" => self.kept(modern, self.page(&params, modern)?),
+            "skills/list" if modern => self.kept(modern, skills::list()),
+            "skills/get" if modern => self.kept(modern, skills::get(&params)?),
+            "prompts/list" => self.kept(modern, skills::prompts()),
+            "prompts/get" => self.kept(modern, skills::prompt(&params)?),
             "tools/call" => {
                 self.call(id, params, speaks)?;
                 return Ok(None);
@@ -731,20 +740,34 @@ impl Server {
             if result.get("resultType").is_none() {
                 result["resultType"] = json!("complete");
             }
-            result["_meta"] = json!({ SERVER_KEY: self.who() });
+            result["_meta"] = json!({ SERVER_KEY: self.who(false) });
         }
         result
     }
 
-    fn who(&self) -> Value {
-        json!({
+    /// The server as it names itself. The icon is a kilobyte, so it is sent
+    /// where the host first learns of the server and not with every answer.
+    fn who(&self, icon: bool) -> Value {
+        let mut who = json!({
             "name": self.surface.program,
             "title": system(),
             "version": self.surface.version,
-        })
+        });
+        let icons = skills::icons(cfg!(feature = "system"));
+        if icon && icons.as_array().is_some_and(|icons| !icons.is_empty()) {
+            who["icons"] = icons;
+        }
+        who
     }
 
     fn page(&self, params: &Map<String, Value>, modern: bool) -> Result<Value, Wrong> {
+        if let Some(file) = params
+            .get("uri")
+            .and_then(Value::as_str)
+            .and_then(skills::read)
+        {
+            return Ok(file);
+        }
         if params.get("uri").and_then(Value::as_str) != Some(PAGES) {
             return Err(Wrong::new(
                 if modern {
@@ -752,7 +775,7 @@ impl Server {
                 } else {
                     NO_SUCH_RESOURCE_OLDER
                 },
-                format!("There is one resource here: `{PAGES}`."),
+                format!("There is one resource here: `{PAGES}`, and the files of the skills, `skills/list` names them."),
             ));
         }
         Ok(json!({ "contents": [{
@@ -1112,6 +1135,7 @@ fn abilities_here() -> Value {
     json!({
         "tools": {},
         "resources": {},
+        "prompts": {},
         "extensions": { PAGES_KEY: { "mimeTypes": [PAGES_TYPE] } },
     })
 }
@@ -1120,6 +1144,7 @@ fn abilities_here() -> Value {
 fn abilities_modern() -> Value {
     let mut abilities = abilities_here();
     abilities["extensions"][tasks::KEY] = json!({});
+    abilities["extensions"][skills::KEY] = json!({});
     #[cfg(feature = "system")]
     {
         abilities["extensions"][events::KEY] = json!({});

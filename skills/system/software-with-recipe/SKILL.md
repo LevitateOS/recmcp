@@ -1,0 +1,38 @@
+---
+name: software-with-recipe
+description: Install, update and remove software on this computer with Recipe, for one account or for everyone. Use when the person wants a program, or an update or removal of one.
+---
+
+# Software with Recipe
+
+Recipe is this system's package manager. Use these tools and not dnf, apt, flatpak or curl scripts.
+
+## Find it
+
+1. `find_recipes(words="ripgrep")` lists what can be installed, 20 at a time. `all` also lists what cannot, with the reason. `find_recipes(for="everyone")` searches the system's own recipes.
+2. `read_recipe(name="ripgrep")` says what it adds, the hosts it reaches, its download size and what it keeps. `text` adds the recipe's own text.
+
+No recipe for the program? Use the skill `write-a-recipe`.
+
+## For this account (`for` is `me`, the default)
+
+- `install(names=["ripgrep"])`, `update(names=["ripgrep"])` and `remove(names=["ripgrep"])` change only this account. Up to ten names per call.
+- The tool asks the person once, with the whole list. Do not ask them first. After a no, do not try again unless they bring it up.
+- `update()` without names updates every program whose update asks for nothing new, and names the ones that ask for more.
+- `installed()` lists what is installed and which programs have an update. `installed(upstream=true)` also asks the programs' upstreams, which takes longer.
+
+## For everyone (`for` is `everyone`)
+
+- `install(names=["htop"], for="everyone")`, `update(for="everyone")` and `remove(names=["htop"], for="everyone")` change the system's own software, one program per call for install and remove. Only recipes from the system's own sources are taken.
+- With two roots the change goes into the spare root. It needs the level `prepare`, nobody is asked, and nothing is active until the computer starts into that root: see `change-with-recab`.
+- With one root the change goes into the running system at once. It needs the level `change`, and the person is asked.
+- `system` says which level you have. A refusal names the command the person can run: `sudo recmcp allow prepare` or `sudo recmcp allow change`.
+
+## Follow the work
+
+Each change returns a run at once. `run_status(run="...", wait_secs=30)` waits for news and gives the end. `run_status()` lists the newest runs. `stop_run(run="...")` stops one. A run goes on after the connection ends, so look at `run_status` before you repeat a call that got no answer.
+
+## Facts
+
+- Software that came another way is not updated or removed by Recipe.
+- `clean_up(what="downloads")` deletes downloads that are kept.
