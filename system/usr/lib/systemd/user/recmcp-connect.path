@@ -6,6 +6,13 @@ ConditionUser=!root
 # The folders where agent programs put themselves: Recipe and packages, and
 # each maker's own installer. A folder that is not there yet is watched
 # through the one above it.
+# Recipe's profile is a link that every change replaces in one step, so the
+# folder that holds the link is watched (also when it is made by the first
+# install, which was tried): the account's own store, the
+# computer's, the system's.
+PathChanged=%h/.local/share/recipe
+PathChanged=/var/lib/recipe
+PathChanged=/usr/lib/recipe
 PathChanged=/usr/bin
 PathChanged=/usr/local/bin
 PathChanged=%h/.local/bin

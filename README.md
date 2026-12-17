@@ -154,7 +154,8 @@ the person's own servers are not touched.
   file it cannot read left as it is with a line that says why.
 - A user unit of systemd runs `recmcp connect --quiet` at every login and
   whenever something changes in a folder where agent programs appear
-  (`/usr/bin`, `/usr/local/bin`, `~/.local/bin`, `~/.opencode/bin`, ...), so a
+  (Recipe's `profile` folders first: `~/.local/share/recipe`, `/var/lib/recipe`,
+  `/usr/lib/recipe`; then `/usr/bin`, `/usr/local/bin`, `~/.local/bin`, `~/.opencode/bin`, ...), so a
   program installed a minute ago has it in the same session, also one that
   Recipe did not install. It costs nothing while idle, shows nothing, and when
   it fails (a program still being written, a broken file) the next change tries
@@ -170,7 +171,9 @@ To switch it off for good: `recmcp connect --remove` (or only one program:
 `recmcp connect --remove claude`). It takes the entry out, and that account
 remembers, in `~/.local/state/recmcp/connect.json`, that it must not come back.
 Taking it out with the program's own command (`claude mcp remove levitate`)
-works the same: recmcp sees that its entry is gone and leaves it gone. For Codex
+works the same: recmcp sees that its entry is gone from a settings file that is
+still there and leaves it gone. When the whole settings file is gone (a fresh
+start), nothing was taken out on purpose, and it connects again. For Codex
 the entry is the system's, so `--remove` writes `enabled = false` for it in
 `~/.codex/config.toml`, which you can also do by hand. `recmcp connect --again`
 puts it back.

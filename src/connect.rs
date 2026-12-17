@@ -101,7 +101,10 @@ impl Agent {
 
 /// What a program's settings say about this server.
 enum Entry {
+    /// The settings are there and have no entry.
     Absent,
+    /// There is no settings file at all (a fresh start): nothing was taken out.
+    NoFile,
     There {
         /// The person's own setting turns it off.
         off: bool,
@@ -135,29 +138,47 @@ pub fn main(asked: Asked) -> anyhow::Result<()> {
     let _lock = lock()?;
     let mut state = State::read()?;
 
+    // A change that comes while this runs may not start it again (systemd
+    // does not queue it): look at the folders before and after, and go over
+    // the programs once more when they changed.
+    let passes = if asked.list || asked.remove { 1 } else { 5 };
     let mut failed = false;
-    for agent in chosen {
-        let line = if asked.list {
-            list_one(&context, &state, agent)
-        } else if asked.remove {
-            remove_one(&context, &mut state, agent)
-        } else {
-            if asked.again {
-                state.removed.retain(|id| id != agent.id());
-            }
-            connect_one(&context, &mut state, agent)
-        };
-        match line {
-            Line::Quiet(text) => {
-                if !asked.quiet {
-                    println!("{}: {text}", agent.id());
+    let mut told: Vec<String> = Vec::new();
+    let mut quiet_lines: Vec<String> = Vec::new();
+    for _ in 0..passes {
+        let before = fingerprint(&context);
+        quiet_lines.clear();
+        for &agent in &chosen {
+            let line = if asked.list {
+                list_one(&context, &state, agent)
+            } else if asked.remove {
+                remove_one(&context, &mut state, agent)
+            } else {
+                if asked.again {
+                    state.removed.retain(|id| id != agent.id());
+                }
+                connect_one(&context, &mut state, agent)
+            };
+            match line {
+                Line::Quiet(text) => quiet_lines.push(format!("{}: {text}", agent.id())),
+                Line::Said(text) => println!("{}: {text}", agent.id()),
+                Line::Wrong(text) => {
+                    failed = true;
+                    let line = format!("{}: {text}", agent.id());
+                    if !told.contains(&line) {
+                        eprintln!("{line}");
+                        told.push(line);
+                    }
                 }
             }
-            Line::Said(text) => println!("{}: {text}", agent.id()),
-            Line::Wrong(text) => {
-                failed = true;
-                eprintln!("{}: {text}", agent.id());
-            }
+        }
+        if fingerprint(&context) == before {
+            break;
+        }
+    }
+    if !asked.quiet {
+        for line in &quiet_lines {
+            println!("{line}");
         }
     }
     if !asked.list {
@@ -167,6 +188,32 @@ pub fn main(asked: Asked) -> anyhow::Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// The folders where programs appear, as they are now: their change times and
+/// where the links in them lead.
+fn fingerprint(
+    context: &Account,
+) -> Vec<(PathBuf, Option<std::time::SystemTime>, Option<PathBuf>)> {
+    let mut paths = search_dirs(&context.home);
+    // The folders that hold Recipe's `profile` link, which each change replaces.
+    for dir in paths.clone() {
+        if let Some(root) = dir.parent().and_then(Path::parent) {
+            if root.ends_with("recipe") {
+                paths.push(root.to_path_buf());
+            }
+        }
+    }
+    paths
+        .into_iter()
+        .map(|path| {
+            let time = std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .ok();
+            let target = std::fs::canonicalize(&path).ok();
+            (path, time, target)
+        })
+        .collect()
 }
 
 /// What a pass says about one program.
@@ -379,15 +426,19 @@ fn connect_one(context: &Account, state: &mut State, agent: Agent) -> Line {
                 "connected".into()
             })
         }
-        Ok(Entry::Absent) => {
+        Ok(entry @ (Entry::Absent | Entry::NoFile)) => {
             if state.removed.iter().any(|id| id == agent.id()) {
                 return Line::Quiet(format!(
                     "you took it out, so it stays out (`recmcp connect --again {}` puts it back)",
                     agent.id()
                 ));
             }
+            if matches!(entry, Entry::NoFile) {
+                // The whole file is gone, a fresh start: nothing was taken out.
+                state.connected.retain(|id| id != agent.id());
+            }
             if state.connected.iter().any(|id| id == agent.id()) {
-                // It was here and is gone: the person took it out.
+                // It was here and is gone from a file that is still there: the person took it out.
                 state.mark_removed(agent);
                 return Line::Quiet("you took it out, so it stays out".into());
             }
@@ -412,7 +463,7 @@ fn remove_one(context: &Account, state: &mut State, agent: Agent) -> Line {
         Err(why) => Line::Wrong(format!("left alone: {why}")),
         Ok(entry) => {
             let result = match entry {
-                Entry::Absent => Ok(()),
+                Entry::Absent | Entry::NoFile => Ok(()),
                 Entry::There { by_system, .. } => take_out(context, agent, &binary, by_system),
             };
             match result {
@@ -439,7 +490,7 @@ fn list_one(context: &Account, state: &State, agent: Agent) -> Line {
             format!("connected, by the system's own file ({CODEX_SYSTEM_FILE})")
         }
         Ok(Entry::There { .. }) => "connected".to_string(),
-        Ok(Entry::Absent) => {
+        Ok(Entry::Absent | Entry::NoFile) => {
             if state.removed.iter().any(|id| id == agent.id()) {
                 "switched off by you (`recmcp connect --again` puts it back)".to_string()
             } else if state.connected.iter().any(|id| id == agent.id()) {
@@ -457,9 +508,31 @@ fn list_one(context: &Account, state: &State, agent: Agent) -> Line {
 /// Where agent programs put themselves, beside `PATH`: a unit of systemd has
 /// the short one only.
 fn find_program(context: &Account, agent: Agent) -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect())
-        .unwrap_or_default();
+    search_dirs(&context.home)
+        .into_iter()
+        .map(|dir| dir.join(agent.binary()))
+        .find(|path| {
+            std::fs::metadata(path)
+                .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        })
+}
+
+/// The folders to look in, and the `PATH` the programs started here get:
+/// Recipe's, in the order the login profile puts them (the account's own, the
+/// computer's, the system's; see Recipe's data/profile.sh), then the makers'
+/// own, then the ones in `PATH`, then the system's. A unit of systemd has the
+/// short `PATH` only, and a launcher that Recipe installed needs the rest.
+fn search_dirs(home: &Path) -> Vec<PathBuf> {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"));
+    let mut dirs = vec![
+        data.join("recipe/profile/bin"),
+        PathBuf::from("/var/lib/recipe/profile/bin"),
+        PathBuf::from("/usr/lib/recipe/profile/bin"),
+    ];
     for extra in [
         ".local/bin",
         ".opencode/bin",
@@ -468,19 +541,21 @@ fn find_program(context: &Account, agent: Agent) -> Option<PathBuf> {
         ".npm-global/bin",
         ".pi/bin",
     ] {
-        dirs.push(context.home.join(extra));
+        dirs.push(home.join(extra));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
     }
     for extra in ["/usr/local/bin", "/usr/bin", "/bin"] {
         dirs.push(PathBuf::from(extra));
     }
-    dirs.into_iter()
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(agent.binary()))
-        .find(|path| {
-            std::fs::metadata(path)
-                .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false)
-        })
+    let mut seen = Vec::new();
+    dirs.retain(|dir| {
+        let new = dir.is_absolute() && !seen.contains(dir);
+        seen.push(dir.clone());
+        new
+    });
+    dirs
 }
 
 // ------------------------------------------------------------ the settings
@@ -570,7 +645,7 @@ fn read(context: &Account, agent: Agent, _binary: &Path) -> Result<Entry, String
     match agent {
         Agent::Claude => {
             let Some(document) = json_document(&claude_file(context))? else {
-                return Ok(Entry::Absent);
+                return Ok(Entry::NoFile);
             };
             if document.get(&["mcpServers", name]).is_none() {
                 return Ok(Entry::Absent);
@@ -629,6 +704,7 @@ fn read(context: &Account, agent: Agent, _binary: &Path) -> Result<Entry, String
                     .and_then(toml::Value::as_bool)
             };
             match (ours, system) {
+                (None, None) if user.is_none() => Ok(Entry::NoFile),
                 (None, None) => Ok(Entry::Absent),
                 (None, Some(system)) => Ok(Entry::There {
                     off: enabled(&Some(system)) == Some(false),
@@ -646,11 +722,14 @@ fn read(context: &Account, agent: Agent, _binary: &Path) -> Result<Entry, String
         }
         Agent::Opencode => {
             let dir = config_home(context).join("opencode");
-            let mut entry = Entry::Absent;
+            let mut entry = Entry::NoFile;
             for file in ["opencode.jsonc", "opencode.json"] {
                 let Some(document) = json_document(&dir.join(file))? else {
                     continue;
                 };
+                if matches!(entry, Entry::NoFile) {
+                    entry = Entry::Absent;
+                }
                 for path in [&["mcp", name][..], &["mcp", "servers", name][..]] {
                     // `mcp.servers` is the table of the new shape, not a server of that name.
                     if path.len() == 2 && name == "servers" {
@@ -675,7 +754,7 @@ fn read(context: &Account, agent: Agent, _binary: &Path) -> Result<Entry, String
                 muse_file(context)
             };
             let Some(document) = json_document(&file)? else {
-                return Ok(Entry::Absent);
+                return Ok(Entry::NoFile);
             };
             let path = ["mcpServers", name];
             if document.get(&path).is_none() {
@@ -895,8 +974,11 @@ fn run_program(binary: &Path, args: &[&str]) -> Result<(), String> {
 }
 
 fn capture(binary: &Path, args: &[&str]) -> Result<String, String> {
+    let home = home().map_err(|error| error.to_string())?;
+    let path = std::env::join_paths(search_dirs(&home)).map_err(|error| error.to_string())?;
     let mut child = Command::new(binary)
         .args(args)
+        .env("PATH", path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

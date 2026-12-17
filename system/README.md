@@ -11,7 +11,7 @@ usual ones (files 0644, no one needs to write them).
 | `usr/lib/systemd/user/default.target.wants/recmcp-connect.service` and `.path` | `/usr/lib/systemd/user/default.target.wants/` | the two symbolic links that enable both for every account (or `systemctl --global enable recmcp-connect.path recmcp-connect.service`) |
 | `etc/codex/config.toml.in` | `/etc/codex/config.toml` | replace `@SYSTEM@` by `levitate`, `ember` or `acorn` |
 | `etc/profile.d/recmcp-connect.sh` | `/etc/profile.d/recmcp-connect.sh` | only where there are no user units (AcornOS) |
-| `test/connect.sh`, `test/Containerfile` | not in the image | the proof, see below |
+| `test/connect.sh`, `test/connect-recipe.sh`, `test/Containerfile` | not in the image | the proofs, see below |
 
 `/usr/bin/recmcp` (built with `--features system`) and `sleep` in `/usr/bin`
 are the other things the units need. The server's name in the people's settings
@@ -44,3 +44,16 @@ checks each program's own list command, own servers beside ours, switched off
 and removed staying so, and a broken file left alone. It needs Podman and the
 network, a recmcp built with `--features system`, and takes about 4 minutes with
 the downloads kept (`DL=folder`), 6 without; `KEEP=1` leaves the container.
+
+`test/connect-recipe.sh` does the same with the real Recipe: `RECIPE=... RECIPES=...
+test/connect-recipe.sh` installs claude-code, codex and opencode with `recipe
+install` as `alice` after login (and claude-code into `/var/lib/recipe` for
+everyone), and times the entry from the end of `recipe install`. Recipe cannot
+run as root in a rootless container, so the store for everyone is `/var/lib/recipe`
+made over to alice. It takes about 15 minutes, nearly all Recipe's downloads.
+
+Recipe's `profile` is a link that each change replaces in one step, so the path
+unit watches the folder that holds it (`~/.local/share/recipe`, `/var/lib/recipe`,
+`/usr/lib/recipe`), and `connect` goes over the programs again when those
+folders changed while it ran, because systemd does not start a unit again for a
+change that comes while it runs. There is no fixed wait.

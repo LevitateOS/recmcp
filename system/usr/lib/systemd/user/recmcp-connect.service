@@ -5,8 +5,6 @@ ConditionUser=!root
 
 [Service]
 Type=oneshot
-# Wait a moment: an installer is often still writing when its folder changes.
-ExecStartPre=/usr/bin/sleep 3
 ExecStart=/usr/bin/recmcp connect --quiet
 # `connect` ends with 1 when a settings file is wrong and was left alone.
 SuccessExitStatus=1
