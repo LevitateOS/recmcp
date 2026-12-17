@@ -135,7 +135,8 @@ pub fn main(asked: Asked) -> anyhow::Result<()> {
     };
 
     // One run at a time for the account: the unit and a login may meet.
-    let _lock = lock()?;
+    // Reading changes nothing, and waits for nobody.
+    let _lock = if asked.list { None } else { Some(lock()?) };
     let mut state = State::read()?;
 
     // A change that comes while this runs may not start it again (systemd
@@ -172,9 +173,19 @@ pub fn main(asked: Asked) -> anyhow::Result<()> {
                 }
             }
         }
-        if fingerprint(&context) == before {
-            break;
+        if fingerprint(&context) != before {
+            continue;
         }
+        // A burst of changes (2,000 files written to /usr/bin) starts this
+        // once and not once each: wait a moment after the work, not before it,
+        // and go over the programs again when something came meanwhile.
+        if !asked.list && !asked.remove {
+            std::thread::sleep(Duration::from_millis(300));
+            if fingerprint(&context) != before {
+                continue;
+            }
+        }
+        break;
     }
     if !asked.quiet {
         for line in &quiet_lines {

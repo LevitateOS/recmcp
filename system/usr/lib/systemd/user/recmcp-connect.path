@@ -1,8 +1,11 @@
 [Unit]
 Description=Connect this system's MCP server when an agent program appears
 ConditionUser=!root
+StartLimitIntervalSec=0
 
 [Path]
+# Neither the path unit nor its triggers are limited; the service gathers a burst itself.
+TriggerLimitIntervalSec=0
 # The folders where agent programs put themselves: Recipe and packages, and
 # each maker's own installer. A folder that is not there yet is watched
 # through the one above it.

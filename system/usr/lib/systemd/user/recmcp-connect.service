@@ -2,6 +2,10 @@
 Description=Connect this system's MCP server to the agent programs of this account
 Documentation=https://github.com/LevitateOS/recmcp
 ConditionUser=!root
+# The default allows 5 starts in 10 seconds, and this ends in milliseconds: a
+# burst of changes (Recipe installing several packages) would fail the path
+# unit, which then watches nothing until the next login.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot

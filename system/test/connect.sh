@@ -65,6 +65,21 @@ check "the path unit waits for programs" test "$(alice systemctl --user is-activ
 alice recmcp connect --list | sed 's/^/      /'
 check "nothing is installed yet" sh -c "podman exec -u alice -e HOME=/home/alice $box recmcp connect --list | grep -vc 'not installed' | grep -qx 0"
 
+say "a burst of changes does not stop the units (systemd's start limit)"
+starts() { alice journalctl --user -u recmcp-connect.service --no-pager | grep -c 'Starting recmcp-connect'; }
+# CPU time of everything in alice's slice (the units are all there is that runs).
+cpu_ms() { root sh -c 'sed -n "s/^usage_usec //p" /sys/fs/cgroup/user.slice/user-1000.slice/cpu.stat' | awk '{ printf "%d", $1 / 1000 }'; }
+before=$(starts); cpu0=$(cpu_ms)
+alice bash -c 'mkdir -p ~/.local/share/recipe; for i in $(seq 12); do mkdir -p ~/.local/share/recipe/g$i; ln -sfn g$i ~/.local/share/recipe/profile; sleep 0.4; done'
+echo "      12 replacements of Recipe's link in 5 seconds"
+sleep 2
+check "the path unit still waits" test "$(alice systemctl --user is-active recmcp-connect.path)" = active
+root bash -c 'mkdir -p /usr/bin/burst; for i in $(seq 2000); do echo x > /usr/bin/burst/f$i; done; for i in $(seq 2000); do : > /usr/bin/f$i; done'
+sleep 3
+check "the path unit still waits after 2,000 files in /usr/bin" test "$(alice systemctl --user is-active recmcp-connect.path)" = active
+echo "      the service started $(( $(starts) - before )) times and used $(( $(cpu_ms) - cpu0 )) ms of CPU for both bursts"
+root bash -c 'for i in $(seq 2000); do rm -f /usr/bin/f$i; done; rm -rf /usr/bin/burst'
+
 # Waits until `recmcp connect --list` says connected for a program.
 connected() {
     for _ in $(seq 60); do
