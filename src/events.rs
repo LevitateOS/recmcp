@@ -693,22 +693,6 @@ impl Log {
         };
         (entries, alive)
     }
-}
-
-impl Source for Log {
-    fn wakes(&self) -> Option<RawFd> {
-        self.following
-            .as_ref()
-            .map(|following| following.output.as_raw_fd())
-    }
-
-    fn due(&self) -> Option<Instant> {
-        let settled = match &self.reading {
-            Reading::Services(services) => services.due(),
-            Reading::Recab => None,
-        };
-        [self.again, settled].into_iter().flatten().min()
-    }
 
     fn heard(&mut self, entries: Vec<Entry>) -> Vec<Event> {
         let mut events = Vec::new();
@@ -728,6 +712,22 @@ impl Source for Log {
             events.extend(services.settle(self.from));
         }
         events
+    }
+}
+
+impl Source for Log {
+    fn wakes(&self) -> Option<RawFd> {
+        self.following
+            .as_ref()
+            .map(|following| following.output.as_raw_fd())
+    }
+
+    fn due(&self) -> Option<Instant> {
+        let settled = match &self.reading {
+            Reading::Services(services) => services.due(),
+            Reading::Recab => None,
+        };
+        [self.again, settled].into_iter().flatten().min()
     }
 
     fn look(&mut self) -> Result<Vec<Event>, String> {
