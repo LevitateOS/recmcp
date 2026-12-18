@@ -486,6 +486,9 @@ struct Log {
     program: PathBuf,
     reading: Reading,
     following: Option<Following>,
+    /// Whether the entries already in the log at this cursor were read with a
+    /// finite query before following live ones.
+    history: bool,
     /// Every entry before this moment was read, in microseconds since 1970.
     /// That is the cursor.
     from: u64,
@@ -544,12 +547,78 @@ impl Log {
                 program,
                 reading,
                 following: None,
+                history: true,
                 from,
                 again: Some(Instant::now()),
                 patience: START_AGAIN,
             },
             truncated,
         ))
+    }
+
+    fn since_arg(&self) -> String {
+        format!(
+            "--since=@{}.{:06}",
+            self.from / 1_000_000,
+            self.from % 1_000_000
+        )
+    }
+
+    /// The fields that begin with `_` are the log's own and nobody else can
+    /// write them: these entries are systemd's and recab's.
+    fn filters(&self) -> Vec<String> {
+        let mut words = Vec::new();
+        match &self.reading {
+            Reading::Services(services) => {
+                words.push("_PID=1".to_string());
+                for id in [UNIT_FAILED, UNIT_RESTARTS, UNIT_DONE] {
+                    words.push(format!("MESSAGE_ID={id}"));
+                }
+                if let Some(only) = &services.only {
+                    words.push(format!("UNIT={only}"));
+                }
+            }
+            Reading::Recab => {
+                words.push("_UID=0".to_string());
+                words.push("_SYSTEMD_UNIT=recab-started.service".to_string());
+            }
+        }
+        words
+    }
+
+    /// Read the entries a new stream starts from with a finite query. A
+    /// journalctl --follow can start without replaying entries of an earlier
+    /// boot when it follows the new boot's active journal, so this asks for
+    /// them explicitly; the follow then continues after the last one.
+    fn history(&self) -> Result<Vec<Entry>, String> {
+        let mut command = Command::new(&self.program);
+        command
+            .args([
+                "--quiet",
+                "--no-pager",
+                "--output=json",
+                "--output-fields=MESSAGE_ID,UNIT,UNIT_RESULT,MESSAGE",
+            ])
+            .arg(self.since_arg());
+        for word in self.filters() {
+            command.arg(word);
+        }
+        let output = command
+            .current_dir("/")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|error| format!("The system's log could not be read: {error}"))?;
+        if !output.status.success() {
+            return Err("The system's log could not be read.".to_string());
+        }
+        Ok(output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .filter_map(Entry::read)
+            .collect())
     }
 
     fn follow(&self) -> io::Result<Following> {
@@ -563,26 +632,9 @@ impl Log {
                 "--output=json",
                 "--output-fields=MESSAGE_ID,UNIT,UNIT_RESULT,MESSAGE",
             ])
-            .arg(format!(
-                "--since=@{}.{:06}",
-                self.from / 1_000_000,
-                self.from % 1_000_000
-            ));
-        // The fields that begin with `_` are the log's own and nobody else can
-        // write them: these entries are systemd's and recab's.
-        match &self.reading {
-            Reading::Services(services) => {
-                command.arg("_PID=1");
-                for id in [UNIT_FAILED, UNIT_RESTARTS, UNIT_DONE] {
-                    command.arg(format!("MESSAGE_ID={id}"));
-                }
-                if let Some(only) = &services.only {
-                    command.arg(format!("UNIT={only}"));
-                }
-            }
-            Reading::Recab => {
-                command.args(["_UID=0", "_SYSTEMD_UNIT=recab-started.service"]);
-            }
+            .arg(self.since_arg());
+        for word in self.filters() {
+            command.arg(word);
         }
         command
             .current_dir("/")
@@ -658,7 +710,46 @@ impl Source for Log {
         [self.again, settled].into_iter().flatten().min()
     }
 
+    fn heard(&mut self, entries: Vec<Entry>) -> Vec<Event> {
+        let mut events = Vec::new();
+        for entry in entries {
+            self.from = self.from.max(entry.at + 1);
+            match &mut self.reading {
+                Reading::Services(services) => services.hear(entry),
+                Reading::Recab => events.extend(went_back(&entry).map(|data| Event {
+                    id: entry.id.clone(),
+                    at: entry.at / 1_000_000,
+                    data,
+                    cursor: Some((entry.at + 1).to_string()),
+                })),
+            }
+        }
+        if let Reading::Services(services) = &mut self.reading {
+            events.extend(services.settle(self.from));
+        }
+        events
+    }
+
     fn look(&mut self) -> Result<Vec<Event>, String> {
+        if self.history {
+            match self.history() {
+                Ok(entries) => {
+                    self.history = false;
+                    if !entries.is_empty() {
+                        self.patience = START_AGAIN;
+                    }
+                    let events = self.heard(entries);
+                    if !events.is_empty() {
+                        return Ok(events);
+                    }
+                }
+                Err(why) => {
+                    self.again = Some(Instant::now() + self.patience);
+                    self.patience = (self.patience * 2).min(START_AGAIN_MOST);
+                    return Err(why);
+                }
+            }
+        }
         let mut fault = false;
         if self.again.is_some_and(|again| again <= Instant::now()) {
             self.again = None;
@@ -679,22 +770,7 @@ impl Source for Log {
             self.again = Some(Instant::now() + self.patience);
             self.patience = (self.patience * 2).min(START_AGAIN_MOST);
         }
-        let mut events = Vec::new();
-        for entry in entries {
-            self.from = self.from.max(entry.at + 1);
-            match &mut self.reading {
-                Reading::Services(services) => services.hear(entry),
-                Reading::Recab => events.extend(went_back(&entry).map(|data| Event {
-                    id: entry.id.clone(),
-                    at: entry.at / 1_000_000,
-                    data,
-                    cursor: Some((entry.at + 1).to_string()),
-                })),
-            }
-        }
-        if let Reading::Services(services) = &mut self.reading {
-            events.extend(services.settle(self.from));
-        }
+        let events = self.heard(entries);
         if fault && events.is_empty() {
             return Err(
                 "The system's log could not be followed. It is tried again, and what happens until then is told later."
