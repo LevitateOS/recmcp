@@ -590,6 +590,20 @@ fn paths_in(line: &str) -> Vec<PathBuf> {
 /// account of the system's own may own it, as a service's data does, and
 /// `owner`, whose service it is.
 fn not_a_persons(path: &Path, owner: Option<u32>) -> Result<(), String> {
+    // `/proc/self` and `/proc/thread-self` name the process itself, not this
+    // checker: their entries are kernel views and belong to whoever the
+    // service runs as. `/proc/self/root` is that process's own root, whose
+    // remaining path is still checked.
+    let mut path = path.to_path_buf();
+    for root in ["/proc/self/root", "/proc/thread-self/root"] {
+        if let Ok(rest) = path.strip_prefix(root) {
+            path = Path::new("/").join(rest);
+            break;
+        }
+    }
+    if path.starts_with("/proc/self") || path.starts_with("/proc/thread-self") {
+        return Ok(());
+    }
     let mut at = PathBuf::from("/");
     let mut ahead: VecDeque<_> = path
         .components()
