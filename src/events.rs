@@ -1036,25 +1036,30 @@ pub(crate) enum Tried {
     Unknown,
 }
 
-/// What the log says of `root` since the second `since`. recab's own state
-/// forgets it at the next start, so the log is the only one that knows.
+/// What the log says of `root` since the second `since`, or of the whole
+/// log when no record names a time. recab's own state forgets it at the next
+/// start (and a fresh installation has no `other.json` yet), so the log is
+/// the only one that knows.
 pub(crate) fn tried(context: &Context, root: &str, since: Option<u64>) -> Tried {
     let program = journalctl(context);
-    let (Some(since), true) = (since, program.exists()) else {
+    if !program.exists() {
         return Tried::Unknown;
-    };
-    let said = ask(&[
-        &program.display().to_string(),
-        "--quiet",
-        "--no-pager",
-        "--output=json",
-        "--output-fields=MESSAGE",
-        "--lines=200",
-        &format!("--since=@{since}"),
-        "_UID=0",
-        "_SYSTEMD_UNIT=recab-started.service",
-    ])
-    .unwrap_or_default();
+    }
+    let mut words = vec![
+        program.display().to_string(),
+        "--quiet".to_string(),
+        "--no-pager".to_string(),
+        "--output=json".to_string(),
+        "--output-fields=MESSAGE".to_string(),
+        "--lines=200".to_string(),
+    ];
+    if let Some(since) = since {
+        words.push(format!("--since=@{since}"));
+    }
+    words.push("_UID=0".to_string());
+    words.push("_SYSTEMD_UNIT=recab-started.service".to_string());
+    let argv: Vec<&str> = words.iter().map(String::as_str).collect();
+    let said = ask(&argv).unwrap_or_default();
     // With a space behind the letter it speaks of its own start, and with a
     // colon of what it found in the other root.
     let starts: Vec<Entry> = said
@@ -1068,6 +1073,9 @@ pub(crate) fn tried(context: &Context, root: &str, since: Option<u64>) -> Tried 
     if !starts.is_empty() {
         return Tried::Started;
     }
+    let Some(since) = since else {
+        return Tried::Unknown;
+    };
     match first_entry(&program, "--lines=+1") {
         Ok(Some(oldest)) if oldest / 1_000_000 <= since => Tried::No,
         _ => Tried::Unknown,
