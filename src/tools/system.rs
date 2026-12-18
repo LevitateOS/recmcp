@@ -542,7 +542,28 @@ fn roots_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut 
             data: Value::Null,
         });
     }
-    let s = status(caller, standing)?;
+    let s = match status(caller, standing) {
+        Ok(s) => s,
+        Err(why) => {
+            // A look-level account cannot read the private ESP, so recab
+            // status may be unreadable. The journal still says when a root
+            // did not start well; `system` tells what it can read truthfully.
+            if let Some(fell) = crate::events::fell_back(&super::context(caller)) {
+                let root = super::plain_word(fell["root"].as_str().unwrap_or("?"), 20);
+                let back_to = super::plain_word(fell["back_to"].as_str().unwrap_or("?"), 20);
+                let how = if fell["how"] == "restarted" {
+                    "its start did not finish"
+                } else {
+                    "a service failed there that had worked on the other root"
+                };
+                let at = text_of(&fell, "found_at");
+                attention.push(format!(
+                    "Root {root} was started and did not start well, at {at}: {how}. The computer went back, and root {back_to} runs now."
+                ));
+            }
+            return Err(why);
+        }
+    };
     let plain = |key: &str| super::plain_word(text(&s, key), 20);
     let (booted, other, default, once) = (plain("booted"), plain("other"), plain("boot_default"), plain("next_boot_once"));
     let starts = if once.is_empty() { default.clone() } else { once.clone() };

@@ -1112,6 +1112,32 @@ pub(crate) enum Tried {
     Unknown,
 }
 
+/// The newest recab fallback in the system log, with the same facts as
+/// `root_fell_back`. `system` uses it when the account may read the journal
+/// but cannot read the private ESP's `loader.conf` through `recab status`.
+pub(crate) fn fell_back(context: &Context) -> Option<Value> {
+    let program = journalctl(context);
+    if !program.exists() {
+        return None;
+    }
+    let words = [
+        program.display().to_string(),
+        "--quiet".to_string(),
+        "--no-pager".to_string(),
+        "--output=json".to_string(),
+        "--output-fields=MESSAGE".to_string(),
+        "--lines=200".to_string(),
+        "_UID=0".to_string(),
+        "_SYSTEMD_UNIT=recab-started.service".to_string(),
+    ];
+    let argv: Vec<&str> = words.iter().map(String::as_str).collect();
+    let said = ask(&argv).ok()?;
+    said.lines()
+        .filter_map(|line| Entry::read(line.as_bytes()))
+        .rev()
+        .find_map(|entry| went_back(&entry))
+}
+
 /// What the log says of `root` since the second `since`, or of the whole
 /// log when no record names a time. recab's own state forgets it at the next
 /// start (and a fresh installation has no `other.json` yet), so the log is
