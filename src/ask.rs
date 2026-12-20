@@ -454,6 +454,7 @@ pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
             };
             format!("sudo recipe cleanup{part} --state-dir /var/lib/recipe/system-producer/state")
         }
+        "recipe.recover" => "sudo recipe --system recover".to_string(),
         "recipe.install" => format!("sudo recipe --system install {}", text("name")),
         "recipe.remove" => format!("sudo recipe --system remove {}", text("name")),
         "recipe.update" => format!(

@@ -139,6 +139,20 @@ pub static OPS: &[Op] = &[
         changes: true,
         build,
     },
+    // Finishes or undoes a system change that was cut off. Never `--abandon`:
+    // that keeps the root as it is and stays with the person. Recipe's
+    // `--stop-on-stdin-close` is for install, update and remove only.
+    Op {
+        name: "recipe.recover",
+        arguments: &[],
+        who: Who::Root,
+        answer: Answer::Run {
+            events: EventSink::Stderr,
+            stoppable: false,
+        },
+        changes: true,
+        build,
+    },
     Op {
         name: "recipe.download",
         arguments: &[NAME],
@@ -502,6 +516,14 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
                 true,
             )
         }
+        "recipe.recover" => run(
+            call,
+            programs,
+            words(&["--system", "recover", "--machine-events"]),
+            "Finishing or undoing the system change that was cut off".to_string(),
+            EventSink::Stderr,
+            false,
+        ),
         "recipe.download" => {
             let mut arguments = words(&["download", name, "--machine-events"]);
             arguments.extend(seen);

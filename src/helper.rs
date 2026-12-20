@@ -71,6 +71,7 @@ const TABLE: &[Row] = &[
     ("recipe.install", PREPARE, CHANGE, &["place", "name"]),
     ("recipe.update", PREPARE, CHANGE, &["place", "names"]),
     ("recipe.remove", PREPARE, CHANGE, &["place", "name"]),
+    ("recipe.recover", PREPARE, CHANGE, &[]),
     ("recipe.source-add", CHANGE, CHANGE, &["place", "address", "branch", "folder"]),
     ("recipe.source-remove", CHANGE, CHANGE, &["place", "name"]),
     ("recipe.refresh", CHANGE, CHANGE, &["place", "source"]),
@@ -596,7 +597,10 @@ fn fits(op: &Op, args: &Value, prepared: &Prepared, uid: u32) -> Result<File, Fa
     }
     let roots = grant::roots().map_err(no)?;
     // Only what writes into a root needs the spare one to be there.
-    if matches!(op.name, "recipe.install" | "recipe.update" | "recipe.remove") && roots == Roots::Two {
+    if matches!(
+            op.name,
+            "recipe.install" | "recipe.update" | "recipe.remove" | "recipe.recover"
+        ) && roots == Roots::Two {
         spare_root()?;
     }
     match op.name {
@@ -607,7 +611,10 @@ fn fits(op: &Op, args: &Value, prepared: &Prepared, uid: u32) -> Result<File, Fa
         "recipe.source-remove" | "recipe.refresh" | "recipe.cleanup" | "recipe.cleanup-logs" => {}
         "recipe.source-add" => everyone_source(args).map_err(no)?,
         "recipe.update" => only_roots_recipes(roots, &texts(&args["names"]))?,
-        "recipe.install" | "recipe.remove" | "recab.update" => only_roots_recipes(roots, &[])?,
+        // Recover may run the root's effects recipe, as an install does.
+        "recipe.install" | "recipe.remove" | "recab.update" | "recipe.recover" => {
+            only_roots_recipes(roots, &[])?
+        }
         _ => limits::check(op.name, args, uid)?,
     }
     Ok(lock)

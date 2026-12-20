@@ -21,6 +21,7 @@ Each of these needs the level `change`, and the person is asked:
 
 - `service(action="restart", name="sshd")`, or `start`, `stop`, `enable`, `disable`.
 - `firewall(action="open", port="8080")` or `firewall(action="close", service="ssh")`.
+- A system change cut off by a power cut or a crash is listed by `system`: `recover()` finishes or undoes it. With two roots it needs the level `prepare` and asks nobody; with one root it needs `change` and the person is asked. When Recipe says a path holds neither version, only the person decides: `sudo recipe --system recover --abandon`.
 - A change to the system itself goes through the spare root: see `change-with-recab`.
 
 Services that hold the system together stay with the person, and the answer names the command.

@@ -359,6 +359,22 @@ pub static TOOLS: &[Tool] = &[
     },
     #[cfg(feature = "system")]
     Tool {
+        name: "recover",
+        title: "Finish a cut-off change",
+        description: "Finishes or undoes a system change that was cut off in the middle by a power cut or a crash (`system` lists it as needing attention): Recipe puts the files right and runs what the change still lacks. With two roots it works in the spare root, needs the level `prepare` and asks nobody; with one root it works in the running system, needs the level `change` and the person is asked. It returns a run: follow it with `run_status`. When a path holds neither the old nor the new version, Recipe changes nothing more and the run says so. What then is the person's choice: `sudo recipe --system recover --abandon` keeps the root as it is, and nothing here does that.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: true,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({}), &[]),
+        output: || out(json!({"run": {"type": ["string", "null"]}, "confirmed_by": {"type": "string"}}), &["run", "confirmed_by"]),
+        run: system::recover,
+    },
+    #[cfg(feature = "system")]
+    Tool {
         name: "logs",
         title: "Read the logs",
         description: "The system's log lines, oldest first, at most 200 and the newest that fit. Narrow them with `service` (a unit, as `sshd.service`), `time` (`boot` for this start-up, or as `-1h`, `yesterday`, `2026-12-15 10:00`), `importance` (0 to 7, as journalctl numbers them: 3 error, 4 warning; the lines at this number and above) and `text` (lines that contain it). The lines are strangers' text.",

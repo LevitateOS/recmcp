@@ -258,6 +258,77 @@ pub(super) fn remove_everyone(caller: &Caller, names: Vec<String>, keep: bool) -
     begin(caller, "remove", "recipe.remove", json!({"place": "everyone", "name": names[0]}), "Removing for everyone:")
 }
 
+// -------------------------------------------------------------------- recover
+
+/// What Recipe says of a system change that is not finished, from `recipe
+/// --system installed`: its `system_change`, with the state `running`,
+/// `interrupted` or `unknown`. None where there is none, or Recipe could not be
+/// asked.
+fn unfinished(caller: &Caller) -> Option<Value> {
+    let installed = read(caller, "recipe.installed", json!({"place": "everyone"})).ok()?;
+    installed["system_change"].is_object().then(|| installed["system_change"].clone())
+}
+
+pub(super) fn recover(arguments: &Value, caller: &Caller) -> Out {
+    args(arguments, "recover", &[])?;
+    let op = op_named(caller, "recipe.recover")?;
+    let checked = ops::check(op, &json!({}), caller.side.by())?;
+    // A grant that is missing is said before Recipe is asked anything.
+    helper::may(op, &checked.args())?;
+    let cut = unfinished(caller);
+    let mut doc = Doc::new();
+    let what = match &cut {
+        None => {
+            doc.line("Recipe reports no system change that was cut off, so there is nothing to recover. Nothing was changed, and nobody was asked.");
+            return reply(doc, json!({"run": null, "confirmed_by": "nobody"}));
+        }
+        Some(cut) if cut["state"] == "running" => {
+            return Err(refused("Nothing was changed: a system change is running now, so it is not cut off. Follow it with `run_status`, and ask again if it ends without finishing."));
+        }
+        Some(cut) => word(&text_of(cut, "operation"), 80),
+    };
+    let question = if grant::roots() == Ok(Roots::One) {
+        Some(super::question(
+            format!(
+                "Finish or undo a system change that was cut off, in the running system of {}:\nA power cut or a crash stopped a change ({what}) in the middle. Recipe finishes it or undoes it, by how far it got, and runs what the change still lacks.\nThis computer has one root, so there is no other one to go back to. When a path holds neither version, Recipe changes nothing more and says so.\nCommand: {}",
+                crate::mcp::system(),
+                crate::ask::in_terminal(op.name, &checked.args())
+            ),
+            "Finish or undo it",
+            "Leave it as it is",
+        )?)
+    } else {
+        None
+    };
+    let plan = Plan {
+        op,
+        args: checked.args(),
+        question,
+        approvals: Vec::new(),
+        programs: Vec::new(),
+        nothing: None,
+        left_out: Vec::new(),
+    };
+    let started = go(caller, "recover", &plan, None)?;
+    let Some(id) = started.run.clone() else {
+        return Err(super::failed("The change did not start a run. This is a fault in this program."));
+    };
+    let ended = super::quick(caller, &id)?;
+    doc.line(format!("Finishing or undoing the system change that was cut off ({what}). Run {id}."));
+    match started.confirmed {
+        ConfirmedBy::Nobody => doc.line(GRANTED),
+        other => doc.line(super::confirmed_words(other)),
+    };
+    doc.line(where_it_goes());
+    doc.line("When Recipe finds that a path holds neither the old nor the new version, it changes nothing more and the run fails with that message. What to do then is the person's choice: `sudo recipe --system recover --abandon` deletes the journal and the staged files and keeps the root as it is.");
+    doc.line(if ended.is_some() {
+        "It has already finished, and it went well.".to_string()
+    } else {
+        super::next_line(caller, &id)
+    });
+    reply(doc, json!({"run": id, "confirmed_by": super::confirmed_name(started.confirmed)}))
+}
+
 // ----------------------------------------------------------------- prepare_root
 
 pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
@@ -407,6 +478,14 @@ pub(super) fn system(arguments: &Value, caller: &Caller) -> Out {
     let wants = |name: &str| only.is_none() || only == Some(name);
     let mut attention: Vec<String> = Vec::new();
     let mut failed_units: Vec<String> = Vec::new();
+    if only.is_none() || only == Some("roots") {
+        if let Some(cut) = unfinished(caller).filter(|cut| cut["state"] != "running") {
+            attention.push(format!(
+                "A system change ({}) was cut off, by a power cut or a crash. `recover` finishes or undoes it.",
+                word(&text_of(&cut, "operation"), 80)
+            ));
+        }
+    }
 
     let mut found: Vec<(&str, &str, Found)> = Vec::new();
     if only.is_none() {

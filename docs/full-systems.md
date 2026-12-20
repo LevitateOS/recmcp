@@ -120,7 +120,7 @@ If the account can use `sudo` without a password, no level means anything. The
 
 ## 4. The tools
 
-Nineteen, and two for the pages. Eleven are AcornOCI's: `show`, `find_recipes`, `read_recipe`,
+Twenty-one, and two for the pages. Eleven are AcornOCI's: `show`, `find_recipes`, `read_recipe`,
 `installed`, `install`, `update`, `remove`, `change_sources`, `clean_up`,
 `run_status` and `stop_run`. `install`, `update`, `remove`, `change_sources` and `clean_up` get `for`: `me` or
 `everyone`. For everyone `change_sources` is level `change` and asked every time
@@ -131,6 +131,7 @@ level `prepare` and asks nobody, and takes no `name`.
 | --- | --- | --- |
 | `system` | Facts: what this computer is, what needs attention, roots, release, services, disks, network, and the level this agent has | look |
 | `logs` | Reads logs by service, time, importance and text | look |
+| `recover` | Finishes or undoes a system change that a power cut or a crash cut off (`recipe --system recover`, never `--abandon`) | prepare, and change with one root (asked) |
 | `prepare_root` | Fills the spare root: a copy of the running one, or the newest release | prepare |
 | `start_root` | Starts the spare root at the next boot, once; takes that back; or keeps the running root as the default | change |
 | `undo_settings` | Sets one file in `/etc` back to what the system ships; applies at the next boot | change |

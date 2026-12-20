@@ -11,31 +11,29 @@ recstrap, reciso).
 
 ## Recipe, for everyone
 
-1. **A system change that was cut off.** After a power cut or a crash,
-   `recipe --system recover` finishes or undoes it. recmcp has nothing for it.
-2. **History.** The operation `recipe.history` is in `src/ops/recipe.rs`, but no
+1. **History.** The operation `recipe.history` is in `src/ops/recipe.rs`, but no
    tool reaches it, also not for the agent's own account.
 
 ## recupdate
 
-3. **Updating a computer with one root.** The operation `release.apply`
+2. **Updating a computer with one root.** The operation `release.apply`
    (`recupdate apply`) is in `src/ops/system.rs`, but no tool calls it and it is
    no row of the helper's `TABLE`. `prepare_root` works with two roots only. So
    a computer with one root cannot be updated through recmcp at all.
 
 ## recab
 
-4. **The passphrase and the recovery key** of an encrypted installation
+3. **The passphrase and the recovery key** of an encrypted installation
    (`recab passphrase`). Nothing in recmcp.
-5. **A new filesystem for the spare root**, when it is broken or not this
+4. **A new filesystem for the spare root**, when it is broken or not this
    installation's (`recab copy --fresh`, `recab update --fresh`). `prepare_root`
    has no such choice.
-6. **`recab update --allow-no-unlock`**, for an encrypted installation whose
+5. **`recab update --allow-no-unlock`**, for an encrypted installation whose
    initramfs the person replaces before the first start. Nothing in recmcp.
 
 ## recboot
 
-7. **Everything.** recmcp cannot even read what recboot shows: the loader on the
+6. **Everything.** recmcp cannot even read what recboot shows: the loader on the
    EFI system partition, whether Secure Boot is on, and whether the system's key
    is enrolled. `recboot refresh` is not there either.
 
