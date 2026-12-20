@@ -42,3 +42,4 @@ Each change returns a run at once. `run_status(run="...", wait_secs=30)` waits f
 
 - Software that came another way is not updated or removed by Recipe.
 - `clean_up(what="downloads")` deletes downloads that are kept.
+- `clean_up(what="build", for="everyone")` does the same for what the system's own changes left (`what` is `downloads`, `build` or `logs`). It needs the level `prepare` with two roots and `change` with one, and nobody is asked. It takes no `name`.
