@@ -650,17 +650,23 @@ pub(crate) fn everyone_source(args: &Value) -> Result<(), String> {
     }
     if let Some(folder) = args["folder"].as_str() {
         only_roots(Path::new(folder)).map_err(|why| {
-            let path = shown(folder);
-            let safe = path
-                .chars()
-                .all(|each| each.is_ascii_alphanumeric() || "/._-".contains(each));
-            let command = if safe {
-                format!("`sudo chown -R root:root {path} && sudo chmod -R go-w {path}`")
-            } else {
-                "`sudo chown -R root:root` and `sudo chmod -R go-w` on that folder".to_string()
+            // The way on is a copy that is root's alone, never a change of who
+            // owns the person's folder. The command names the real path, and
+            // only where it is plain and short: `shown` cuts at 64 characters.
+            let plain = folder.len() <= 200
+                && folder
+                    .chars()
+                    .all(|each| each.is_ascii_alphanumeric() || "/._-".contains(each));
+            let name = Path::new(folder).file_name().and_then(|name| name.to_str());
+            let way = match (plain, name) {
+                (true, Some(name)) => format!(
+                    "`sudo mkdir -p /usr/local/share/recipes && sudo cp -r {folder} /usr/local/share/recipes/{name}`, and then add the folder `/usr/local/share/recipes/{name}`"
+                ),
+                _ => "a `sudo cp -r` of the recipes into a folder that is root's alone, such as one under /usr/local/share/recipes, and then add that folder".to_string(),
             };
             format!(
-                "the folder {path} is not root's alone, and {why}. Recipe would run its recipes as root for everyone, and installs are refused from a folder that others can write. `put_recipe` puts one recipe into the system's own recipes instead. Or the person makes the folder root's with {command}, and then the source can be added"
+                "the folder {} is not root's alone, and {why}. Recipe would run its recipes as root for everyone, and installs are refused from a folder that others can write. The person's folder stays theirs: copy the recipes into a folder that is root's alone and add that. `put_recipe` puts one recipe into the system's own recipes instead. The person can copy with {way}",
+                shown(folder)
             )
         })?;
     }

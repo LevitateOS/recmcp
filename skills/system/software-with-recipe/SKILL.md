@@ -33,7 +33,7 @@ No recipe for the program? Use the skill `write-a-recipe`.
 
 - `change_sources(action="add", address="https://github.com/OWNER/NAME", for="everyone")` adds a source to the system's own, which `install(for="everyone")` takes recipes from. `action` `remove` (with `name`) and `refresh` work the same way.
 - It needs the level `change`, and the person is asked every time, `refresh` too: root fetches from the address, and runs the recipes it installs.
-- The address starts with `https://`. A `folder` for everyone must be root's alone with everything in it; a folder you can write is refused. For one recipe use `put_recipe`.
+- The address starts with `https://`. A `folder` for everyone must be root's alone with everything in it; a folder you can write is refused, and the refusal names the `sudo cp -r` that copies it into one that is. For one recipe use `put_recipe`.
 
 ## When a change was cut off
 
