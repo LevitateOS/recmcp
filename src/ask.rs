@@ -428,6 +428,10 @@ pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
         "network.port" => firewall("port", text("port")),
         "network.service" => firewall("service", text("name")),
         "system.restart" => "sudo reboot".to_string(),
+        "recipes.put" => format!(
+            "sudo install -m 644 {name}.rhai /var/lib/recipe/recipes/{name}.rhai",
+            name = text("name")
+        ),
         other => format!("sudo recab, for {other}"),
     }
 }
@@ -470,6 +474,10 @@ fn wish(binding: &Binding) -> String {
             one("address").or(one("folder")).unwrap_or_default()
         ),
         "recipe.source-remove" => format!("Remove the recipe source {names} in {here}."),
+        "recipes.put" => format!(
+            "Put the recipe {} into the system's own recipes of {here}.",
+            one("name").unwrap_or_default()
+        ),
         other => format!("Carry out `{other}` in {here}."),
     };
     clean::clean(&sentence, 1024).replace('\n', " ")

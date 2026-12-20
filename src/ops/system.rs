@@ -135,7 +135,57 @@ pub static OPS: &[Op] = &[
         changes: true,
         build,
     },
+    Op {
+        name: "recipes.put",
+        arguments: &[
+            Argument::new("name", Kind::Source),
+            Argument::new("text", Kind::Other(check_recipe_text)),
+        ],
+        who: Who::Root,
+        answer: Answer::Json,
+        changes: true,
+        build,
+    },
 ];
+
+/// The longest recipe `recipes.put` takes. The largest of the system's own is
+/// 18 KB, and the text goes in one request of the helper, which takes 64 KiB.
+pub const RECIPE_TEXT_MOST: usize = 24 * 1024;
+
+/// What is wrong with the text of a recipe for the system's own recipe folder,
+/// as far as can be seen without reading it as a recipe: Recipe does that when
+/// it installs it, in its own confinement.
+pub fn recipe_text_fault(text: &str) -> Option<String> {
+    if text.len() > RECIPE_TEXT_MOST {
+        Some(format!("is longer than {} KiB", RECIPE_TEXT_MOST / 1024))
+    } else if text.contains('\0') {
+        Some("holds a NUL byte".to_string())
+    } else if !text.contains("RECIPE_API") {
+        Some("names no RECIPE_API, which every recipe declares first".to_string())
+    } else {
+        None
+    }
+}
+
+/// A recipe's name in the system's own recipe folder: a source name that is
+/// no hidden file.
+pub fn is_recipe_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && !name.starts_with('.')
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte)
+        })
+}
+
+fn check_recipe_text(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| wrong(op, argument, "the recipe's text"))?;
+    match recipe_text_fault(text) {
+        Some(fault) => Err(bad_request(format!("The recipe {fault}."))),
+        None => Ok(Value::String(text.to_string())),
+    }
+}
 
 // What only these rows hold, beside the kinds every program has.
 const UNIT: Kind = Kind::Other(unit);
@@ -362,6 +412,26 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
         "network.read" => own(Own::Network),
         "network.port" => firewall_change(call, Port::Port),
         "network.service" => firewall_change(call, Port::Service),
+        // recmcp itself writes it, run by root's helper; `--` keeps a text from
+        // ever being read as an option.
+        "recipes.put" => {
+            let name = call.text("name").unwrap_or_default();
+            if !is_recipe_name(name) {
+                return Err(bad_request(format!(
+                    "`{name}` is no name for a recipe of the system's own."
+                )));
+            }
+            read(
+                Path::new(&tool("recmcp")),
+                words(&[
+                    "put-recipe",
+                    "--",
+                    name,
+                    call.text("text").unwrap_or_default(),
+                ]),
+                Single::Nothing,
+            )
+        }
         other => return Err(bad_request(format!("`{other}` has no system command."))),
     };
     Ok(task)

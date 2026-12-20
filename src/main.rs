@@ -86,6 +86,11 @@ enum Command {
         account: Option<u32>,
     },
 
+    /// One recipe into the system's own recipe folder. Root's helper runs it for `recipes.put`.
+    #[cfg(feature = "system")]
+    #[command(hide = true)]
+    PutRecipe { name: String, text: String },
+
     /// Print the document of the pages, or what is wrong with their files.
     #[command(hide = true)]
     View,
@@ -104,6 +109,8 @@ fn main() -> anyhow::Result<()> {
         Some(Command::Connect(asked)) => connect::main(asked),
         #[cfg(feature = "system")]
         Some(Command::RootHelper { account }) => helper::main(account),
+        #[cfg(feature = "system")]
+        Some(Command::PutRecipe { name, text }) => helper::put_recipe(&name, &text),
         Some(Command::View) => {
             let document = web::document(&SURFACE).map_err(anyhow::Error::msg)?;
             print!("{document}");

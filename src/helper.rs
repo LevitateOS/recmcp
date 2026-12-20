@@ -75,6 +75,7 @@ const TABLE: &[Row] = &[
     ("network.read", CHANGE, CHANGE, &[]),
     ("network.port", CHANGE, CHANGE, &["open", "zone", "port"]),
     ("network.service", CHANGE, CHANGE, &["open", "zone", "name"]),
+    ("recipes.put", CHANGE, CHANGE, &["name", "text"]),
     ("system.restart", CHANGE, CHANGE, &[]),
 ];
 type Row = (
@@ -935,6 +936,51 @@ fn within(path: &Path, ours: &[u64], most: &mut usize) -> Result<(), String> {
             entry.map_err(|error| format!("{} cannot be read ({error})", path.display()))?;
         within(&entry.path(), ours, most)?;
     }
+    Ok(())
+}
+
+// ------------------------------------------------------- the system's recipes
+
+/// `recmcp put-recipe NAME TEXT`, which root's helper runs for `recipes.put`:
+/// NAME.rhai in the system's own recipe folder, which Recipe reads as `local`
+/// for everyone, root's alone and written whole or not at all. The text came
+/// in the request and not as a path, so root reads no file for whoever asked.
+pub fn put_recipe(name: &str, text: &str) -> anyhow::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    anyhow::ensure!(
+        euid() == 0,
+        "put-recipe writes the system's own recipes; root's helper runs it"
+    );
+    anyhow::ensure!(
+        ops::system::is_recipe_name(name),
+        "`{name}` is no name for a recipe of the system's own"
+    );
+    if let Some(fault) = ops::system::recipe_text_fault(text) {
+        anyhow::bail!("the recipe {name} {fault}");
+    }
+    let folder = Path::new(STORE).join("recipes");
+    match fs::create_dir(&folder) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+            anyhow::bail!("{} cannot be made: {error}", folder.display())
+        }
+        _ => {}
+    }
+    let folder = root_alone(&folder).map_err(anyhow::Error::msg)?;
+    let new = folder.join(format!(".{name}.rhai.new"));
+    let _ = fs::remove_file(&new);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&new)?;
+    file.write_all(text.as_bytes())?;
+    file.set_permissions(fs::Permissions::from_mode(0o644))?;
+    file.sync_all()?;
+    drop(file);
+    let path = folder.join(format!("{name}.rhai"));
+    fs::rename(&new, &path)?;
+    File::open(&folder)?.sync_all()?;
+    println!("{}", json!({"put": path, "bytes": text.len()}));
     Ok(())
 }
 

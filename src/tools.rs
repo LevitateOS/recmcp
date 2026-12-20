@@ -622,6 +622,30 @@ pub static TOOLS: &[Tool] = &[
     },
     #[cfg(feature = "system")]
     Tool {
+        name: "put_recipe",
+        title: "Give the system a recipe",
+        description: "Puts one recipe file you wrote into the system's own recipe folder, so that `install` with `for` `everyone` takes it as `local:NAME`: no source to add, and no sudo. Recipe checks it first; the person is asked, with its digest and the hosts it may reach. A recipe of that name there is replaced. It needs the level `change` (`sudo recmcp allow change`).",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+        input: || {
+            obj(
+                json!({
+                    "file": text_schema("The recipe file, as a whole path this account can read, such as /home/you/recipes/prog.rhai."),
+                    "name": text_schema("Its name there. Without it: the file's name without `.rhai`.")
+                }),
+                &["file"],
+            )
+        },
+        output: changed,
+        run: change::put_recipe,
+    },
+    #[cfg(feature = "system")]
+    Tool {
         name: "restart",
         title: "Restart the computer",
         description: "Restarts this computer, a few seconds after the answer. The person is asked first, and told who is signed in, what is cut off and which root starts. It is refused while a change of the system is under way. It needs the level `change` (`sudo recmcp allow change`).",

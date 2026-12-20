@@ -526,6 +526,125 @@ pub(super) fn firewall(arguments: &Value, caller: &Caller) -> Out {
     )
 }
 
+// ------------------------------------------------------------------ put_recipe
+
+/// Where Recipe has the system's own recipes, `local` for everyone.
+const SYSTEM_RECIPES: &str = "/var/lib/recipe/recipes";
+
+pub(super) fn put_recipe(arguments: &Value, caller: &Caller) -> Out {
+    use sha2::{Digest, Sha256};
+    let a = args(arguments, "put_recipe", &["file", "name"])?;
+    let file = std::path::PathBuf::from(a.need("file")?);
+    if !file.is_absolute() {
+        return Err(bad(
+            "`file` is a whole path, such as /home/you/recipes/prog.rhai.",
+        ));
+    }
+    let shown = word(&file.display().to_string(), 200);
+    let name = match a.text("name")? {
+        Some(name) => name.to_string(),
+        None => file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".rhai"))
+            .unwrap_or_default()
+            .to_string(),
+    };
+    // Read with this account's rights, which are the agent's: root reads no
+    // file for anybody here, it is given the text.
+    let read_it = || -> Result<String, Stop> {
+        let bytes = ops::read_regular(&file)
+            .map_err(|why| bad(format!("{shown} cannot be read: {why}.")))?;
+        String::from_utf8(bytes).map_err(|_| bad(format!("{shown} is no UTF-8 text.")))
+    };
+    let text = read_it()?;
+    let plan = may(caller, "recipes.put", json!({"name": name, "text": text}))?;
+
+    let there = std::path::Path::new(SYSTEM_RECIPES).join(format!("{name}.rhai"));
+    let before = std::fs::read_to_string(&there).ok();
+    if before.as_deref() == Some(text.as_str()) {
+        return nothing(format!(
+            "The recipe {name} in the system's own recipes is this one already."
+        ));
+    }
+
+    // Recipe reads it as a recipe, as this account, before anybody is asked.
+    let validated = std::process::Command::new(ops::tool("recipe"))
+        .arg("validate")
+        .arg(&file)
+        .current_dir("/")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| failed(format!("`recipe validate` could not start: {error}")))?;
+    let said = String::from_utf8_lossy(&validated.stdout).to_string()
+        + &String::from_utf8_lossy(&validated.stderr);
+    if !validated.status.success() {
+        return Err(refused(format!(
+            "Nothing was changed: Recipe refuses {shown}: {}",
+            super::sentence(&said, 600)
+        )));
+    }
+    if read_it()? != text {
+        return Err(refused(format!(
+            "Nothing was changed: {shown} changed while Recipe read it. Ask again."
+        )));
+    }
+    let effective = serde_json::from_slice::<Value>(&validated.stdout)
+        .map(|value| value["authority"]["effective"].clone())
+        .unwrap_or_default();
+    let hosts: Vec<String> = effective["network"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|host| plain_word(host, 80))
+        .collect();
+    let digest: String = Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+
+    let mut told = format!(
+        "Put the recipe {name} into the system's own recipes of {}:\n{shown}, {} bytes, SHA-256 {digest}\n",
+        mcp::system(),
+        text.len()
+    );
+    told.push_str(
+        &match (hosts.is_empty(), effective["network_max_bytes"].as_u64()) {
+            (true, _) => "Its installation reaches no network.\n".to_string(),
+            (false, Some(most)) => format!(
+                "Its installation may reach {} and download up to {} MiB.\n",
+                hosts.join(", "),
+                most.div_ceil(1024 * 1024)
+            ),
+            (false, None) => format!("Its installation may reach {}.\n", hosts.join(", ")),
+        },
+    );
+    if before.is_some() {
+        told.push_str(&format!(
+            "It replaces the recipe {name} that is there now.\n"
+        ));
+    }
+    told.push_str(&format!(
+        "After it, `install` with `for` `everyone` takes it as `local:{name}` and runs it as root, into the spare root where there are two."
+    ));
+    let (_, confirmed) = ask_and_do(
+        caller,
+        "put_recipe",
+        plan,
+        told,
+        "Put it there",
+        "Do not put it there",
+    )?;
+    done(
+        &[format!(
+            "The recipe {name} is in the system's own recipes, {SYSTEM_RECIPES}/{name}.rhai. `install` with `names` [\"local:{name}\"] and `for` `everyone` installs it."
+        )],
+        confirmed,
+        "put",
+    )
+}
+
 /// The change is made twice, for now and for the next starts. Where only the
 /// second went wrong, the first holds.
 fn half_done(stop: Stop) -> Stop {

@@ -133,6 +133,7 @@ Nineteen, and two for the pages. Eleven are AcornOCI's: `show`, `find_recipes`, 
 | `undo_settings` | Sets one file in `/etc` back to what the system ships; applies at the next boot | change |
 | `service` | Starts, stops, restarts, enables or disables a service | change |
 | `firewall` | Opens or closes a port or a service | change |
+| `put_recipe` | Puts a recipe the agent wrote into the system's own recipe folder (`local:NAME` for everyone), after Recipe validated it | change |
 | `restart` | Restarts the computer | change |
 
 Not here: `container`, `containerfile`, `read_file`, `write_file` and

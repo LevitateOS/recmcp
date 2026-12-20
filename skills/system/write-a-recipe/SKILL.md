@@ -16,7 +16,15 @@ A recipe is a Rhai file of plain declarations: where the program comes from, its
 5. `read_recipe(name="NAME")`, then `install(names=["NAME"])`. The person is asked once, and told the recipe is from that folder. Follow the run with `run_status(run="...", wait_secs=30)`.
 6. Run the program from the account's path to see that it works.
 
-A recipe of your own installs for this account only. A recipe for everyone must be in one of the system's own sources, which the person adds.
+A recipe of your own installs for this account only, from a folder you added.
+
+## For everyone
+
+The system's own recipe folder, `/var/lib/recipe/recipes`, is root's: Recipe reads it as `local` for everyone, and a folder of yours is never one of the system's sources.
+
+1. Write and check the recipe as above. A program that runs at boot is a `kind: "system"` recipe with the output `system` and its files under `usr/`: see `read_recipe(name="web-console", for="everyone", text=true)`, which places its program and units and enables its unit with `put_link` under `etc/systemd/system/`.
+2. `put_recipe(file="/home/you/recipes/NAME.rhai")`. Recipe validates it as this account, and the person is asked, with its SHA-256 and the hosts it may reach. It needs the level `change`. A recipe of that name there is replaced; to change it later, put it again.
+3. `install(names=["local:NAME"], for="everyone")`: into the spare root where there are two, then `start_root` and `restart` (see `change-with-recab`).
 
 ## The shape
 
