@@ -134,7 +134,6 @@ Nineteen, and two for the pages. Eleven are AcornOCI's: `show`, `find_recipes`, 
 | `service` | Starts, stops, restarts, enables or disables a service | change |
 | `firewall` | Opens or closes a port or a service | change |
 | `put_recipe` | Puts a recipe the agent wrote into the system's own recipe folder (`local:NAME` for everyone), after Recipe validated it | change |
-| `ssh_logins` | Sets whether a password signs people in over SSH, and whether root may (with a key or not at all): a settings file of recmcp's own, checked by sshd, then sshd reloads | change |
 | `restart` | Restarts the computer | change |
 
 Not here: `container`, `containerfile`, `read_file`, `write_file` and

@@ -146,57 +146,7 @@ pub static OPS: &[Op] = &[
         changes: true,
         build,
     },
-    Op {
-        name: "ssh.logins",
-        arguments: &[
-            Argument::new("passwords", Kind::Bool),
-            Argument::new("root", Kind::Other(check_ssh_root)),
-        ],
-        who: Who::Root,
-        answer: Answer::JsonOrText,
-        changes: true,
-        build,
-    },
-    Op {
-        name: "ssh.read",
-        arguments: &[],
-        who: Who::Root,
-        answer: Answer::JsonOrText,
-        changes: false,
-        build,
-    },
 ];
-
-/// The settings file of sshd that `ssh.logins` writes. sshd takes the first
-/// value it reads of a setting, and reads its folder in the order of the names.
-pub const SSH_LOGINS_FILE: &str = "/etc/ssh/sshd_config.d/01-recmcp-logins.conf";
-
-/// sshd's `PermitRootLogin` for the words `ssh.logins` takes: root signs in
-/// with a key or not at all, never with a password.
-pub fn ssh_root_setting(root: &str) -> Option<&'static str> {
-    match root {
-        "no" => Some("no"),
-        "keys" => Some("prohibit-password"),
-        _ => None,
-    }
-}
-
-/// What `sshd -T` says of `PermitRootLogin`, in the words sshd takes now: older
-/// ones print `prohibit-password` by its old name.
-pub fn ssh_root_read(said: &str) -> &str {
-    if said == "without-password" {
-        "prohibit-password"
-    } else {
-        said
-    }
-}
-
-fn check_ssh_root(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
-    match value.as_str() {
-        Some(root) if ssh_root_setting(root).is_some() => Ok(Value::String(root.to_string())),
-        _ => Err(wrong(op, argument, "`no` or `keys`")),
-    }
-}
 
 /// The longest recipe `recipes.put` takes. The largest of the system's own is
 /// 18 KB, and the text goes in one request of the helper, which takes 64 KiB.
@@ -482,25 +432,6 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
                 Single::Nothing,
             )
         }
-        // recmcp itself writes it, run by root's helper, and has sshd check it.
-        "ssh.logins" => {
-            let (Some(passwords), Some(root)) = (call.given("passwords"), call.text("root"))
-            else {
-                return Err(bad_request("`ssh.logins` takes `passwords` and `root`."));
-            };
-            read(
-                Path::new(&tool("recmcp")),
-                words(&[
-                    "put-ssh-logins",
-                    "--",
-                    if passwords { "yes" } else { "no" },
-                    root,
-                ]),
-                Single::JsonOrText,
-            )
-        }
-        // Only root may: sshd reads its host keys for it.
-        "ssh.read" => read(Path::new(&tool("sshd")), words(&["-T"]), Single::JsonOrText),
         other => return Err(bad_request(format!("`{other}` has no system command."))),
     };
     Ok(task)

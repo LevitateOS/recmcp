@@ -120,7 +120,7 @@ hours unless they say otherwise:
 | | Two roots | One root |
 | --- | --- | --- |
 | `sudo recmcp allow prepare` | fills the spare root: `prepare_root`, and `install`, `update` and `remove` with `for` `everyone`. Nothing there is active until the computer starts into it | there is no spare root, so this level is not given |
-| `sudo recmcp allow change` | also `start_root`, `undo_settings`, `service`, `firewall`, `put_recipe`, `ssh_logins` and `restart` | `install`, `update` and `remove` with `for` `everyone`, in the running system, and `service`, `firewall`, `put_recipe`, `ssh_logins` and `restart` |
+| `sudo recmcp allow change` | also `start_root`, `undo_settings`, `service`, `firewall`, `put_recipe` and `restart` | `install`, `update` and `remove` with `for` `everyone`, in the running system, and `service`, `firewall`, `put_recipe` and `restart` |
 
 `sudo recmcp allow` lists what is given, and `sudo recmcp allow none` takes it
 back. Each change of the running system asks the person in the chat, and so does
