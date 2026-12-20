@@ -879,20 +879,39 @@ fn source(file: &Path) -> Result<Source, String> {
 fn only_roots(folder: &Path) -> Result<(), String> {
     let ours: Vec<u64> = ["/", "/usr", "/etc", STORE, SPARE]
         .iter()
-        .filter_map(|path| fs::metadata(path).ok())
-        .map(|about| about.dev())
+        .filter_map(|path| mount_of(Path::new(path)))
         .collect();
     let mut most = 50_000;
     within(folder, &ours, &mut most)
+}
+
+/// The mount a path is on, as looking it up sees it, without following a last
+/// link. Not its device: with two roots /etc is an overlay, where a folder has
+/// the overlay's device and a file the device of the layer under it, so every
+/// file in a folder of /etc would seem to be on another disk.
+fn mount_of(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut about: libc::statx = unsafe { std::mem::zeroed() };
+    let read = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            name.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+            libc::STATX_MNT_ID,
+            &mut about,
+        )
+    };
+    (read == 0 && about.stx_mask & libc::STATX_MNT_ID != 0).then_some(about.stx_mnt_id)
 }
 
 fn within(path: &Path, ours: &[u64], most: &mut usize) -> Result<(), String> {
     let path = root_alone(path)?;
     let there = path
         .ancestors()
-        .find_map(|path| fs::symlink_metadata(path).ok())
+        .find_map(mount_of)
         .ok_or("nothing can be read")?;
-    if !ours.contains(&there.dev()) {
+    if !ours.contains(&there) {
         return Err(format!(
             "{} is on a disk that is not the system's",
             path.display()
