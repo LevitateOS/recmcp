@@ -5,6 +5,7 @@ three levels, the helper, the tools of section 4 and the instructions, for
 systems that run systemd. Not built: AcornOS (OpenRC, `doas`), a page for the
 grant, and what section 7 calls later. Section 3 also says where what is built
 is narrower than what was designed.
+What still needs `sudo`, because no tool does it yet, is in `docs/gaps.md`.
 
 recmcp is the MCP server of AcornOCI, the container system. This design brings it
 to LevitateOS, EmberOS and AcornOS, which are made to be run by the person's own
