@@ -138,8 +138,12 @@ def check_command(skill, line, programs):
     if program is None:
         skipped.add(words[0])
         return
+    # Global options may come before the subcommand (`recipe --system recover`).
+    after = words[1:]
+    while after and after[0].startswith("--"):
+        after = after[1:]
     subs = []
-    for word in words[1:]:
+    for word in after:
         if re.fullmatch(r"[a-z][a-z-]*", word):
             subs.append(word)
         else:
@@ -147,8 +151,8 @@ def check_command(skill, line, programs):
     # The first word must be a subcommand; later ones may be arguments.
     while subs and help_of(program, subs) is None:
         subs.pop()
-    if len(words) > 1 and re.fullmatch(r"[a-z][a-z-]*", words[1]) and not subs:
-        bad(skill, f"`{line}`: `{words[0]} {words[1]}` is no command there")
+    if after and re.fullmatch(r"[a-z][a-z-]*", after[0]) and not subs:
+        bad(skill, f"`{line}`: `{words[0]} {after[0]}` is no command there")
         return
     text = help_of(program, subs) or ""
     for word in words[1:]:
