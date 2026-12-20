@@ -203,7 +203,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "system",
         title: "About this system",
-        description: "The first call on this computer. Facts about it in one answer: first what needs attention (failed services, an update that is ready, a root that fell back or waits for the next start, a nearly full disk, a restart that is due), then the roots, the release, the services, the disks and the network in short. Its first lines say what you may change here and until when. `part` gives one of them in full. It asks nobody and reaches no network.",
+        description: "The first call on this computer. Facts about it in one answer: first what needs attention (failed services, an update that is ready, a root that fell back or waits for the next start, a nearly full disk, a restart that is due), then the roots, the release, the boot loader and Secure Boot, the services, the disks and the network in short. Its first lines say what you may change here and until when. `part` gives one of them in full. It asks nobody and reaches no network.",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -211,7 +211,7 @@ pub static TOOLS: &[Tool] = &[
         destructive: false,
         idempotent: true,
         open_world: false,
-        input: || obj(json!({"part": {"type": "string", "enum": ["roots", "release", "services", "disks", "network"], "description": "Only this part, in full."}}), &[]),
+        input: || obj(json!({"part": {"type": "string", "enum": ["roots", "release", "boot", "services", "disks", "network"], "description": "Only this part, in full."}}), &[]),
         output: || out(json!({
             "level": {"type": "string"}, "until": {"type": ["integer", "null"]}, "free_sudo": {"type": "boolean"},
             "attention": {"type": "array", "items": {"type": "string"}}, "parts": {"type": "object"}, "data": {}

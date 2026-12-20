@@ -19,12 +19,6 @@ recstrap, reciso).
 3. **`recab update --allow-no-unlock`**, for an encrypted installation whose
    initramfs the person replaces before the first start. Nothing in recmcp.
 
-## recboot
-
-4. **Everything.** recmcp cannot even read what recboot shows: the loader on the
-   EFI system partition, whether Secure Boot is on, and whether the system's key
-   is enrolled. `recboot refresh` is not there either.
-
 ## Left out on purpose
 
 These are no gaps: `docs/full-systems.md` ("What `change` does not reach") and
@@ -33,6 +27,13 @@ the comment above `TABLE` say why they stay with the person.
 - `recab settings restore`, which brings back a whole /etc with its passwords,
   accounts and sudo rules.
 - `recab boot-other --unchecked`, which starts a root that recab found broken.
+- `recboot refresh`, which puts a newer systemd-boot on the EFI system partition
+  and writes the firmware's boot entries. Decided, 2026-12-21: it runs by itself
+  after every start that proved good (`recboot-refresh.service`), and writing the
+  partition and the firmware can leave the computer unable to start, which is
+  more than `change` may risk. The agent can read what it would act on (`system`
+  with `part` `boot` names a newer loader and a missing firmware file); the person
+  runs `sudo recboot refresh`.
 - `undo_settings` for any file outside the short list of looks, sound, language,
   keyboard, time and the terminal's programs.
 

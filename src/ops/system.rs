@@ -13,6 +13,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 pub static OPS: &[Op] = &[
+    // recboot's own answer: schema 2 (`recboot status --json`). The EFI system
+    // partition may be mounted so that only root reads it, so `Who::Best`.
+    Op {
+        name: "recboot.status",
+        arguments: &[],
+        who: Who::Best,
+        answer: Answer::Json,
+        changes: false,
+        build,
+    },
     Op {
         name: "release.check",
         arguments: &[],
@@ -370,6 +380,11 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
     let own = |own: Own| Prepared::Read(Read::own(Composed { own, port_used }));
     let task = match call.name() {
         // recupdate prints `schema` 1 (recupdate/src/check.rs).
+        "recboot.status" => read(
+            &programs.recboot,
+            words(&["status", "--json"]),
+            Single::Json(Schema::Version(2)),
+        ),
         "release.check" => read(
             &programs.recupdate,
             words(&["check", "--json"]),
@@ -1675,6 +1690,7 @@ fn read_object(path: &Path) -> Result<Option<Map<String, Value>>, Failure> {
 pub struct Programs {
     pub recab: PathBuf,
     pub recupdate: PathBuf,
+    pub recboot: PathBuf,
     pub reboot: PathBuf,
     /// One root or two: `/usr/lib/recab/immutable` or
     /// `/var/lib/recab/installation.json` exists, as `releaseInstaller()`
@@ -1706,6 +1722,7 @@ impl Programs {
         Programs {
             recab: named("RECAB", PathBuf::from(tool("recab"))),
             recupdate: named("RECUPDATE", PathBuf::from(tool("recupdate"))),
+            recboot: named("RECBOOT", PathBuf::from(tool("recboot"))),
             reboot: named("REBOOT", PathBuf::from(tool("reboot"))),
             ab,
             recupdate_state: named("RECUPDATE_STATE", PathBuf::from("/var/lib/recupdate")),

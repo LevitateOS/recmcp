@@ -96,6 +96,10 @@ refusal names the command (`src/limits.rs`):
   `reclogin.conf` can let a guest in again. Of the files of software installed
   later nobody can know that beforehand. Bringing back the settings saved before an update stays with the person
   altogether, because it brings back old passwords and sudo rules in one step.
+- **The boot loader.** `recboot refresh` writes the EFI system partition and the
+  firmware's boot entries, and a fault there leaves the computer unable to start.
+  It runs by itself after every proven start. `system` reads the loader, Secure
+  Boot and the key (`part` `boot`), and says when the person should run it.
 - **The next root.** Only one that recab finds fit to start. `--unchecked` stays
   with the person.
 - **A restart** is refused while a change is going on, also one the person started

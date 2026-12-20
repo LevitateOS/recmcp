@@ -63,6 +63,7 @@ use std::time::{Duration, Instant};
 /// of `recab.boot-other`, which starts a root that recab found broken.
 const TABLE: &[Row] = &[
     ("recab.status", PREPARE, None, &[]),
+    ("recboot.status", PREPARE, CHANGE, &[]),
     ("recab.copy", PREPARE, None, &["discard"]),
     ("recab.update", PREPARE, None, &["reinstall", "discard"]),
     ("release.apply", None, CHANGE, &["reinstall", "allow_no_unlock"]),
@@ -1057,7 +1058,8 @@ pub(crate) fn may(op: &Op, args: &Value) -> Result<Level, Failure> {
 }
 
 /// Read with root's rights what this account may not read itself. Of the
-/// reads [`TABLE`] has `recab.status`, and `network.read`: firewalld tells an
+/// reads [`TABLE`] has `recab.status`, `recboot.status` (the EFI system
+/// partition may be mounted for root alone), and `network.read`: firewalld tells an
 /// ordinary account its zones and not what they let in.
 pub fn read(name: &'static str) -> Result<Value, Failure> {
     let reads = SETS

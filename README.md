@@ -114,7 +114,7 @@ CC_x86_64_unknown_linux_musl=gcc cargo build --release -p recmcp --target x86_64
 Built with the feature `system`, recmcp serves a whole computer (LevitateOS,
 EmberOS) instead of the container. It is in no release yet. An agent gets it with
 `claude mcp add --scope user levitate -- recmcp`. The tools read the system
-(`system`, `logs`) and change software for the account alone, asking the person
+(`system`, `logs`, with the boot loader and Secure Boot in `system` with `part` `boot`) and change software for the account alone, asking the person
 each time. To let the agent change the system, the person gives it a level, for 8
 hours unless they say otherwise:
 

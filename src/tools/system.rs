@@ -545,14 +545,14 @@ struct Part {
 type Found = Result<Part, String>;
 
 /// The parts of `system` that can be asked for alone.
-const PARTS: &[&str] = &["roots", "release", "services", "disks", "network"];
+const PARTS: &[&str] = &["roots", "release", "boot", "services", "disks", "network"];
 
 pub(super) fn system(arguments: &Value, caller: &Caller) -> Out {
     let a = args(arguments, "system", &["part"])?;
     let only = match a.text("part")? {
         None => None,
         Some(part) if PARTS.contains(&part) => Some(part),
-        Some(_) => return Err(bad("`part` is `roots`, `release`, `services`, `disks` or `network`.")),
+        Some(_) => return Err(bad("`part` is `roots`, `release`, `boot`, `services`, `disks` or `network`.")),
     };
     let standing = grant::standing();
     let full = only.is_some();
@@ -578,6 +578,9 @@ pub(super) fn system(arguments: &Value, caller: &Caller) -> Out {
     }
     if wants("release") {
         found.push(("release", "Release", release_part(caller, full, &mut attention)));
+    }
+    if wants("boot") {
+        found.push(("boot", "Boot", boot_part(caller, &standing, full, &mut attention)));
     }
     if wants("services") {
         found.push(("services", "Services", services_part(caller, full, &mut failed_units)));
@@ -935,6 +938,126 @@ fn release_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Fou
         if check["automatic"].as_bool() == Some(false) { ", and automatic checks are off" } else { "" }
     ));
     Ok(Part { lines, data: known })
+}
+
+/// recboot's answer: what the loader on the EFI system partition is, whether
+/// Secure Boot is on and whether the system's key is enrolled. Where this
+/// account may not read the partition and has a grant, root's helper reads it.
+fn boot_status(caller: &Caller, standing: &Standing) -> Result<Value, String> {
+    match read(caller, "recboot.status", json!({})) {
+        Ok(answer) => Ok(answer),
+        Err(Stop::Failed(failure)) if failure.kind == FailureKind::NeedsAdmin && standing.level >= Level::Prepare => {
+            helper::read("recboot.status").map_err(|failure| super::sentence(&failure.text, 300))
+        }
+        Err(Stop::Failed(failure)) if failure.kind == FailureKind::NeedsAdmin => Err(format!(
+            "{} {}",
+            super::sentence(&failure.text, 200),
+            standing.why.clone().unwrap_or_default()
+        )),
+        Err(other) => Err(why(other)),
+    }
+}
+
+/// Whether a loader version is newer than another: runs of digits compare as
+/// numbers, the rest as text (`262.1-1.fc45`).
+fn version_newer(new: &str, old: &str) -> bool {
+    let runs = |text: &str| -> Vec<String> {
+        let mut runs: Vec<String> = Vec::new();
+        for each in text.chars() {
+            if !each.is_ascii_alphanumeric() {
+                runs.push(String::new());
+                continue;
+            }
+            match runs.last_mut() {
+                Some(run) if !run.is_empty() && run.starts_with(|first: char| first.is_ascii_digit()) == each.is_ascii_digit() => run.push(each),
+                _ => runs.push(each.to_string()),
+            }
+        }
+        runs.retain(|run| !run.is_empty());
+        runs
+    };
+    let (new, old) = (runs(new), runs(old));
+    for (a, b) in new.iter().zip(&old) {
+        let order = match (a.parse::<u64>(), b.parse::<u64>()) {
+            (Ok(a), Ok(b)) => a.cmp(&b),
+            _ => a.cmp(b),
+        };
+        if order != std::cmp::Ordering::Equal {
+            return order == std::cmp::Ordering::Greater;
+        }
+    }
+    new.len() > old.len()
+}
+
+fn boot_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut Vec<String>) -> Found {
+    // A computer without recboot, or one started without UEFI, says so here and
+    // fails nothing else.
+    let s = boot_status(caller, standing).map_err(|why| format!("recboot could not be asked, so the loader and Secure Boot are not known: {why}"))?;
+    let shown = |key: &str, most: usize| word(text(&s, key), most);
+    let mut lines = vec![format!("EFI system partition: {}.", shown("esp", 80))];
+    for warning in texts_of(&s, "esp_warnings") {
+        lines.push(format!("Warning about it: {}", word(&warning, 200)));
+        attention.push(format!("recboot warns about the EFI system partition: {}", word(&warning, 200)));
+    }
+    let version = |key: &str| s[key].as_str().map(|each| word(each, 40)).unwrap_or_else(|| "none".to_string());
+    lines.push(format!(
+        "Loader {}, version {}; this root has version {}. Fallback loader: {}.",
+        shown("loader", 80),
+        version("loader_version"),
+        version("root_version"),
+        shown("fallback", 40)
+    ));
+    if let (Some(root), Some(loader)) = (s["root_version"].as_str(), s["loader_version"].as_str()) {
+        if version_newer(root, loader) {
+            attention.push(format!(
+                "The root has a newer boot loader ({}) than the one on the EFI system partition ({}). `recboot-refresh.service` updates it after the next start that proves good, or the person does it: `sudo recboot refresh`.",
+                word(root, 40),
+                word(loader, 40)
+            ));
+        }
+    }
+    let (secure, mok) = (shown("secure_boot", 20), shown("mok", 20));
+    lines.push(format!(
+        "Secure Boot: {secure}. Key enrollment (MOK): {mok}. Kernel lockdown: {}.",
+        s["lockdown"].as_str().map(|each| word(each, 20)).unwrap_or_else(|| "not known".to_string())
+    ));
+    if matches!(secure.as_str(), "on" | "setup-mode") && mok == "not-enrolled" {
+        attention.push(format!(
+            "Secure Boot is {}, and this system's key is not enrolled in the firmware (MOK): the firmware may refuse to start what is signed with it. The key is on the EFI system partition (`enroll-…-key.cer`) for the person to enroll at the computer. `sudo recboot status` shows it.",
+            if secure == "on" { "on" } else { "in setup mode" }
+        ));
+    }
+    let entries = s["firmware_entries"].as_array().cloned().unwrap_or_default();
+    let missing: Vec<String> = entries
+        .iter()
+        .filter(|entry| entry["file_exists"].as_bool() == Some(false))
+        .map(|entry| format!("{} ({})", word(&text_of(entry, "number"), 20), word(&text_of(entry, "file"), 120)))
+        .collect();
+    lines.push(format!("{} firmware boot {} of this system.", entries.len(), if entries.len() == 1 { "entry" } else { "entries" }));
+    if let Some(why) = s["firmware_writable"].as_str() {
+        lines.push(format!("The firmware's entries cannot be written: {}", super::sentence(why, 200)));
+    }
+    if full {
+        for entry in entries.iter().take(20) {
+            lines.push(format!(
+                "{}: {}, {}{}",
+                word(&text_of(entry, "number"), 20),
+                word(&text_of(entry, "description"), 80),
+                word(&text_of(entry, "file"), 120),
+                if entry["file_exists"].as_bool() == Some(false) { " (the file is missing)" } else { "" }
+            ));
+        }
+        if let Some(previous) = s["previous_version"].as_str() {
+            lines.push(format!("The loader before it, kept: version {}.", word(previous, 40)));
+        }
+    }
+    if !missing.is_empty() {
+        attention.push(format!(
+            "A firmware boot entry points at a file that is not on the EFI system partition: {}. The computer may not start from it. The person can write the entries again: `sudo recboot refresh`.",
+            missing.join(", ")
+        ));
+    }
+    Ok(Part { lines, data: s })
 }
 
 fn services_part(caller: &Caller, full: bool, failed: &mut Vec<String>) -> Found {
