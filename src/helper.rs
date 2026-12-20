@@ -59,13 +59,14 @@ use std::time::{Duration, Instant};
 /// `everyone`.
 ///
 /// Not here on purpose: `recab.settings-restore`, which brings back a whole
-/// `/etc` with the passwords, accounts and sudo rules it had, and `unchecked`
-/// of `recab.boot-other`, which starts a root that recab found broken.
+/// `/etc` with the passwords, accounts and sudo rules it had, `unchecked`
+/// of `recab.boot-other`, which starts a root that recab found broken, and
+/// `recboot refresh`, which writes the EFI system partition and the firmware.
 const TABLE: &[Row] = &[
     ("recab.status", PREPARE, None, &[]),
     ("recboot.status", PREPARE, CHANGE, &[]),
-    ("recab.copy", PREPARE, None, &["discard"]),
-    ("recab.update", PREPARE, None, &["reinstall", "discard"]),
+    ("recab.copy", PREPARE, None, &["discard", "fresh"]),
+    ("recab.update", PREPARE, None, &["reinstall", "discard", "fresh", "allow_no_unlock"]),
     ("release.apply", None, CHANGE, &["reinstall", "allow_no_unlock"]),
     ("recab.boot-other", CHANGE, None, &["cancel"]),
     ("recab.keep", CHANGE, None, &[]),

@@ -12,12 +12,10 @@ recstrap, reciso).
 ## recab
 
 1. **The passphrase and the recovery key** of an encrypted installation
-   (`recab passphrase`). Nothing in recmcp.
-2. **A new filesystem for the spare root**, when it is broken or not this
-   installation's (`recab copy --fresh`, `recab update --fresh`). `prepare_root`
-   has no such choice.
-3. **`recab update --allow-no-unlock`**, for an encrypted installation whose
-   initramfs the person replaces before the first start. Nothing in recmcp.
+   (`recab passphrase`). Nothing in recmcp, and not built until the owner
+   decides whether an agent should ever be able to do it: the command takes the
+   current passphrase or recovery key and the new one, so it takes secrets, and
+   needs a terminal (`--stdin` reads them from standard input).
 
 ## Left out on purpose
 

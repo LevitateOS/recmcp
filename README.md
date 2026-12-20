@@ -125,7 +125,9 @@ hours unless they say otherwise:
 
 `sudo recmcp allow` lists what is given, and `sudo recmcp allow none` takes it
 back. Each change of the running system asks the person in the chat, and so does
-throwing away what was changed by hand in the spare root. Where nobody can be
+throwing away what was changed by hand in the spare root, making its file system
+anew (`fresh`) and letting an encrypted system's initramfs in without its unlock
+step (`allow_no_unlock`). Where nobody can be
 asked it is refused, and the answer names the command for a terminal.
 
 The question is not the limit: every program of that account can use the grant

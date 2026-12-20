@@ -332,19 +332,21 @@ pub(super) fn recover(arguments: &Value, caller: &Caller) -> Out {
 // ----------------------------------------------------------------- prepare_root
 
 pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
-    let a = args(arguments, "prepare_root", &["what", "discard", "reinstall"])?;
+    let a = args(arguments, "prepare_root", &["what", "discard", "reinstall", "fresh", "allow_no_unlock"])?;
     let (discard, reinstall) = (a.flag("discard")?, a.flag("reinstall")?);
+    let (fresh, no_unlock) = (a.flag("fresh")?, a.flag("allow_no_unlock")?);
     if grant::roots() == Ok(Roots::One) {
-        return one_root(caller, a.need("what")?, discard, reinstall);
+        return one_root(caller, a.need("what")?, discard, fresh, reinstall, no_unlock);
     }
     let (name, title) = match a.need("what")? {
         "copy" if reinstall => return Err(bad("`reinstall` goes with `what` `update`.")),
+        "copy" if no_unlock => return Err(bad("`allow_no_unlock` goes with `what` `update`.")),
         "copy" => ("recab.copy", "Making the spare root a copy of the running root."),
         "update" => ("recab.update", if reinstall { "Installing the release again into the spare root." } else { "Installing the newest release into the spare root." }),
         _ => return Err(bad("`what` is `copy` or `update`.")),
     };
     let mut change = Map::new();
-    for (key, set) in [("discard", discard), ("reinstall", reinstall)] {
+    for (key, set) in [("discard", discard), ("reinstall", reinstall), ("fresh", fresh), ("allow_no_unlock", no_unlock)] {
         if set {
             change.insert(key.to_string(), json!(true));
         }
@@ -353,7 +355,8 @@ pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
     let change = Value::Object(change);
     let checked = ops::check(op, &change, caller.side.by())?;
     helper::may(op, &checked.args())?;
-    let question = if discard { Some(lost(caller, name == "recab.update", reinstall)?) } else { None };
+    // What cannot be undone is always asked about, whatever the grant says.
+    let question = if discard || fresh || no_unlock { Some(lost(caller, name == "recab.update", &checked.args())?) } else { None };
     let plan = Plan {
         op,
         args: checked.args(),
@@ -394,7 +397,7 @@ pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
 /// `prepare_root` on a computer with one root: only `update` has a meaning, and
 /// it installs the release into the running system (`recupdate apply`), after
 /// the person says yes. There is no spare root to copy into or to throw away.
-fn one_root(caller: &Caller, what: &str, discard: bool, reinstall: bool) -> Out {
+fn one_root(caller: &Caller, what: &str, discard: bool, fresh: bool, reinstall: bool, no_unlock: bool) -> Out {
     match what {
         "copy" => {
             return Err(refused(
@@ -404,13 +407,20 @@ fn one_root(caller: &Caller, what: &str, discard: bool, reinstall: bool) -> Out 
         "update" => {}
         _ => return Err(bad("`what` is `copy` or `update`.")),
     }
-    if discard {
-        return Err(refused(
-            "Nothing was changed: `discard` throws away changes made by hand in the spare root, and this computer has one root.",
-        ));
+    if discard || fresh {
+        return Err(refused(format!(
+            "Nothing was changed: `{}` is about the spare root, and this computer has one root.",
+            if discard { "discard" } else { "fresh" }
+        )));
     }
     let op = op_named(caller, "release.apply")?;
-    let change = if reinstall { json!({"reinstall": true}) } else { json!({}) };
+    let mut change = Map::new();
+    for (key, set) in [("reinstall", reinstall), ("allow_no_unlock", no_unlock)] {
+        if set {
+            change.insert(key.to_string(), json!(true));
+        }
+    }
+    let change = Value::Object(change);
     let checked = ops::check(op, &change, caller.side.by())?;
     helper::may(op, &checked.args())?;
     let question = super::question(release_question(caller, &checked.args()), "Install it", "Do not install it")?;
@@ -465,42 +475,77 @@ fn release_question(caller: &Caller, args: &Value) -> String {
         (false, None) => text.push_str("The daily check knows of no newer release, or has not run. recupdate asks the update channel itself, and refuses when there is nothing newer.\n"),
     }
     text.push_str("All the system's software moves to that release, in the running system. This computer has one root, so there is no other one to go back to.\nThe release's kernel becomes the default boot entry. It takes effect at the next start, which `restart` does after the person says yes.\n");
+    if args["allow_no_unlock"].as_bool() == Some(true) {
+        text.push_str("The release's initramfs may go in without the unlock step: on an encrypted installation the computer will not start after the restart unless the person replaces the initramfs before it. This is for a person who will do that.\n");
+    }
     text.push_str(&format!("Command: {command}"));
     text
 }
 
-/// What is lost by throwing away what was done by hand in the spare root, from
-/// what recab says about it. The same state gives the same words.
-fn lost(caller: &Caller, update: bool, reinstall: bool) -> Result<Question, Stop> {
+/// What is lost by what cannot be undone in the spare root: throwing away what
+/// was done by hand (`discard`), making its file system anew (`fresh`), and
+/// letting an encrypted system's initramfs in without its unlock step
+/// (`allow_no_unlock`), from what recab says about it. The same state gives the
+/// same words.
+fn lost(caller: &Caller, update: bool, args: &Value) -> Result<Question, Stop> {
+    let flag = |name: &str| args[name].as_bool() == Some(true);
+    let (discard, fresh, no_unlock, reinstall) = (flag("discard"), flag("fresh"), flag("allow_no_unlock"), flag("reinstall"));
     let standing = grant::standing();
-    let mut text = format!("Throw away what was changed by hand in the spare root of {}:\n", crate::mcp::system());
-    match status(caller, &standing) {
-        Ok(status) => {
-            let (booted, other) = (super::plain_word(&text_of(&status, "booted"), 20), super::plain_word(&text_of(&status, "other"), 20));
-            if status["other_changed"].as_bool() == Some(true) {
-                text.push_str(&format!("Root {other} was changed by hand after recab or Recipe last wrote it. Those changes are lost. `recab compare` lists them.\n"));
-            } else {
-                text.push_str(&format!("recab does not report anything changed by hand in root {other}. What is there is overwritten all the same.\n"));
-            }
-            match (status["other_holds"].as_str(), Spare::read(caller, &status).holds()) {
-                (Some("previous"), Some(holds)) => text.push_str(&format!("It holds {holds}. After this there is no previous system to start.\n")),
-                (Some("update"), Some(holds)) => text.push_str(&format!("It holds {holds}. That is overwritten too.\n")),
-                _ => {}
-            }
-            if status["other_writing"]["since"].is_string() {
-                text.push_str("A Recipe write into it is not recorded as finished: it may still be running. What it wrote stays, and this overwrites it.\n");
-            }
-            text.push_str(&if update {
-                format!("Then the {} is installed into root {other}.\n", if reinstall { "release the system has" } else { "newest release" })
-            } else {
-                format!("Then root {other} is a fresh copy of root {booted}.\n")
-            });
-            text.push_str(&format!("Root {booted} is not changed.\n"));
+    let here = crate::mcp::system();
+    let mut text = if discard && !fresh && !no_unlock {
+        format!("Throw away what was changed by hand in the spare root of {here}:\n")
+    } else {
+        format!("Prepare the spare root of {here} in a way nobody can undo:\n")
+    };
+    let state = status(caller, &standing);
+    let other = state.as_ref().map(|status| super::plain_word(&text_of(status, "other"), 20)).ok();
+    if fresh {
+        match (&other, state.as_ref().ok().and_then(|status| status["other_mount"].as_str())) {
+            (Some(other), mount) => text.push_str(&format!(
+                "Make root {other}{} anew: its file system is created again and everything on it is erased, also a file system that is not this installation's. Without this recab keeps one that is not its own ext4.\n",
+                mount.map(|mount| format!(" (mounted at {})", super::plain_word(mount, 80))).unwrap_or_default()
+            )),
+            (None, _) => text.push_str("Make the spare root's file system anew: everything on it is erased, also a file system that is not this installation's. Which root it is could not be read from recab.\n"),
         }
-        Err(why) => text.push_str(&format!("What was changed there is not known, because recab's state could not be read: {why}\nAll of it is lost.\n")),
     }
-    text.push_str(&format!("Command: sudo recab {}{} --discard-changes", if update { "update" } else { "copy" }, if reinstall { " --reinstall" } else { "" }));
-    super::question(text, "Discard the changes", "Do not discard them")
+    if no_unlock {
+        text.push_str(&format!(
+            "Let the release's initramfs go into root {} without the unlock step. On an encrypted installation that root will not start unless the person replaces its initramfs before it starts. This is for a person who will do that.\n",
+            other.as_deref().unwrap_or("the spare root")
+        ));
+    }
+    if discard || fresh {
+        match &state {
+            Ok(status) => {
+                let (booted, other) = (super::plain_word(&text_of(status, "booted"), 20), super::plain_word(&text_of(status, "other"), 20));
+                if discard {
+                    if status["other_changed"].as_bool() == Some(true) {
+                        text.push_str(&format!("Root {other} was changed by hand after recab or Recipe last wrote it. Those changes are lost. `recab compare` lists them.\n"));
+                    } else {
+                        text.push_str(&format!("recab does not report anything changed by hand in root {other}. What is there is overwritten all the same.\n"));
+                    }
+                }
+                match (status["other_holds"].as_str(), Spare::read(caller, status).holds()) {
+                    (Some("previous"), Some(holds)) => text.push_str(&format!("It holds {holds}. After this there is no previous system to start.\n")),
+                    (Some("update"), Some(holds)) => text.push_str(&format!("It holds {holds}. That is overwritten too.\n")),
+                    _ => {}
+                }
+                if status["other_writing"]["since"].is_string() {
+                    text.push_str("A Recipe write into it is not recorded as finished: it may still be running. What it wrote stays, and this overwrites it.\n");
+                }
+                text.push_str(&if update {
+                    format!("Then the {} is installed into root {other}.\n", if reinstall { "release the system has" } else { "newest release" })
+                } else {
+                    format!("Then root {other} is a fresh copy of root {booted}.\n")
+                });
+                text.push_str(&format!("Root {booted} is not changed.\n"));
+            }
+            Err(why) => text.push_str(&format!("What is in the spare root is not known, because recab's state could not be read: {why}\nAll of it is lost.\n")),
+        }
+    }
+    text.push_str(&format!("Command: {}", crate::ask::in_terminal(if update { "recab.update" } else { "recab.copy" }, args)));
+    let (yes, no) = if discard && !fresh && !no_unlock { ("Discard the changes", "Do not discard them") } else { ("Go ahead", "Do not") };
+    super::question(text, yes, no)
 }
 
 // ----------------------------------------------------------------------- system

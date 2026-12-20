@@ -186,8 +186,10 @@ that hangs very early still needs the power button.
 - **look**: as on AcornOCI. Each install, update or removal of the person's own
   software is a question.
 - **prepare**: no question for each change, because the grant was the yes and the
-  result can be thrown away. One exception: discarding hand-made changes in the
-  spare root asks, and is refused where nobody can be asked.
+  result can be thrown away. Three exceptions: discarding hand-made changes in
+  the spare root, making its file system anew (`fresh`) and accepting an
+  initramfs without the unlock step of an encrypted installation
+  (`allow_no_unlock`) ask, and are refused where nobody can be asked.
 - **change**: always a question, with the facts. Stopping SSH, closing its port or
   the connection in use says so in the question (recweb REQ-14).
 - **Nobody there**, as in a scheduled job: `prepare` works, on two roots. What needs a question is

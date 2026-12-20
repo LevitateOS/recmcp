@@ -287,8 +287,10 @@ pub fn need(
     };
 
     // What somebody changed in the spare root by hand cannot be thrown away
-    // again, whatever the grant says.
-    let granted = prepares && binding.args.get("discard").and_then(Value::as_bool) != Some(true);
+    // again, whatever the grant says. Nor can a file system that is made anew,
+    // or a start without the unlock step of an encrypted installation.
+    let set = |name: &str| binding.args.get(name).and_then(Value::as_bool) == Some(true);
+    let granted = prepares && !(set("discard") || set("fresh") || set("allow_no_unlock"));
     if granted || unasked(&binding) {
         return allowed(ConfirmedBy::Nobody, None);
     }
@@ -326,7 +328,11 @@ pub fn need(
                 format!(
                     "Nothing was changed. {} asks the person first, and this host cannot show them a question. The person can do it in a terminal: `{}`. Or they can start recmcp with `--host-asks`, so that the chat program asks them.",
                     if prepares {
-                        "Throwing away what was changed by hand in the spare root"
+                        match (set("discard"), set("fresh")) {
+                            (true, _) => "Throwing away what was changed by hand in the spare root",
+                            (_, true) => "Making the spare root's file system anew",
+                            _ => "Letting an encrypted system start without its unlock step",
+                        }
                     } else {
                         "Each change of the running system"
                     },
@@ -422,11 +428,14 @@ pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
         format!("{change} && {change} --permanent")
     };
     match op {
-        "recab.copy" => "sudo recab copy --discard-changes".to_string(),
-        "recab.update" if set("reinstall") => {
-            "sudo recab update --reinstall --discard-changes".to_string()
-        }
-        "recab.update" => "sudo recab update --discard-changes".to_string(),
+        "recab.copy" | "recab.update" => format!(
+            "sudo recab {}{}{}{}{}",
+            if op == "recab.copy" { "copy" } else { "update" },
+            if set("reinstall") { " --reinstall" } else { "" },
+            if set("discard") { " --discard-changes" } else { "" },
+            if set("fresh") { " --fresh" } else { "" },
+            if set("allow_no_unlock") { " --allow-initramfs-without-unlock" } else { "" },
+        ),
         "release.apply" => format!(
             "sudo recupdate apply{}{}",
             if set("reinstall") { " --reinstall" } else { "" },

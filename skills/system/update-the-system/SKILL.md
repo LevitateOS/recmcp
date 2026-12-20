@@ -16,7 +16,7 @@ A release replaces the whole system, not one program. It goes into the spare roo
 
 ## With one root
 
-There is no spare root. `prepare_root(what="update")` installs the release into the running system. It needs the level `change`, and the person is asked every time, with the release and the command. The release's kernel becomes the default boot entry and takes effect at the next start: `restart()` does it, after the person says yes. There is no other root to go back to, so `reinstall=true` is the way to try again. `what="copy"` and `discard` have no meaning with one root.
+There is no spare root. `prepare_root(what="update")` installs the release into the running system. It needs the level `change`, and the person is asked every time, with the release and the command. The release's kernel becomes the default boot entry and takes effect at the next start: `restart()` does it, after the person says yes. There is no other root to go back to, so `reinstall=true` is the way to try again. `what="copy"`, `discard` and `fresh` have no meaning with one root. `allow_no_unlock=true` goes into `recupdate apply` the same way as for a spare root.
 
 ## When the new root does not start well
 

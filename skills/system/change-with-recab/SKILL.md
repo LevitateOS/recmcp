@@ -27,5 +27,7 @@ The one after it goes back to the old root by itself. `system` then lists `root_
 - Both roots share `/etc` and `/home`. Going back undoes no setting and brings back no file. `undo_settings(path="/etc/chrony.conf")` sets one file back to what the system ships, at the next start. The changed file is moved aside, not deleted.
 - Software installed in the spare root may bring accounts and first-time files of its own into `/etc` and `/var`. They stay when the root is copied again.
 - `prepare_root(what="copy", discard=true)` throws away what somebody changed in the spare root by hand. The person is asked.
+- `prepare_root(what="copy", fresh=true)` makes the spare root's file system anew, when it is broken or not this installation's: everything on it is erased. The person is asked, whatever the grant.
+- `prepare_root(what="update", allow_no_unlock=true)` accepts a release initramfs without the unlock step. On an encrypted installation the spare root then does not start unless the person replaces its initramfs first, so use it only when the person says they will. The person is asked, whatever the grant.
 - `recab status` shows the roots from a shell; `recab compare` says how alike they are.
 - With one root there is no spare: `install` with `for` `everyone` changes the running system, after the person says yes.

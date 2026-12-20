@@ -357,7 +357,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "prepare_root",
         title: "Prepare the spare root",
-        description: "Fills the spare root, so that the running system stays as it is: `copy` makes it a copy of the running root, `update` installs the newest release into it, and `reinstall` (with `update`) installs the release it has again. Nothing there is active until the computer starts into that root. It needs the level `prepare`, which the person gives with `sudo recmcp allow prepare`, and then asks nobody. `discard` throws away what somebody changed in the spare root by hand, and the person is asked first. On a computer with one root only `update` works: it installs the release into the running system, with the level `change` (`sudo recmcp allow change`), and the person is asked every time; the release's kernel becomes the default boot entry and takes effect at the next start, and there is no other root to go back to. It returns a run at once: follow it with `run_status`.",
+        description: "Fills the spare root, so that the running system stays as it is: `copy` makes it a copy of the running root, `update` installs the newest release into it, and `reinstall` (with `update`) installs the release it has again. Nothing there is active until the computer starts into that root. It needs the level `prepare`, which the person gives with `sudo recmcp allow prepare`, and then asks nobody. `discard` throws away what somebody changed in the spare root by hand, `fresh` makes its file system anew (everything on it is erased, also a file system that is not this installation's), and `allow_no_unlock` (with `update`) lets the release's initramfs in without the unlock step, so that on an encrypted installation the spare root does not start unless the person replaces its initramfs first; the person is asked first each time, whatever the grant. On a computer with one root only `update` works: it installs the release into the running system, with the level `change` (`sudo recmcp allow change`), and the person is asked every time; the release's kernel becomes the default boot entry and takes effect at the next start, and there is no other root to go back to. It returns a run at once: follow it with `run_status`.",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -370,7 +370,9 @@ pub static TOOLS: &[Tool] = &[
                 json!({
                     "what": {"type": "string", "enum": ["copy", "update"], "description": "`copy` of the running root, or `update` to the newest release."},
                     "discard": {"type": "boolean", "description": "Also throw away changes made by hand in the spare root. The person is asked. Default false."},
-                    "reinstall": {"type": "boolean", "description": "With `update`: install the release the system has again."}
+                    "reinstall": {"type": "boolean", "description": "With `update`: install the release the system has again."},
+                    "fresh": {"type": "boolean", "description": "Create the spare root's file system anew in any case, also over one that is not this installation's: everything on it is erased. The person is asked. Not with one root."},
+                    "allow_no_unlock": {"type": "boolean", "description": "With `update`: accept a release initramfs without the unlock step on an encrypted installation, for a person who replaces it before the spare root starts. The person is asked."}
                 }),
                 &["what"],
             )

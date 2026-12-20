@@ -21,7 +21,10 @@ pub static OPS: &[Op] = &[
     },
     Op {
         name: "recab.copy",
-        arguments: &[Argument::new("discard", Kind::Flag).optional()],
+        arguments: &[
+            Argument::new("discard", Kind::Flag).optional(),
+            Argument::new("fresh", Kind::Flag).optional(),
+        ],
         who: Who::Root,
         answer: Answer::Run {
             events: EventSink::Stderr,
@@ -35,6 +38,8 @@ pub static OPS: &[Op] = &[
         arguments: &[
             Argument::new("reinstall", Kind::Flag).optional(),
             Argument::new("discard", Kind::Flag).optional(),
+            Argument::new("fresh", Kind::Flag).optional(),
+            Argument::new("allow_no_unlock", Kind::Flag).optional(),
         ],
         who: Who::Root,
         answer: Answer::Run {
@@ -100,6 +105,9 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             if call.flag("discard") {
                 arguments.push("--discard-changes".to_string());
             }
+            if call.flag("fresh") {
+                arguments.push("--fresh".to_string());
+            }
             arguments.push("--machine-events".to_string());
             arguments.push("--stop-on-stdin-close".to_string());
             run(
@@ -121,6 +129,12 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             }
             if call.flag("discard") {
                 arguments.push("--discard-changes".to_string());
+            }
+            if call.flag("fresh") {
+                arguments.push("--fresh".to_string());
+            }
+            if call.flag("allow_no_unlock") {
+                arguments.push("--allow-initramfs-without-unlock".to_string());
             }
             arguments.push("--stop-on-stdin-close".to_string());
             arguments.push("--json".to_string());
