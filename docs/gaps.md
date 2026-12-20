@@ -11,39 +11,33 @@ recstrap, reciso).
 
 ## Recipe, for everyone
 
-1. **Sources for everyone.** `change_sources` adds, removes and refreshes the
-   sources of the agent's own account only: it takes no `for`. Software for
-   everyone comes only from the system's own sources, so a new source for
-   everyone still takes `sudo recipe source add`. `put_recipe` covers one case,
-   one recipe file put into the system's own folder; a source at an address, or
-   a folder of recipes, is not covered.
-2. **A system change that was cut off.** After a power cut or a crash,
+1. **A system change that was cut off.** After a power cut or a crash,
    `recipe --system recover` finishes or undoes it. recmcp has nothing for it.
-3. **Cleaning up for everyone.** `clean_up` deletes the downloads, build
+2. **Cleaning up for everyone.** `clean_up` deletes the downloads, build
    material and logs of the agent's own account only.
-4. **History.** The operation `recipe.history` is in `src/ops/recipe.rs`, but no
+3. **History.** The operation `recipe.history` is in `src/ops/recipe.rs`, but no
    tool reaches it, also not for the agent's own account.
 
 ## recupdate
 
-5. **Updating a computer with one root.** The operation `release.apply`
+4. **Updating a computer with one root.** The operation `release.apply`
    (`recupdate apply`) is in `src/ops/system.rs`, but no tool calls it and it is
    no row of the helper's `TABLE`. `prepare_root` works with two roots only. So
    a computer with one root cannot be updated through recmcp at all.
 
 ## recab
 
-6. **The passphrase and the recovery key** of an encrypted installation
+5. **The passphrase and the recovery key** of an encrypted installation
    (`recab passphrase`). Nothing in recmcp.
-7. **A new filesystem for the spare root**, when it is broken or not this
+6. **A new filesystem for the spare root**, when it is broken or not this
    installation's (`recab copy --fresh`, `recab update --fresh`). `prepare_root`
    has no such choice.
-8. **`recab update --allow-no-unlock`**, for an encrypted installation whose
+7. **`recab update --allow-no-unlock`**, for an encrypted installation whose
    initramfs the person replaces before the first start. Nothing in recmcp.
 
 ## recboot
 
-9. **Everything.** recmcp cannot even read what recboot shows: the loader on the
+8. **Everything.** recmcp cannot even read what recboot shows: the loader on the
    EFI system partition, whether Secure Boot is on, and whether the system's key
    is enrolled. `recboot refresh` is not there either.
 

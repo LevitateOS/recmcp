@@ -28,6 +28,12 @@ No recipe for the program? Use the skill `write-a-recipe`.
 - With one root the change goes into the running system at once. It needs the level `change`, and the person is asked.
 - `system` says which level you have. A refusal names the command the person can run: `sudo recmcp allow prepare` or `sudo recmcp allow change`.
 
+## Sources for everyone
+
+- `change_sources(action="add", address="https://github.com/OWNER/NAME", for="everyone")` adds a source to the system's own, which `install(for="everyone")` takes recipes from. `action` `remove` (with `name`) and `refresh` work the same way.
+- It needs the level `change`, and the person is asked every time, `refresh` too: root fetches from the address, and runs the recipes it installs.
+- The address starts with `https://`. A `folder` for everyone must be root's alone with everything in it; a folder you can write is refused. For one recipe use `put_recipe`.
+
 ## Follow the work
 
 Each change returns a run at once. `run_status(run="...", wait_secs=30)` waits for news and gives the end. `run_status()` lists the newest runs. `stop_run(run="...")` stops one. A run goes on after the connection ends, so look at `run_status` before you repeat a call that got no answer.

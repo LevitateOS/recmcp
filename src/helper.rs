@@ -71,6 +71,11 @@ const TABLE: &[Row] = &[
     ("recipe.install", PREPARE, CHANGE, &["place", "name"]),
     ("recipe.update", PREPARE, CHANGE, &["place", "names"]),
     ("recipe.remove", PREPARE, CHANGE, &["place", "name"]),
+    ("recipe.source-add", CHANGE, CHANGE, &["place", "address", "branch", "folder"]),
+    ("recipe.source-remove", CHANGE, CHANGE, &["place", "name"]),
+    ("recipe.refresh", CHANGE, CHANGE, &["place", "source"]),
+    ("recipe.cleanup", PREPARE, CHANGE, &["place", "what"]),
+    ("recipe.cleanup-logs", PREPARE, CHANGE, &["place"]),
     ("services.do", CHANGE, CHANGE, &["action", "unit"]),
     ("network.read", CHANGE, CHANGE, &[]),
     ("network.port", CHANGE, CHANGE, &["open", "zone", "port"]),
@@ -87,7 +92,12 @@ type Row = (
 const PREPARE: Option<Level> = Some(Level::Prepare);
 const CHANGE: Option<Level> = Some(Level::Change);
 /// Where the rows of [`TABLE`] are.
-const SETS: &[&[Op]] = &[ops::recab::OPS, ops::recipe::OPS, ops::system::OPS];
+const SETS: &[&[Op]] = &[
+    ops::recab::OPS,
+    ops::recipe::OPS,
+    ops::recipe::OWN_SOURCES,
+    ops::system::OPS,
+];
 
 /// The longest request, and how long it may take to come.
 const LONGEST: usize = 64 * 1024;
@@ -585,11 +595,17 @@ fn fits(op: &Op, args: &Value, prepared: &Prepared, uid: u32) -> Result<File, Fa
         root_alone(Path::new(program)).map_err(no)?;
     }
     let roots = grant::roots().map_err(no)?;
-    if op.name.starts_with("recipe.") && roots == Roots::Two {
+    // Only what writes into a root needs the spare one to be there.
+    if matches!(op.name, "recipe.install" | "recipe.update" | "recipe.remove") && roots == Roots::Two {
         spare_root()?;
     }
     match op.name {
         "recab.copy" => {}
+        // What these touch is the system's list of sources, or what Recipe
+        // fetches again. A source that is wrong must be removable, so no
+        // check of the other sources goes before them.
+        "recipe.source-remove" | "recipe.refresh" | "recipe.cleanup" | "recipe.cleanup-logs" => {}
+        "recipe.source-add" => everyone_source(args).map_err(no)?,
         "recipe.update" => only_roots_recipes(roots, &texts(&args["names"]))?,
         "recipe.install" | "recipe.remove" | "recab.update" => only_roots_recipes(roots, &[])?,
         _ => limits::check(op.name, args, uid)?,
@@ -601,6 +617,39 @@ fn texts(list: &Value) -> Vec<&str> {
     list.as_array()
         .map(|list| list.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default()
+}
+
+/// What a source for everyone must be: Recipe runs the recipes of the system's
+/// sources as root, from the address or the folder, and again at every update.
+/// So an address is fetched over https only, and a folder is root's alone, with
+/// everything in it. Both sides ask: the tool before anybody is asked, and the
+/// helper because nobody may have.
+pub(crate) fn everyone_source(args: &Value) -> Result<(), String> {
+    if let Some(address) = args["address"].as_str() {
+        if !address.starts_with("https://") {
+            return Err(format!(
+                "a source for everyone is fetched over https only, and `{}` is not: root would take recipes from whoever answers there. Name the address with `https://`, or the person can add it with `sudo recipe source add`",
+                shown(address)
+            ));
+        }
+    }
+    if let Some(folder) = args["folder"].as_str() {
+        only_roots(Path::new(folder)).map_err(|why| {
+            let path = shown(folder);
+            let safe = path
+                .chars()
+                .all(|each| each.is_ascii_alphanumeric() || "/._-".contains(each));
+            let command = if safe {
+                format!("`sudo chown -R root:root {path} && sudo chmod -R go-w {path}`")
+            } else {
+                "`sudo chown -R root:root` and `sudo chmod -R go-w` on that folder".to_string()
+            };
+            format!(
+                "the folder {path} is not root's alone, and {why}. Recipe would run its recipes as root for everyone, and installs are refused from a folder that others can write. `put_recipe` puts one recipe into the system's own recipes instead. Or the person makes the folder root's with {command}, and then the source can be added"
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// One change at a time, for all accounts together, since there is one system
@@ -877,7 +926,7 @@ fn source(file: &Path) -> Result<Source, String> {
 /// That a folder and all that is in it is root's alone, and on one of the
 /// system's own file systems: a person can have a disk image of their own
 /// mounted, and everything in it is whoever's they like.
-fn only_roots(folder: &Path) -> Result<(), String> {
+pub(crate) fn only_roots(folder: &Path) -> Result<(), String> {
     let ours: Vec<u64> = ["/", "/usr", "/etc", STORE, SPARE]
         .iter()
         .filter_map(|path| mount_of(Path::new(path)))

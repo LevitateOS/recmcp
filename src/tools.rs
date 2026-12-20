@@ -663,7 +663,10 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "change_sources",
         title: "Change where recipes come from",
-        description: "`add` a source (an `address` or a `folder`), `remove` one (`name`), or `refresh` the lists (all, or one `name`). Adding and removing ask the person. Recipes from a folder you wrote are installed like any other, and the question says they are from that folder.",
+        description: sys(
+            "`add` a source (an `address` or a `folder`), `remove` one (`name`), or `refresh` the lists (all, or one `name`). Adding and removing ask the person. Recipes from a folder you wrote are installed like any other, and the question says they are from that folder.",
+            "`add` a source (an `address` or a `folder`), `remove` one (`name`), or `refresh` the lists (all, or one `name`). Adding and removing ask the person. Recipes from a folder you wrote are installed like any other, and the question says they are from that folder. With `for` `everyone` it is the system's own sources, which `install` with `for` `everyone` takes recipes from and runs as root: it needs the level `change` (`sudo recmcp allow change`) and the person is asked every time, also for `refresh`. An address for everyone must start with `https://`, and a folder for everyone must be root's alone with everything in it; for one recipe `put_recipe` is the way.",
+        ),
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -673,13 +676,16 @@ pub static TOOLS: &[Tool] = &[
         open_world: true,
         input: || {
             obj(
-                json!({
-                    "action": {"type": "string", "enum": ["add", "remove", "refresh"]},
-                    "address": text_schema("For `add`: a repository on github.com or gitlab.com, or the address its files are fetched from."),
-                    "branch": text_schema("For `add` with an `address`: the branch its list of recipes is on. Without it: main."),
-                    "folder": text_schema("For `add`: a folder of recipes on this computer, as an absolute path."),
-                    "name": text_schema("For `remove`: the source. For `refresh`: only this source.")
-                }),
+                with_for(
+                    json!({
+                        "action": {"type": "string", "enum": ["add", "remove", "refresh"]},
+                        "address": text_schema("For `add`: a repository on github.com or gitlab.com, or the address its files are fetched from."),
+                        "branch": text_schema("For `add` with an `address`: the branch its list of recipes is on. Without it: main."),
+                        "folder": text_schema("For `add`: a folder of recipes on this computer, as an absolute path."),
+                        "name": text_schema("For `remove`: the source. For `refresh`: only this source.")
+                    }),
+                    "`me` (the default): this account's own sources. `everyone`: the system's own sources, under the grant of level `change`.",
+                ),
                 &["action"],
             )
         },
@@ -689,7 +695,10 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "clean_up",
         title: "Clean up",
-        description: "Deletes downloads, build leftovers or old logs. Recipe fetches or makes the first two again when they are needed. `name` limits it to one program, and then the person is asked, because the cleanup of the recipe itself runs too.",
+        description: sys(
+            "Deletes downloads, build leftovers or old logs. Recipe fetches or makes the first two again when they are needed. `name` limits it to one program, and then the person is asked, because the cleanup of the recipe itself runs too.",
+            "Deletes downloads, build leftovers or old logs. Recipe fetches or makes the first two again when they are needed. `name` limits it to one program, and then the person is asked, because the cleanup of the recipe itself runs too. With `for` `everyone` it cleans what the system's own changes left (downloads, build material, logs), under the grant, and asks nobody; it takes no `name`, because the recipe's own cleanup would run as root.",
+        ),
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -699,10 +708,13 @@ pub static TOOLS: &[Tool] = &[
         open_world: false,
         input: || {
             obj(
-                json!({
-                    "what": {"type": "string", "enum": ["downloads", "build", "logs"]},
-                    "name": text_schema("Only this program.")
-                }),
+                with_for(
+                    json!({
+                        "what": {"type": "string", "enum": ["downloads", "build", "logs"]},
+                        "name": text_schema("Only this program. Not with `for` `everyone`.")
+                    }),
+                    "`me` (the default): what this account's own software left. `everyone`: what the system's own changes left.",
+                ),
                 &["what"],
             )
         },
@@ -1846,7 +1858,15 @@ fn plan_simple(op: &'static Op, args: Value, text: String, yes: &str, no: &str) 
 }
 
 fn plan_source(op: &'static Op, args: Value) -> Result<Plan, Stop> {
-    let here = at();
+    let everyone = args.get("place").and_then(Value::as_str) == Some("everyone");
+    let here = if everyone { format!("for everyone on {}", mcp::system()) } else { at() };
+    // What the person types: root's, for the system's own sources.
+    let sudo = if everyone { "sudo " } else { "" };
+    let then = if everyone {
+        "Recipes from it can then be installed for everyone, and Recipe runs them as root."
+    } else {
+        "Recipes from it can then be found and installed. Each install is asked about again, and says that the recipe is from this source."
+    };
     let one = |key: &str| args.get(key).and_then(Value::as_str).map(clean::visible);
     match op.name {
         "recipe.source-add" => {
@@ -1859,17 +1879,17 @@ fn plan_source(op: &'static Op, args: Value) -> Result<Plan, Stop> {
                         return Err(bad("The address has characters that are not plain ASCII letters, digits and signs, and the person could take it for another one. Write it in its `xn--` form."));
                     }
                     match one("branch") {
-                        Some(branch) => (format!("Address: {address}\nBranch: {branch}"), format!("recipe source add {address} --branch {branch}")),
-                        None => (format!("Address: {address}"), format!("recipe source add {address}")),
+                        Some(branch) => (format!("Address: {address}\nBranch: {branch}"), format!("{sudo}recipe source add {address} --branch {branch}")),
+                        None => (format!("Address: {address}"), format!("{sudo}recipe source add {address}")),
                     }
                 }
-                (None, Some(folder)) => (format!("Folder: {folder}"), format!("recipe source add --path {folder}")),
+                (None, Some(folder)) => (format!("Folder: {folder}"), format!("{sudo}recipe source add --path {folder}")),
                 _ => return Err(bad("`add` needs an `address` or a `folder`, one of the two.")),
             };
             plan_simple(
                 op,
                 args,
-                format!("Add a source of recipes {here}:\n{what}\nRecipes from it can then be found and installed. Each install is asked about again, and says that the recipe is from this source.\nCommand: {command}"),
+                format!("Add a source of recipes {here}:\n{what}\n{then}\nCommand: {command}"),
                 "Add it",
                 "Do not add it",
             )
@@ -1879,9 +1899,23 @@ fn plan_source(op: &'static Op, args: Value) -> Result<Plan, Stop> {
             plan_simple(
                 op,
                 args,
-                format!("Remove the source of recipes {name} {here}.\nPrograms already installed from it stay.\nCommand: recipe source remove {name}"),
+                format!("Remove the source of recipes {name} {here}.\nPrograms already installed from it stay.\nCommand: {sudo}recipe source remove {name}"),
                 "Remove it",
                 "Do not remove it",
+            )
+        }
+        // Asked about only for everyone: root fetches from the sources' addresses.
+        "recipe.refresh" => {
+            let (what, command) = match one("source") {
+                Some(source) => (format!("the list of the source {source}"), format!("sudo recipe refresh {source}")),
+                None => ("the lists of every remote source of the system".to_string(), "sudo recipe refresh".to_string()),
+            };
+            plan_simple(
+                op,
+                args,
+                format!("Fetch {what} {here}.\nRoot fetches them from the sources' addresses, and the recipes they name can then be installed for everyone. Nothing is installed.\nCommand: {command}"),
+                "Fetch it",
+                "Do not fetch it",
             )
         }
         _ => Err(bad("That is not a change of sources.")),
@@ -2187,8 +2221,9 @@ fn remove(arguments: &Value, caller: &Caller) -> Out {
 }
 
 fn change_sources(arguments: &Value, caller: &Caller) -> Out {
-    let a = args(arguments, "change_sources", &["action", "address", "branch", "folder", "name"])?;
-    let (op, change) = match a.need("action")? {
+    let a = args(arguments, "change_sources", &takes(&["action", "address", "branch", "folder", "name"]))?;
+    #[cfg_attr(not(feature = "system"), allow(unused_mut))]
+    let (op, mut change) = match a.need("action")? {
         "add" => {
             let mut change = Map::new();
             for key in ["address", "branch", "folder"] {
@@ -2208,6 +2243,10 @@ fn change_sources(arguments: &Value, caller: &Caller) -> Out {
         }
         _ => return Err(bad("`action` is `add`, `remove` or `refresh`.")),
     };
+    #[cfg(feature = "system")]
+    if a.everyone()? {
+        change["place"] = json!("everyone");
+    }
     let op = op_named(caller, op)?;
     let plan = plan_op(caller, op, &change)?;
     let started = go(caller, "change_sources", &plan, None)?;
@@ -2215,8 +2254,9 @@ fn change_sources(arguments: &Value, caller: &Caller) -> Out {
 }
 
 fn clean_up(arguments: &Value, caller: &Caller) -> Out {
-    let a = args(arguments, "clean_up", &["what", "name"])?;
-    let (op, change) = match a.need("what")? {
+    let a = args(arguments, "clean_up", &takes(&["what", "name"]))?;
+    #[cfg_attr(not(feature = "system"), allow(unused_mut))]
+    let (op, mut change) = match a.need("what")? {
         what @ ("downloads" | "build") => {
             let mut change = Map::new();
             change.insert("what".to_string(), json!(what));
@@ -2228,6 +2268,13 @@ fn clean_up(arguments: &Value, caller: &Caller) -> Out {
         "logs" => ("recipe.cleanup-logs", json!({})),
         _ => return Err(bad("`what` is `downloads`, `build` or `logs`.")),
     };
+    #[cfg(feature = "system")]
+    if a.everyone()? {
+        if a.text("name")?.is_some() {
+            return Err(refused("`name` is only for your own software (`for` `me`): for everyone the recipe's own cleanup would run as root. Call `clean_up` with `for` `everyone` and no `name`, which cleans all of it. Nothing was changed."));
+        }
+        change["place"] = json!("everyone");
+    }
     let op = op_named(caller, op)?;
     let plan = plan_op(caller, op, &change)?;
     let started = go(caller, "clean_up", &plan, None)?;

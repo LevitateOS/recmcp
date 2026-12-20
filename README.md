@@ -36,10 +36,11 @@ alone, and 2025-11-25 and 2025-06-18, which begin with `initialize`.
 ## The question
 
 `src/ask.rs` decides which changes need a yes, and it is the only place that can
-allow one. Nothing needs a yes to read, to stop a run, to fetch a source's list
-again, or to delete downloads, build material and logs. Everything else does,
-and so does `clean_up` with a `name`, because the cleanup of that recipe runs
-then.
+allow one. Nothing needs a yes to read, to stop a run, to fetch the list of a source of
+the account's own again, or to delete downloads, build material and logs
+(also the system's, with `for` `everyone`). Everything else does, and so does
+`clean_up` with a `name`, because the cleanup of that recipe runs then, and so
+does `change_sources` for everyone, `refresh` included.
 
 - A question is made of checked facts (`recipe info --json`): every program with
   its version and its source, every other recipe that runs because it is needed,
@@ -120,7 +121,7 @@ hours unless they say otherwise:
 | | Two roots | One root |
 | --- | --- | --- |
 | `sudo recmcp allow prepare` | fills the spare root: `prepare_root`, and `install`, `update` and `remove` with `for` `everyone`. Nothing there is active until the computer starts into it | there is no spare root, so this level is not given |
-| `sudo recmcp allow change` | also `start_root`, `undo_settings`, `service`, `firewall`, `put_recipe` and `restart` | `install`, `update` and `remove` with `for` `everyone`, in the running system, and `service`, `firewall`, `put_recipe` and `restart` |
+| `sudo recmcp allow change` | also `start_root`, `undo_settings`, `service`, `firewall`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` | `install`, `update` and `remove` with `for` `everyone`, in the running system, and `service`, `firewall`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` |
 
 `sudo recmcp allow` lists what is given, and `sudo recmcp allow none` takes it
 back. Each change of the running system asks the person in the chat, and so does

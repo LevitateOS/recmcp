@@ -37,6 +37,12 @@ const GRANTED: &str = "The grant of this account allowed it, so nobody was asked
 pub(super) fn plan_everyone(caller: &Caller, op: &'static Op, args: &Value) -> Result<Plan, Stop> {
     let checked = ops::check(op, args, caller.side.by())?;
     let mut args = checked.args();
+    if matches!(
+        op.name,
+        "recipe.source-add" | "recipe.source-remove" | "recipe.refresh" | "recipe.cleanup" | "recipe.cleanup-logs"
+    ) {
+        return other_everyone(op, args);
+    }
     let names = match op.name {
         "recipe.install" | "recipe.remove" => vec![text_of(&args, "name")],
         "recipe.update" => texts_of(&args, "names"),
@@ -78,6 +84,32 @@ pub(super) fn plan_everyone(caller: &Caller, op: &'static Op, args: &Value) -> R
         nothing: None,
         left_out: Vec::new(),
     })
+}
+
+/// A change for everyone that is not about one program: the system's sources,
+/// and what its changes left behind. A missing grant is said first, then what
+/// no grant covers, and only then the question, which is asked every time for
+/// the sources, and never for a cleanup (it deletes what Recipe fetches or makes
+/// again).
+fn other_everyone(op: &'static Op, args: Value) -> Result<Plan, Stop> {
+    helper::may(op, &args)?;
+    let plan = match op.name {
+        "recipe.source-add" => {
+            helper::everyone_source(&args).map_err(|why| refused(format!("Nothing was changed: {why}.")))?;
+            super::plan_source(op, args)?
+        }
+        "recipe.source-remove" | "recipe.refresh" => super::plan_source(op, args)?,
+        _ => Plan {
+            op,
+            args,
+            question: None,
+            approvals: Vec::new(),
+            programs: Vec::new(),
+            nothing: None,
+            left_out: Vec::new(),
+        },
+    };
+    Ok(plan)
 }
 
 /// The question of a change for everyone that goes into the running system.

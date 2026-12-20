@@ -23,6 +23,10 @@ const JSON_SCHEMA: Schema = Schema::Version(1);
 /// Where Recipe keeps the system's recipes, sources and records.
 const SYSTEM_STORE: &str = "/var/lib/recipe";
 
+/// Where a system change keeps its downloads, build material and logs
+/// (`producer_dirs` in Recipe's system route).
+const SYSTEM_STATE: &str = "/var/lib/recipe/system-producer/state";
+
 const PLACE: Argument = Argument::new("place", Kind::Place);
 const NAME: Argument = Argument::new("name", Kind::Name);
 const NAMES: Argument = Argument::new("names", Kind::Names);
@@ -186,10 +190,11 @@ pub static OPS: &[Op] = &[
     Op {
         name: "recipe.cleanup",
         arguments: &[
+            PLACE.optional(),
             NAME.optional(),
             Argument::new("what", Kind::Cleanup).optional(),
         ],
-        who: Who::Person,
+        who: Who::MeOrRoot,
         answer: Answer::Run {
             events: EventSink::Stderr,
             stoppable: true,
@@ -199,8 +204,8 @@ pub static OPS: &[Op] = &[
     },
     Op {
         name: "recipe.cleanup-logs",
-        arguments: &[],
-        who: Who::Person,
+        arguments: &[PLACE.optional()],
+        who: Who::MeOrRoot,
         answer: Answer::Run {
             events: EventSink::Stderr,
             stoppable: false,
@@ -221,8 +226,8 @@ pub static OPS: &[Op] = &[
     },
     Op {
         name: "recipe.refresh",
-        arguments: &[Argument::new("source", Kind::Source).optional()],
-        who: Who::Person,
+        arguments: &[PLACE.optional(), Argument::new("source", Kind::Source).optional()],
+        who: Who::MeOrRoot,
         answer: Answer::Run {
             events: EventSink::Stderr,
             stoppable: false,
@@ -251,16 +256,29 @@ const ADD_ARGUMENTS: &[Argument] = &[
     Argument::new("folder", Kind::Folder).optional(),
 ];
 const REMOVE_ARGUMENTS: &[Argument] = &[Argument::new("name", Kind::Source)];
+/// The same for the account's own store, which can be asked for `everyone` too.
+const OWN_ADD_ARGUMENTS: &[Argument] = &[
+    PLACE.optional(),
+    Argument::new("address", Kind::Address).optional(),
+    Argument::new("branch", Kind::Other(check_branch)).optional(),
+    Argument::new("folder", Kind::Folder).optional(),
+];
+const OWN_REMOVE_ARGUMENTS: &[Argument] =
+    &[PLACE.optional(), Argument::new("name", Kind::Source)];
 const SOURCES_ANSWER: Answer = Answer::Run {
     events: EventSink::Stderr,
     stoppable: false,
 };
 
-const fn sources(who: Who) -> [Op; 2] {
+const fn sources(
+    who: Who,
+    add: &'static [Argument],
+    remove: &'static [Argument],
+) -> [Op; 2] {
     [
         Op {
             name: "recipe.source-add",
-            arguments: ADD_ARGUMENTS,
+            arguments: add,
             who,
             answer: SOURCES_ANSWER,
             changes: true,
@@ -268,7 +286,7 @@ const fn sources(who: Who) -> [Op; 2] {
         },
         Op {
             name: "recipe.source-remove",
-            arguments: REMOVE_ARGUMENTS,
+            arguments: remove,
             who,
             answer: SOURCES_ANSWER,
             changes: true,
@@ -277,11 +295,13 @@ const fn sources(who: Who) -> [Op; 2] {
     ]
 }
 
-/// Changing the sources of the account's own store.
-pub static OWN_SOURCES: &[Op] = &sources(Who::Person);
+/// Changing the sources of the account's own store, and with `place`
+/// `everyone` those of the system's, which only root's helper changes.
+pub static OWN_SOURCES: &[Op] = &sources(Who::MeOrRoot, OWN_ADD_ARGUMENTS, OWN_REMOVE_ARGUMENTS);
 
-/// Changing the sources of the system's store.
-pub static SYSTEM_SOURCES: &[Op] = &sources(Who::Root);
+/// Changing the sources of the system's store, for a program where only root
+/// may ([`crate::Surface::store`] names it).
+pub static SYSTEM_SOURCES: &[Op] = &sources(Who::Root, ADD_ARGUMENTS, REMOVE_ARGUMENTS);
 
 /// The program and the store the commands name.
 struct Programs {
@@ -325,6 +345,15 @@ fn check_together(call: &Call) -> Result<(), Failure> {
             "`{}` takes `keep` only for your own software (`place` `me`); Recipe refuses it for everyone.",
             call.name()
         )));
+    }
+    // The recipe's own cleanup would run as root for everyone.
+    if call.place() == Place::Everyone
+        && call.name() == "recipe.cleanup"
+        && call.text("name").is_some()
+    {
+        return Err(bad_request(
+            "`recipe.cleanup` for everyone takes no `name`: the recipe's own cleanup would run as root. Clean up without a name, which cleans all of it.",
+        ));
     }
     match call.name() {
         "recipe.source-add" if call.text("address").is_some() == call.text("folder").is_some() => {
@@ -557,17 +586,25 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
                 _ => {}
             }
             arguments.extend(seen);
+            let title = if everyone {
+                arguments.extend(words(&["--state-dir", SYSTEM_STATE]));
+                format!("{title}, for everyone")
+            } else {
+                title
+            };
             arguments.push("--stop-on-stdin-close".to_string());
             run(call, programs, arguments, title, EventSink::Stderr, true)
         }
-        "recipe.cleanup-logs" => run(
-            call,
-            programs,
-            words(&["cleanup", "--logs"]),
-            "Deleting the logs".to_string(),
-            EventSink::Stderr,
-            false,
-        ),
+        "recipe.cleanup-logs" => {
+            let mut arguments = words(&["cleanup", "--logs"]);
+            let title = if everyone {
+                arguments.extend(words(&["--state-dir", SYSTEM_STATE]));
+                "Deleting the logs, for everyone"
+            } else {
+                "Deleting the logs"
+            };
+            run(call, programs, arguments, title.to_string(), EventSink::Stderr, false)
+        }
         "recipe.remove-image" => run(
             call,
             programs,
@@ -580,7 +617,7 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             let source = call.text("source");
             let mut arguments = vec!["refresh".to_string()];
             arguments.extend(source.map(str::to_string));
-            let arguments = with_store(arguments, programs);
+            let arguments = with_catalog(arguments, programs, everyone);
             let title = match source {
                 Some(source) => format!("Fetching the list of {source}"),
                 None => "Fetching every source's list".to_string(),
@@ -603,7 +640,7 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
                 }
                 _ => return Err(bad_request("`recipe.source-add` names no source.")),
             }
-            let arguments = with_store(arguments, programs);
+            let arguments = with_catalog(arguments, programs, everyone);
             run(
                 call,
                 programs,
@@ -618,7 +655,7 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             run(
                 call,
                 programs,
-                with_store(words(&["source", "remove", source]), programs),
+                with_catalog(words(&["source", "remove", source]), programs, everyone),
                 format!("Removing the source {source}"),
                 EventSink::Stderr,
                 false,

@@ -35,20 +35,24 @@ const MOST_PASSES: usize = 64;
 
 /// The changes that need no question: they delete what Recipe can fetch or
 /// make again, or fetch a source's list. Every other one is asked about, also
-/// one that nobody thought of here, and so is a cleanup of one program
-/// ([`unasked`]).
+/// one that nobody thought of here, and so is a cleanup of one program, and
+/// fetching the lists of the system's sources ([`unasked`]).
 const UNASKED: &[&str] = &["recipe.cleanup", "recipe.cleanup-logs", "recipe.refresh"];
 
 /// Whether a change goes on without a question. `recipe cleanup NAME` runs the
 /// recipe's own `cleanup` function, which may start programs and reach the
 /// network, so with a name it is asked about; without one no recipe runs.
+/// `recipe refresh` for everyone is root fetching from the addresses of the
+/// system's sources, and is asked about every time.
 fn unasked(binding: &Binding) -> bool {
+    let everyone = binding.args.get("place").and_then(Value::as_str) == Some("everyone");
     UNASKED.contains(&binding.op.name)
         && !(binding.op.name == "recipe.cleanup"
             && binding
                 .args
                 .get("name")
                 .is_some_and(|name| !name.is_null()))
+        && !(binding.op.name == "recipe.refresh" && everyone)
 }
 
 /// Whether a tool's change can need a yes, as the host is told with
@@ -388,6 +392,21 @@ fn fault(text: String) -> Stop {
     ))
 }
 
+/// A word for a shell: as it is where it has only plain characters, else in
+/// single quotes.
+#[cfg(feature = "system")]
+fn quoted(word: &str) -> String {
+    if !word.is_empty()
+        && word
+            .chars()
+            .all(|each| each.is_ascii_alphanumeric() || "/._-:@%+=,".contains(each))
+    {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
 /// What the person types for a change that asks: the one command, or the two,
 /// that do the same.
 #[cfg(feature = "system")]
@@ -412,6 +431,29 @@ pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
         "recab.boot-other" => "sudo recab boot-other".to_string(),
         "recab.keep" => "sudo recab keep".to_string(),
         "recab.settings-reset" => format!("sudo recab settings reset {}", text("path")),
+        "recipe.source-add" => match (text("address"), text("folder")) {
+            (address, "") if text("branch").is_empty() => {
+                format!("sudo recipe source add {}", quoted(address))
+            }
+            (address, "") => format!(
+                "sudo recipe source add {} --branch {}",
+                quoted(address),
+                quoted(text("branch"))
+            ),
+            (_, folder) => format!("sudo recipe source add --path {}", quoted(folder)),
+        },
+        "recipe.source-remove" => format!("sudo recipe source remove {}", quoted(text("name"))),
+        "recipe.refresh" if text("source").is_empty() => "sudo recipe refresh".to_string(),
+        "recipe.refresh" => format!("sudo recipe refresh {}", quoted(text("source"))),
+        "recipe.cleanup" | "recipe.cleanup-logs" => {
+            let part = match (op, text("what")) {
+                ("recipe.cleanup-logs", _) => " --logs",
+                (_, "downloads") => " --downloads",
+                (_, "build") => " --build",
+                _ => "",
+            };
+            format!("sudo recipe cleanup{part} --state-dir /var/lib/recipe/system-producer/state")
+        }
         "recipe.install" => format!("sudo recipe --system install {}", text("name")),
         "recipe.remove" => format!("sudo recipe --system remove {}", text("name")),
         "recipe.update" => format!(
@@ -474,6 +516,11 @@ fn wish(binding: &Binding) -> String {
             one("address").or(one("folder")).unwrap_or_default()
         ),
         "recipe.source-remove" => format!("Remove the recipe source {names} in {here}."),
+        "recipe.refresh" => match one("source") {
+            Some(source) => format!("Fetch the list of the recipe source {source} in {here}."),
+            None => format!("Fetch the lists of every recipe source in {here}."),
+        },
+        "recipe.cleanup-logs" => format!("Run `recipe cleanup --logs` in {here}."),
         "recipes.put" => format!(
             "Put the recipe {} into the system's own recipes of {here}.",
             one("name").unwrap_or_default()
