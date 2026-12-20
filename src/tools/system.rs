@@ -361,14 +361,14 @@ struct Part {
 type Found = Result<Part, String>;
 
 /// The parts of `system` that can be asked for alone.
-const PARTS: &[&str] = &["roots", "release", "services", "disks", "network"];
+const PARTS: &[&str] = &["roots", "release", "services", "disks", "network", "ssh"];
 
 pub(super) fn system(arguments: &Value, caller: &Caller) -> Out {
     let a = args(arguments, "system", &["part"])?;
     let only = match a.text("part")? {
         None => None,
         Some(part) if PARTS.contains(&part) => Some(part),
-        Some(_) => return Err(bad("`part` is `roots`, `release`, `services`, `disks` or `network`.")),
+        Some(_) => return Err(bad("`part` is `roots`, `release`, `services`, `disks`, `network` or `ssh`.")),
     };
     let standing = grant::standing();
     let full = only.is_some();
@@ -395,6 +395,10 @@ pub(super) fn system(arguments: &Value, caller: &Caller) -> Out {
     }
     if wants("network") {
         found.push(("network", "Network", network_part(caller, &standing, full)));
+    }
+    // Only when asked for: root's helper runs sshd for it.
+    if only == Some("ssh") {
+        found.push(("ssh", "SSH", ssh_part(&standing)));
     }
     failed_units.sort();
     failed_units.dedup();
@@ -901,6 +905,78 @@ fn network_part(caller: &Caller, standing: &Standing, full: bool) -> Found {
         });
     }
     Ok(Part { lines, data: network })
+}
+
+// -------------------------------------------------------------------------- ssh
+
+/// The settings of `sshd -T` that say who may sign in, and how.
+const SSH_SETTINGS: &[&str] = &[
+    "port",
+    "listenaddress",
+    "passwordauthentication",
+    "kbdinteractiveauthentication",
+    "pubkeyauthentication",
+    "permitrootlogin",
+    "permitemptypasswords",
+    "authenticationmethods",
+    "allowusers",
+    "allowgroups",
+    "denyusers",
+    "denygroups",
+];
+
+/// How sshd lets people sign in, from `sshd -T`, which only root may run: root's
+/// helper runs it for an account with the level `change`.
+pub(super) fn ssh_settings(standing: &Standing) -> Result<Map<String, Value>, String> {
+    if standing.level < Level::Change {
+        return Err("only root may read sshd's settings. With the level `change` (`sudo recmcp allow change`) root's helper reads them for this account.".to_string());
+    }
+    let answer = helper::read("ssh.read").map_err(|failure| super::sentence(&failure.text, 300))?;
+    let mut settings = Map::new();
+    for line in answer.as_str().unwrap_or_default().lines() {
+        let Some((key, value)) = line.split_once(' ') else { continue };
+        if !SSH_SETTINGS.contains(&key) {
+            continue;
+        }
+        let value = if key == "permitrootlogin" { ops::system::ssh_root_read(value) } else { value };
+        match settings.get_mut(key) {
+            Some(Value::String(before)) => {
+                before.push(' ');
+                before.push_str(value);
+            }
+            _ => {
+                settings.insert(key.to_string(), json!(value));
+            }
+        }
+    }
+    if settings.is_empty() {
+        return Err("sshd said nothing of how people sign in.".to_string());
+    }
+    Ok(settings)
+}
+
+fn ssh_part(standing: &Standing) -> Found {
+    let settings = ssh_settings(standing)?;
+    let get = |key: &str| word(settings.get(key).and_then(Value::as_str).unwrap_or("not said"), 120);
+    let mut lines = vec![
+        format!("Port {}, on {}.", get("port"), get("listenaddress")),
+        format!(
+            "Passwords: {}. Keyboard-interactive (PAM): {}. Keys: {}. Root: {}.",
+            get("passwordauthentication"),
+            get("kbdinteractiveauthentication"),
+            get("pubkeyauthentication"),
+            get("permitrootlogin")
+        ),
+    ];
+    for key in ["permitemptypasswords", "authenticationmethods", "allowusers", "allowgroups", "denyusers", "denygroups"] {
+        if let Some(value) = settings.get(key).and_then(Value::as_str) {
+            if !matches!(value, "any" | "no") {
+                lines.push(format!("{key}: {}.", word(value, 200)));
+            }
+        }
+    }
+    lines.push("`ssh_logins` sets whether a password signs people in, and whether root may.".to_string());
+    Ok(Part { lines, data: Value::Object(settings) })
 }
 
 // ------------------------------------------------------------------------- logs

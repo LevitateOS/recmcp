@@ -91,6 +91,11 @@ enum Command {
     #[command(hide = true)]
     PutRecipe { name: String, text: String },
 
+    /// How sshd lets people sign in. Root's helper runs it for `ssh.logins`.
+    #[cfg(feature = "system")]
+    #[command(hide = true)]
+    PutSshLogins { passwords: String, root: String },
+
     /// Print the document of the pages, or what is wrong with their files.
     #[command(hide = true)]
     View,
@@ -111,6 +116,10 @@ fn main() -> anyhow::Result<()> {
         Some(Command::RootHelper { account }) => helper::main(account),
         #[cfg(feature = "system")]
         Some(Command::PutRecipe { name, text }) => helper::put_recipe(&name, &text),
+        #[cfg(feature = "system")]
+        Some(Command::PutSshLogins { passwords, root }) => {
+            helper::put_ssh_logins(&passwords, &root)
+        }
         Some(Command::View) => {
             let document = web::document(&SURFACE).map_err(anyhow::Error::msg)?;
             print!("{document}");

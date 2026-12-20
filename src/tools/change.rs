@@ -8,7 +8,7 @@
 //! is missing; that there is nothing to do; and only then the question.
 
 use super::spare::Spare;
-use super::system::{network, status};
+use super::system::{network, ssh_settings, status};
 use super::{
     account_name, args, bad, confirmed_name, confirmed_words, failed, go, op_named, plain_word,
     question, read, refused, reply, text_of, texts_of, word, Caller, Doc, Out, Plan, Stop,
@@ -744,4 +744,110 @@ pub(super) fn restart(arguments: &Value, caller: &Caller) -> Out {
         confirmed,
         "restart",
     )
+}
+
+// ------------------------------------------------------------------ ssh_logins
+
+pub(super) fn ssh_logins(arguments: &Value, caller: &Caller) -> Out {
+    let a = args(arguments, "ssh_logins", &["passwords", "root"])?;
+    let Some(passwords) = arguments.get("passwords").and_then(Value::as_bool) else {
+        return Err(bad(
+            "`passwords` is true or false: whether a password signs people in.",
+        ));
+    };
+    let asked_root = a.text("root")?.map(str::to_string);
+    let change = |root: &str| json!({"passwords": passwords, "root": root});
+    // What is wrong with the words, or the level, comes before sshd is asked.
+    may(caller, "ssh.logins", change(asked_root.as_deref().unwrap_or("keys")))?;
+
+    let now = ssh_settings(&grant::standing());
+    let setting = |key: &str| {
+        now.as_ref()
+            .ok()
+            .and_then(|settings| settings.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let root = match asked_root {
+        Some(root) => root,
+        None if setting("permitrootlogin").as_deref() == Some("no") => "no".to_string(),
+        None => "keys".to_string(),
+    };
+    let plan = may(caller, "ssh.logins", change(&root))?;
+    let password_word = if passwords { "yes" } else { "no" };
+    let root_setting = if root == "keys" { "prohibit-password" } else { "no" };
+    if setting("passwordauthentication").as_deref() == Some(password_word)
+        && (passwords || setting("kbdinteractiveauthentication").as_deref() == Some("no"))
+        && setting("permitrootlogin").as_deref() == Some(root_setting)
+    {
+        return nothing(format!(
+            "sshd lets people sign in that way already: PasswordAuthentication {password_word}, PermitRootLogin {root_setting}."
+        ));
+    }
+
+    let mut told = format!("Set how people sign in to {} over SSH:\n", mcp::system());
+    told.push_str(if passwords {
+        "With a password or a key.\n"
+    } else {
+        "With a key only: no password, also not through keyboard-interactive login.\n"
+    });
+    told.push_str(if root == "keys" {
+        "Root: with a key only.\n"
+    } else {
+        "Root: not at all.\n"
+    });
+    match &now {
+        Ok(_) => told.push_str(&format!(
+            "Now: passwords {}, keyboard-interactive {}, root {}.\n",
+            plain_word(&setting("passwordauthentication").unwrap_or_default(), 30),
+            plain_word(&setting("kbdinteractiveauthentication").unwrap_or_default(), 30),
+            plain_word(&setting("permitrootlogin").unwrap_or_default(), 30)
+        )),
+        Err(why) => told.push_str(&format!("What sshd does now could not be read: {why}\n")),
+    }
+    if !passwords {
+        let name = account_name();
+        let keys = crate::account::user_info(crate::account::euid())
+            .and_then(|info| std::fs::read_to_string(info.home.join(".ssh/authorized_keys")).ok())
+            .map(|text| {
+                text.lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                    .count()
+            })
+            .unwrap_or(0);
+        told.push_str(&match keys {
+            0 => format!("The account {name} has no key in ~/.ssh/authorized_keys: it cannot sign in over SSH after this.\n"),
+            1 => format!("The account {name} has one key in ~/.ssh/authorized_keys. An account without one cannot sign in over SSH after this.\n"),
+            keys => format!("The account {name} has {keys} keys in ~/.ssh/authorized_keys. An account without one cannot sign in over SSH after this.\n"),
+        });
+    }
+    if crate::connection().is_some() {
+        told.push_str("The agent that asks this is connected over SSH itself; its session stays.\n");
+    }
+    told.push_str(&format!(
+        "It writes {}, and sshd reloads, which keeps the sessions it has.",
+        ops::system::SSH_LOGINS_FILE
+    ));
+    let (answer, confirmed) = ask_and_do(
+        caller,
+        "ssh_logins",
+        plan,
+        told,
+        "Set it",
+        "Leave it as it is",
+    )?;
+    let mut lines = vec![format!(
+        "sshd now lets people sign in {}, and root {}.",
+        if passwords { "with a password or a key" } else { "with a key only" },
+        if root == "keys" { "with a key only" } else { "not at all" }
+    )];
+    lines.push(match &answer["reloaded"] {
+        Value::Bool(true) => "sshd reloaded: it holds for every new connection.".to_string(),
+        why => format!(
+            "sshd did not reload ({}): it holds once sshd starts again.",
+            plain_word(why.as_str().unwrap_or("it is not running"), 200)
+        ),
+    });
+    done(&lines, confirmed, "set")
 }

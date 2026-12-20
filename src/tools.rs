@@ -211,7 +211,7 @@ pub static TOOLS: &[Tool] = &[
         destructive: false,
         idempotent: true,
         open_world: false,
-        input: || obj(json!({"part": {"type": "string", "enum": ["roots", "release", "services", "disks", "network"], "description": "Only this part, in full."}}), &[]),
+        input: || obj(json!({"part": {"type": "string", "enum": ["roots", "release", "services", "disks", "network", "ssh"], "description": "Only this part, in full. `ssh`, only when asked for: how sshd lets people sign in, which root's helper reads with the level `change`."}}), &[]),
         output: || out(json!({
             "level": {"type": "string"}, "until": {"type": ["integer", "null"]}, "free_sudo": {"type": "boolean"},
             "attention": {"type": "array", "items": {"type": "string"}}, "parts": {"type": "object"}, "data": {}
@@ -643,6 +643,30 @@ pub static TOOLS: &[Tool] = &[
         },
         output: changed,
         run: change::put_recipe,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "ssh_logins",
+        title: "Set how people sign in over SSH",
+        description: "Sets how sshd lets people sign in: with a password, or with a key only; and root with a key only or not at all, never with a password. It writes one settings file of recmcp's own, has sshd check it and reloads sshd, which keeps the sessions it has. A file that sshd refuses, or that another setting overrides, is put back. `system` with `part` `ssh` says what sshd does now. The person is asked first. It needs the level `change` (`sudo recmcp allow change`).",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: true,
+        idempotent: true,
+        open_world: false,
+        input: || {
+            obj(
+                json!({
+                    "passwords": {"type": "boolean", "description": "Whether a password signs people in. False: only a key does, and keyboard-interactive login is off too."},
+                    "root": {"type": "string", "enum": ["no", "keys"], "description": "Whether root may sign in: `keys`, with a key only, or `no`. Without it: `no` where root may not sign in now, else `keys`."}
+                }),
+                &["passwords"],
+            )
+        },
+        output: changed,
+        run: change::ssh_logins,
     },
     #[cfg(feature = "system")]
     Tool {

@@ -432,6 +432,12 @@ pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
             "sudo install -m 644 {name}.rhai /var/lib/recipe/recipes/{name}.rhai",
             name = text("name")
         ),
+        "ssh.logins" => format!(
+            "printf 'PasswordAuthentication {passwords}\\n{keyboard}PermitRootLogin {root}\\n' | sudo tee /etc/ssh/sshd_config.d/01-recmcp-logins.conf && sudo sshd -t && sudo systemctl reload sshd",
+            passwords = if set("passwords") { "yes" } else { "no" },
+            keyboard = if set("passwords") { "" } else { "KbdInteractiveAuthentication no\\n" },
+            root = if text("root") == "keys" { "prohibit-password" } else { "no" },
+        ),
         other => format!("sudo recab, for {other}"),
     }
 }
@@ -477,6 +483,15 @@ fn wish(binding: &Binding) -> String {
         "recipes.put" => format!(
             "Put the recipe {} into the system's own recipes of {here}.",
             one("name").unwrap_or_default()
+        ),
+        "ssh.logins" => format!(
+            "Let people sign in to {here} over SSH {}, and root {}.",
+            if args.get("passwords").and_then(Value::as_bool) == Some(true) {
+                "with a password or a key"
+            } else {
+                "with a key only"
+            },
+            if one("root") == Some("keys") { "with a key only" } else { "not at all" }
         ),
         other => format!("Carry out `{other}` in {here}."),
     };
