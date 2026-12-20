@@ -19,6 +19,7 @@ No recipe for the program? Use the skill `write-a-recipe`.
 
 ## Facts
 
+- `history()` says what was installed, updated and removed in this container, newest first.
 - `installed()` lists what is installed and which programs have an update.
 - `container(what="storage")` shows what takes space; `clean_up(what="downloads")` deletes downloads and build leftovers.
 - `containerfile()` gives the text of a Containerfile that installs the same programs in a new image. It builds nothing.

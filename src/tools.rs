@@ -332,6 +332,27 @@ pub static TOOLS: &[Tool] = &[
         output: || out(json!({"programs": {"type": "array", "items": {"type": "object"}}}), &["programs"]),
         run: installed,
     },
+    Tool {
+        name: "history",
+        title: "What was done to the software",
+        description: sys(
+            "What was installed, updated and removed, newest first, at most 30 entries: when, what, the program, the version before and after, and where its recipe came from.",
+            "What was installed, updated and removed, newest first, at most 30 entries: when, what, the program, the version before and after, and where its recipe came from. `for` `everyone` is the system's own changes, with the root each one went into, installs, updates and removals, and releases that were applied or finished after a cut-off.",
+        ),
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+        input: || obj(
+            with_for(json!({}), "`me` (the default): the changes of this account's own software. `everyone`: those of the system's own."),
+            &[],
+        ),
+        output: || out(json!({"entries": {"type": "array", "items": {"type": "object"}}}), &["entries"]),
+        run: history,
+    },
     #[cfg(feature = "system")]
     Tool {
         name: "prepare_root",
@@ -3273,6 +3294,72 @@ fn installed(arguments: &Value, caller: &Caller) -> Out {
         });
     }
     reply(doc, json!({"programs": programs}))
+}
+
+/// A moment as this computer's clock shows it, `YYYY-MM-DD HH:MM`.
+fn date_words(seconds: u64) -> String {
+    let mut text = [0u8; 32];
+    let length = unsafe {
+        let mut parts: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&(seconds as libc::time_t), &mut parts).is_null() {
+            return format!("second {seconds}");
+        }
+        libc::strftime(text.as_mut_ptr().cast(), text.len(), c"%F %R".as_ptr(), &parts)
+    };
+    String::from_utf8_lossy(&text[..length]).into_owned()
+}
+
+fn history(arguments: &Value, caller: &Caller) -> Out {
+    let a = args(arguments, "history", &takes(&[]))?;
+    let everyone = a.everyone()?;
+    let answer = read(caller, "recipe.history", json!({"place": if everyone { "everyone" } else { "me" }}))?;
+    let all = answer["history"].as_array().cloned().unwrap_or_default();
+    let mut entries = Vec::new();
+    let mut block = String::new();
+    for entry in all.iter().take(30) {
+        let at = entry["at"].as_u64().unwrap_or(0);
+        let (what, package) = (text_of(entry, "what"), text_of(entry, "package"));
+        let (from, to) = (text_of(entry, "from"), text_of(entry, "to"));
+        let (source, root) = (text_of(entry, "source"), text_of(entry, "root"));
+        let versions = match (from.is_empty(), to.is_empty()) {
+            (false, false) => format!(" {} to {}", word(&from, 40), word(&to, 40)),
+            (true, false) => format!(" {}", word(&to, 40)),
+            (false, true) => format!(" {}", word(&from, 40)),
+            (true, true) => String::new(),
+        };
+        block.push_str(&format!(
+            "{} {}{}{}{}{}\n",
+            date_words(at),
+            word(&what, 40),
+            if package.is_empty() { String::new() } else { format!(" {}", word(&package, 80)) },
+            versions,
+            if source.is_empty() { String::new() } else { format!(", from {}", word(&source, 60)) },
+            if root.is_empty() { String::new() } else { format!(", into root {}", word(&root, 60)) },
+        ));
+        let mut item = json!({"at": at, "when": date_words(at), "what": what, "package": package, "from": from, "to": to, "source": source});
+        if !root.is_empty() {
+            item["root"] = json!(root);
+        }
+        entries.push(item);
+    }
+    let mut doc = Doc::new();
+    if all.is_empty() {
+        doc.line(if everyone {
+            "No system change has been recorded yet."
+        } else {
+            "Nothing has been done to this account's software yet."
+        });
+    } else {
+        doc.line(format!(
+            "{} change{}{}, newest first{}.",
+            entries.len(),
+            if entries.len() == 1 { "" } else { "s" },
+            if everyone { " to the system's software" } else { "" },
+            if all.len() > entries.len() { format!(" ({} older ones are not listed)", all.len() - entries.len()) } else { String::new() }
+        ));
+        doc.quoted("the history of the installed programs", &block, 6_000);
+    }
+    reply(doc, json!({"entries": entries}))
 }
 
 #[cfg(not(feature = "system"))]

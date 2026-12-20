@@ -9,24 +9,19 @@ cannot do it through recmcp at any level.
 Not looked at: reclogin, recguest and the programs of the installer (recpart,
 recstrap, reciso).
 
-## Recipe, for everyone
-
-1. **History.** The operation `recipe.history` is in `src/ops/recipe.rs`, but no
-   tool reaches it, also not for the agent's own account.
-
 ## recab
 
-2. **The passphrase and the recovery key** of an encrypted installation
+1. **The passphrase and the recovery key** of an encrypted installation
    (`recab passphrase`). Nothing in recmcp.
-3. **A new filesystem for the spare root**, when it is broken or not this
+2. **A new filesystem for the spare root**, when it is broken or not this
    installation's (`recab copy --fresh`, `recab update --fresh`). `prepare_root`
    has no such choice.
-4. **`recab update --allow-no-unlock`**, for an encrypted installation whose
+3. **`recab update --allow-no-unlock`**, for an encrypted installation whose
    initramfs the person replaces before the first start. Nothing in recmcp.
 
 ## recboot
 
-5. **Everything.** recmcp cannot even read what recboot shows: the loader on the
+4. **Everything.** recmcp cannot even read what recboot shows: the loader on the
    EFI system partition, whether Secure Boot is on, and whether the system's key
    is enrolled. `recboot refresh` is not there either.
 

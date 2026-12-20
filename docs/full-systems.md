@@ -120,9 +120,9 @@ If the account can use `sudo` without a password, no level means anything. The
 
 ## 4. The tools
 
-Twenty-one, and two for the pages. Eleven are AcornOCI's: `show`, `find_recipes`, `read_recipe`,
-`installed`, `install`, `update`, `remove`, `change_sources`, `clean_up`,
-`run_status` and `stop_run`. `install`, `update`, `remove`, `change_sources` and `clean_up` get `for`: `me` or
+Twenty-two, and two for the pages. Twelve are AcornOCI's: `show`, `find_recipes`, `read_recipe`,
+`installed`, `history`, `install`, `update`, `remove`, `change_sources`, `clean_up`,
+`run_status` and `stop_run`. `install`, `update`, `remove`, `history`, `change_sources` and `clean_up` get `for`: `me` or
 `everyone`. For everyone `change_sources` is level `change` and asked every time
 (an address must be https; a folder must be root's alone), and `clean_up` is
 level `prepare` and asks nobody, and takes no `name`.

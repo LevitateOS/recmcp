@@ -19,6 +19,7 @@ No recipe for the program? Use the skill `write-a-recipe`.
 - `install(names=["ripgrep"])`, `update(names=["ripgrep"])` and `remove(names=["ripgrep"])` change only this account. Up to ten names per call.
 - The tool asks the person once, with the whole list. Do not ask them first. After a no, do not try again unless they bring it up.
 - `update()` without names updates every program whose update asks for nothing new, and names the ones that ask for more.
+- `history()` says what was installed, updated and removed, newest first. `history(for="everyone")` is the system's own changes, with the root each went into.
 - `installed()` lists what is installed and which programs have an update. `installed(upstream=true)` also asks the programs' upstreams, which takes longer.
 
 ## For everyone (`for` is `everyone`)
