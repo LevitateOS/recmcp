@@ -427,6 +427,11 @@ pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
             "sudo recab update --reinstall --discard-changes".to_string()
         }
         "recab.update" => "sudo recab update --discard-changes".to_string(),
+        "release.apply" => format!(
+            "sudo recupdate apply{}{}",
+            if set("reinstall") { " --reinstall" } else { "" },
+            if set("allow_no_unlock") { " --allow-initramfs-without-unlock" } else { "" }
+        ),
         "recab.boot-other" if set("cancel") => "sudo recab boot-other --cancel".to_string(),
         "recab.boot-other" => "sudo recab boot-other".to_string(),
         "recab.keep" => "sudo recab keep".to_string(),

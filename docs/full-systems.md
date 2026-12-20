@@ -132,7 +132,7 @@ level `prepare` and asks nobody, and takes no `name`.
 | `system` | Facts: what this computer is, what needs attention, roots, release, services, disks, network, and the level this agent has | look |
 | `logs` | Reads logs by service, time, importance and text | look |
 | `recover` | Finishes or undoes a system change that a power cut or a crash cut off (`recipe --system recover`, never `--abandon`) | prepare, and change with one root (asked) |
-| `prepare_root` | Fills the spare root: a copy of the running one, or the newest release | prepare |
+| `prepare_root` | Fills the spare root: a copy of the running one, or the newest release. With one root: installs the newest release into the running system (`recupdate apply`), asked every time | prepare, and change with one root |
 | `start_root` | Starts the spare root at the next boot, once; takes that back; or keeps the running root as the default | change |
 | `undo_settings` | Sets one file in `/etc` back to what the system ships; applies at the next boot | change |
 | `service` | Starts, stops, restarts, enables or disables a service | change |

@@ -336,7 +336,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "prepare_root",
         title: "Prepare the spare root",
-        description: "Fills the spare root, so that the running system stays as it is: `copy` makes it a copy of the running root, `update` installs the newest release into it, and `reinstall` (with `update`) installs the release it has again. Nothing there is active until the computer starts into that root. It needs the level `prepare`, which the person gives with `sudo recmcp allow prepare`, and then asks nobody. Only on a computer with two roots. `discard` throws away what somebody changed in the spare root by hand, and the person is asked first. It returns a run at once: follow it with `run_status`.",
+        description: "Fills the spare root, so that the running system stays as it is: `copy` makes it a copy of the running root, `update` installs the newest release into it, and `reinstall` (with `update`) installs the release it has again. Nothing there is active until the computer starts into that root. It needs the level `prepare`, which the person gives with `sudo recmcp allow prepare`, and then asks nobody. `discard` throws away what somebody changed in the spare root by hand, and the person is asked first. On a computer with one root only `update` works: it installs the release into the running system, with the level `change` (`sudo recmcp allow change`), and the person is asked every time; the release's kernel becomes the default boot entry and takes effect at the next start, and there is no other root to go back to. It returns a run at once: follow it with `run_status`.",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,

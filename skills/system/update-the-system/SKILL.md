@@ -1,6 +1,6 @@
 ---
 name: update-the-system
-description: Update the whole system to the newest release on a computer with two roots, and know what to do when the new root does not start well. Use when system says an update is ready, or the person asks for a new release.
+description: Update the whole system to the newest release, on a computer with two roots or with one, and know what to do when the new root does not start well. Use when system says an update is ready, or the person asks for a new release.
 ---
 
 # Update the whole system
@@ -14,6 +14,10 @@ A release replaces the whole system, not one program. It goes into the spare roo
 3. Start into it, with the level `change`: `start_root(what="next")`, then `restart()`. The person is asked both times.
 4. After the start, read `system()`. When nothing needs attention, the new root becomes the default by itself once startup finished well. `recab health` from a shell reports how startup ended.
 
+## With one root
+
+There is no spare root. `prepare_root(what="update")` installs the release into the running system. It needs the level `change`, and the person is asked every time, with the release and the command. The release's kernel becomes the default boot entry and takes effect at the next start: `restart()` does it, after the person says yes. There is no other root to go back to, so `reinstall=true` is the way to try again. `what="copy"` and `discard` have no meaning with one root.
+
 ## When the new root does not start well
 
 - The start after it goes back to the old root by itself. `system` lists `root_fell_back` among what needs attention, and the computer runs the old release.
@@ -25,4 +29,4 @@ A release replaces the whole system, not one program. It goes into the spare roo
 ## Facts
 
 - An update brings settings along: `recab settings restore` brings back the `/etc` that was saved before an update. `sudo recab status` names the saved ones. It is for the person: it changes files that decide who gets in.
-- With one root there is no spare root to go back to, so `prepare_root` is not for it. The person installs the release into the running system in a terminal: `recupdate check` asks the update channel, `sudo recupdate apply` installs it.
+- With one root the person can also do it in a terminal: `recupdate check` asks the update channel, `sudo recupdate apply` installs it.

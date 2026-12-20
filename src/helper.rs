@@ -65,6 +65,7 @@ const TABLE: &[Row] = &[
     ("recab.status", PREPARE, None, &[]),
     ("recab.copy", PREPARE, None, &["discard"]),
     ("recab.update", PREPARE, None, &["reinstall", "discard"]),
+    ("release.apply", None, CHANGE, &["reinstall", "allow_no_unlock"]),
     ("recab.boot-other", CHANGE, None, &["cancel"]),
     ("recab.keep", CHANGE, None, &[]),
     ("recab.settings-reset", CHANGE, None, &["path"]),
@@ -177,11 +178,16 @@ fn row(name: &str, args: &Value) -> Result<(&'static Op, Level), Failure> {
         Roots::One => *one,
     }
     .ok_or_else(|| {
+        let (has, for_those) = match grant::roots() {
+            Ok(Roots::Two) => ("two roots", "one"),
+            _ => ("one root", "two"),
+        };
         refused(format!(
-            "Nothing was changed: this computer has one root, and `{name}` is for those with two.{}",
+            "Nothing was changed: this computer has {has}, and `{name}` is for those with {for_those}.{}",
             match name {
-                "recab.update" => " The person can install the newest release into the running system in a terminal: `sudo recupdate apply`.",
+                "recab.update" => " `prepare_root` with `what` `update` installs the newest release into the running system.",
                 "recab.copy" => " `install`, `update` and `remove` with `for` `everyone` change the running system.",
+                "release.apply" => " `prepare_root` with `what` `update` installs the newest release into the spare root.",
                 _ => "",
             }
         ))
@@ -612,7 +618,7 @@ fn fits(op: &Op, args: &Value, prepared: &Prepared, uid: u32) -> Result<File, Fa
         "recipe.source-add" => everyone_source(args).map_err(no)?,
         "recipe.update" => only_roots_recipes(roots, &texts(&args["names"]))?,
         // Recover may run the root's effects recipe, as an install does.
-        "recipe.install" | "recipe.remove" | "recab.update" | "recipe.recover" => {
+        "recipe.install" | "recipe.remove" | "recab.update" | "recipe.recover" | "release.apply" => {
             only_roots_recipes(roots, &[])?
         }
         _ => limits::check(op.name, args, uid)?,

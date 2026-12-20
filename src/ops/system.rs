@@ -31,7 +31,10 @@ pub static OPS: &[Op] = &[
     },
     Op {
         name: "release.apply",
-        arguments: &[],
+        arguments: &[
+            Argument::new("reinstall", Kind::Flag).optional(),
+            Argument::new("allow_no_unlock", Kind::Flag).optional(),
+        ],
         who: Who::Root,
         answer: Answer::Run {
             events: EventSink::Stdout,
@@ -381,8 +384,22 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
         "release.apply" => run(
             call,
             &programs.recupdate,
-            words(&["apply", "--json"]),
-            "Installing the newest release".to_string(),
+            {
+                let mut arguments = words(&["apply", "--json"]);
+                if call.flag("reinstall") {
+                    arguments.push("--reinstall".to_string());
+                }
+                if call.flag("allow_no_unlock") {
+                    arguments.push("--allow-initramfs-without-unlock".to_string());
+                }
+                arguments
+            },
+            if call.flag("reinstall") {
+                "Installing the release again into the running system"
+            } else {
+                "Installing the newest release into the running system"
+            }
+            .to_string(),
             EventSink::Stdout,
             false,
         ),

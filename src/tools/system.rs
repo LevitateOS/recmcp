@@ -334,6 +334,9 @@ pub(super) fn recover(arguments: &Value, caller: &Caller) -> Out {
 pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
     let a = args(arguments, "prepare_root", &["what", "discard", "reinstall"])?;
     let (discard, reinstall) = (a.flag("discard")?, a.flag("reinstall")?);
+    if grant::roots() == Ok(Roots::One) {
+        return one_root(caller, a.need("what")?, discard, reinstall);
+    }
     let (name, title) = match a.need("what")? {
         "copy" if reinstall => return Err(bad("`reinstall` goes with `what` `update`.")),
         "copy" => ("recab.copy", "Making the spare root a copy of the running root."),
@@ -386,6 +389,84 @@ pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
         super::next_line(caller, &id)
     });
     reply(doc, json!({"run": id, "confirmed_by": super::confirmed_name(started.confirmed)}))
+}
+
+/// `prepare_root` on a computer with one root: only `update` has a meaning, and
+/// it installs the release into the running system (`recupdate apply`), after
+/// the person says yes. There is no spare root to copy into or to throw away.
+fn one_root(caller: &Caller, what: &str, discard: bool, reinstall: bool) -> Out {
+    match what {
+        "copy" => {
+            return Err(refused(
+                "Nothing was changed: this computer has one root, so there is no spare root to copy into. `install`, `update` and `remove` with `for` `everyone` change the running system.",
+            ))
+        }
+        "update" => {}
+        _ => return Err(bad("`what` is `copy` or `update`.")),
+    }
+    if discard {
+        return Err(refused(
+            "Nothing was changed: `discard` throws away changes made by hand in the spare root, and this computer has one root.",
+        ));
+    }
+    let op = op_named(caller, "release.apply")?;
+    let change = if reinstall { json!({"reinstall": true}) } else { json!({}) };
+    let checked = ops::check(op, &change, caller.side.by())?;
+    helper::may(op, &checked.args())?;
+    let question = super::question(release_question(caller, &checked.args()), "Install it", "Do not install it")?;
+    let plan = Plan {
+        op,
+        args: checked.args(),
+        question: Some(question),
+        approvals: Vec::new(),
+        programs: Vec::new(),
+        nothing: None,
+        left_out: Vec::new(),
+    };
+    let started = go(caller, "prepare_root", &plan, None)?;
+    let Some(id) = started.run.clone() else {
+        return Err(super::failed("The change did not start a run. This is a fault in this program."));
+    };
+    let ended = super::quick(caller, &id)?;
+    let mut doc = Doc::new();
+    doc.line(format!(
+        "{} into the running system. Run {id}.",
+        if reinstall { "Installing the release again" } else { "Installing the newest release" }
+    ));
+    doc.line(super::confirmed_words(started.confirmed));
+    doc.line("The release's kernel becomes the default boot entry, and takes effect at the next start: `restart` does it after the person says yes, or they do it when it suits them. There is no other root to go back to.");
+    doc.line(if ended.is_some() {
+        "It has already finished, and it went well.".to_string()
+    } else {
+        super::next_line(caller, &id)
+    });
+    reply(doc, json!({"run": id, "confirmed_by": super::confirmed_name(started.confirmed)}))
+}
+
+/// The question for a release that goes into the running system, from what the
+/// system already knows of the newest one (nothing asks the network).
+fn release_question(caller: &Caller, args: &Value) -> String {
+    let command = crate::ask::in_terminal("release.apply", args);
+    let reinstall = args["reinstall"].as_bool() == Some(true);
+    let mut text = format!("Install a release into the running system of {}:\n", crate::mcp::system());
+    let known = read(caller, "release.known", json!({})).ok();
+    let installed = known.as_ref().map(|known| &known["installed"]);
+    match (reinstall, known.as_ref().and_then(newer_release)) {
+        (true, _) => text.push_str(&format!(
+            "The release this system has, {}, is installed again.\n",
+            installed.map(|each| word(&text_of(each, "version"), 40)).filter(|each| !each.is_empty()).unwrap_or_else(|| "whichever it is".to_string())
+        )),
+        (false, Some(available)) => text.push_str(&format!(
+            "The newest release the daily check found: {} (serial {}){}.\n",
+            word(&text_of(available, "version"), 40),
+            available["serial"].as_u64().unwrap_or(0),
+            if text_of(available, "date").is_empty() { String::new() } else { format!(", of {}", word(&text_of(available, "date"), 20)) }
+        )),
+        (false, None) => text.push_str("The daily check knows of no newer release, or has not run. recupdate asks the update channel itself, and refuses when there is nothing newer.\n"),
+    }
+    text.push_str("All the system's software moves to that release, in the running system. This computer has one root, so there is no other one to go back to.\nThe release's kernel becomes the default boot entry. It takes effect at the next start, which `restart` does after the person says yes.\n");
+    text.push_str(&format!("Command: {command}"));
+    text
 }
 
 /// What is lost by throwing away what was done by hand in the spare root, from
@@ -649,7 +730,7 @@ fn about_part(about: &Value, failed: &mut Vec<String>) -> Part {
 fn roots_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut Vec<String>) -> Found {
     if grant::roots().map_err(|why| format!("{why}."))? == Roots::One {
         return Ok(Part {
-            lines: vec!["This computer has one root, so there is no spare one: `install`, `update` and `remove` with `for` `everyone` change the running system at once, with the level `change` and after the person says yes. `prepare_root`, `start_root` and `undo_settings` are for computers with two.".to_string()],
+            lines: vec!["This computer has one root, so there is no spare one: `install`, `update` and `remove` with `for` `everyone` change the running system at once, with the level `change` and after the person says yes. `prepare_root` with `what` `update` installs the newest release into the running system, also with `change` and after the person says yes. `start_root` and `undo_settings` are for computers with two.".to_string()],
             data: Value::Null,
         });
     }
@@ -831,7 +912,7 @@ fn release_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Fou
         let newest = word(text(available, "version"), 40);
         lines.push(format!("Newest known: {newest}{}.", if text(available, "date").is_empty() { String::new() } else { format!(", of {}", word(text(available, "date"), 20)) }));
         attention.push(if grant::roots() == Ok(Roots::One) {
-            format!("A newer release is known: {newest}. The person installs it into the running system in a terminal: `sudo recupdate apply`.")
+            format!("A newer release is known: {newest}. `prepare_root` with `what` `update` installs it into the running system, after the person says yes.")
         } else if unfinished.is_empty() {
             format!("A newer release is known: {newest}. `prepare_root` with `what` `update` installs it into the spare root.")
         } else {

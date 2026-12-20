@@ -41,9 +41,9 @@ pub(crate) fn text(here: &str) -> String {
              Both roots share /etc and /home: going back to the other root undoes no setting and brings back no file.",
         ),
         Ok(Roots::One) => (
-            "It has one root, so `install` with `for` `everyone` changes the running system at once, after the person says yes. Call `system` first.",
+            "It has one root, so `install` with `for` `everyone`, and `prepare_root` with `what` `update` for a new release, change the running system at once, after the person says yes. Call `system` first.",
             "- `look`, always: read everything, and change this account's own software (`for` `me`).\n\
-             - `change`, from `sudo recmcp allow change`: also software for everyone, `service`, `firewall` and `restart`. There is no other root to go back to.",
+             - `change`, from `sudo recmcp allow change`: also software and releases for everyone, `service`, `firewall` and `restart`. There is no other root to go back to.",
         ),
         Err(_) => (
             "Whether it has one root or two could not be told, so these tools change only this account's own software for now; `system` says why. Call `system` first.",
