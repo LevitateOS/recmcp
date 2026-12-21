@@ -25,6 +25,8 @@ The one after it goes back to the old root by itself. `system` then lists `root_
 ## Facts
 
 - Both roots share `/etc` and `/home`. Going back undoes no setting and brings back no file. `undo_settings(path="/etc/chrony.conf")` sets one file back to what the system ships, at the next start. The changed file is moved aside, not deleted.
+- Before the first lasting change of services (`enable`, `disable`) or of the firewall, the settings in `/etc` are saved by themselves. `sudo recab settings restore NAME` brings them back, all of `/etc` as it was; `sudo recab status` lists the names. The person runs it.
+- Before editing files in `/etc` by hand with `sudo`, run `sudo recab settings save`.
 - Software installed in the spare root may bring accounts and first-time files of its own into `/etc` and `/var`. They stay when the root is copied again.
 - `prepare_root(what="copy", discard=true)` throws away what somebody changed in the spare root by hand. The person is asked.
 - `prepare_root(what="copy", fresh=true)` makes the spare root's file system anew, when it is broken or not this installation's: everything on it is erased. The person is asked, whatever the grant.

@@ -50,7 +50,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// What the helper does, and nothing else: the operation, the level it takes on
 /// an installation with two roots and on one with one (none: it is not done
@@ -115,9 +115,17 @@ const TALKING: u32 = 10;
 /// how many the process that waits for it.
 const ANSWERING: u32 = 90;
 const WAITING: u32 = 100;
+/// How long recab may take to save the settings before a change. With the
+/// change after it (`READ_LIMIT`), it has to fit in [`ANSWERING`].
+const SAVING: Duration = Duration::from_secs(25);
 
 /// Held by a change of the helper from before it starts until it ends.
 const ONE_CHANGE: &str = "/run/recmcp.lock";
+/// When the last change of the settings in /etc was made through the helper:
+/// the file's time of change. In /run, so a restart starts anew.
+const SETTINGS_CHANGED: &str = "/run/recmcp.settings-changed";
+/// Changes of the settings closer together than this share one save point.
+const ONE_STRETCH: Duration = Duration::from_secs(3600);
 /// Where recab keeps the spare root mounted.
 const SPARE: &str = "/run/recab/other";
 /// The system's recipes, sources and records.
@@ -551,6 +559,18 @@ fn carry_out(asked: Do, uid: u32) -> Result<Done, Failure> {
                     }),
                 });
             }
+            if changes_settings(op.name, &asked.args) && grant::roots() == Ok(Roots::Two) {
+                let ran = save_settings(uid, &context).inspect_err(|failure| {
+                    note(
+                        uid,
+                        &format!("{} refused, with {}: {}", op.name, asked.args, failure.text),
+                    );
+                })?;
+                // The save took its time, too.
+                if ran {
+                    covered(uid, &asked.op, &asked.args)?;
+                }
+            }
             // Before it begins: it may take this unit or the log along.
             note(uid, &what("begins"));
             return read
@@ -577,6 +597,69 @@ fn carry_out(asked: Do, uid: u32) -> Result<Done, Failure> {
     let new = started.map_err(|error| failed(format!("The change could not start: {error:#}")))?;
     note(uid, &what(&format!("started as {}", new.run)));
     Ok(json!(new).into())
+}
+
+/// Whether this change stays in /etc after a restart. Both roots share /etc,
+/// so starting the other one does not undo it.
+fn changes_settings(op: &str, args: &Value) -> bool {
+    match op {
+        "network.port" | "network.service" => true,
+        "services.do" => matches!(args["action"].as_str(), Some("enable" | "disable")),
+        _ => false,
+    }
+}
+
+/// Have recab save the settings in /etc, unless a change of them was made in
+/// the last [`ONE_STRETCH`]: a stretch of changes gets one save point, from
+/// before the first of them. Time decides, not a session or anything else the
+/// caller says, since it could say what it likes. Under the one-change lock
+/// only. True when recab was run.
+fn save_settings(uid: u32, context: &Context) -> Result<bool, Failure> {
+    let not = |why: &str| {
+        refused(format!(
+            "Nothing was changed: the settings in /etc could not be saved first, because {}. The person can make this change with sudo in a terminal.",
+            why.trim_end_matches('.')
+        ))
+    };
+    // A time in the future counts as old: the clock was set back.
+    let recent = fs::symlink_metadata(SETTINGS_CHANGED)
+        .and_then(|about| about.modified())
+        .is_ok_and(|at| at.elapsed().is_ok_and(|since| since < ONE_STRETCH));
+    let touch = || {
+        grant::lock(SETTINGS_CHANGED, Duration::ZERO)
+            .ok()
+            .flatten()
+            .map(|file| file.set_modified(SystemTime::now()))
+    };
+    if recent {
+        // Where this fails the stretch ends early, and there is one save more.
+        touch();
+        return Ok(false);
+    }
+    let recab = ops::system::Programs::read(context).recab;
+    root_alone(&recab).map_err(|why| not(&why))?;
+    // recab would wait for its lock while a person's copy or update holds it.
+    limits::nobody_writes().map_err(|_| not("recab or Recipe is writing just now"))?;
+    let command = vec![
+        recab.display().to_string(),
+        "settings".to_string(),
+        "save".to_string(),
+        "--json".to_string(),
+    ];
+    let saved = ops::Read::one(
+        ops::Single::Json(ops::Schema::Version(1)),
+        command,
+        SAVING,
+    )
+    .carry_out_unasked()
+    .map_err(|failure| not(&failure.text))?;
+    // recab saves nothing where there is nothing to protect. Then the next
+    // change asks again.
+    if let Some(name) = saved["name"].as_str() {
+        note(uid, &format!("settings in /etc saved as {name}"));
+        touch();
+    }
+    Ok(true)
 }
 
 /// That a change was allowed, began and did not end well.

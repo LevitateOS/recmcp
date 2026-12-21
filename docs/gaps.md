@@ -16,6 +16,8 @@ the comment above `TABLE` say why they stay with the person.
 
 - `recab settings restore`, which brings back a whole /etc with its passwords,
   accounts and sudo rules.
+- `recab settings save`: no tool; the helper takes one by itself before the
+  first lasting change of services or the firewall.
 - `recab boot-other --unchecked`, which starts a root that recab found broken.
 - `recab passphrase` (and `--recovery-key`). Decided by the owner, 2026-12-21:
   never an agent. It takes the current passphrase or recovery key and the new

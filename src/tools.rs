@@ -613,7 +613,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "service",
         title: "Start or stop a service",
-        description: "Starts, stops or restarts a service of this system now, or lets it start with the computer (`enable`) or not (`disable`). `system` with `part` `services` lists them. The person is asked first. It needs the level `change` (`sudo recmcp allow change`). Services that hold the system together, guard it or keep its log stay with the person, and the answer names the command for them.",
+        description: "Starts, stops or restarts a service of this system now, or lets it start with the computer (`enable`) or not (`disable`). `system` with `part` `services` lists them. The person is asked first. It needs the level `change` (`sudo recmcp allow change`). Services that hold the system together, guard it or keep its log stay with the person, and the answer names the command for them. With two roots the settings in /etc are saved before the first such change; `sudo recab settings restore NAME` brings them back (`sudo recab status` lists the names).",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -637,7 +637,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "firewall",
         title: "Open or close a port",
-        description: "Opens or closes one port, or one service the firewall knows by name, now and after a restart. `system` with `part` `network` says what is open. The person is asked first. It needs the level `change` (`sudo recmcp allow change`).",
+        description: "Opens or closes one port, or one service the firewall knows by name, now and after a restart. `system` with `part` `network` says what is open. The person is asked first. It needs the level `change` (`sudo recmcp allow change`). With two roots the settings in /etc are saved before the first such change; `sudo recab settings restore NAME` brings them back (`sudo recab status` lists the names).",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,

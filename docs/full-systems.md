@@ -64,6 +64,10 @@ logs, disks and the firewall.
   record. So the helper refuses while somebody other than root can write to one of
   them, for instance after a person installed for everyone from a folder in their
   home, and for options it cannot judge, such as `--define`.
+- With two roots, the helper has recab save the settings in `/etc` (`recab
+  settings save`) before a lasting change of services or the firewall, when it
+  made none in the last hour. Where the save fails, nothing is changed. The
+  person brings a save back with `sudo recab settings restore NAME`.
 - **One-root installations have no `prepare`.** A change there touches the running
   system, so it needs `change`, and `allow prepare` says so.
 - **Which of the two it is** takes three signs that agree: the word
