@@ -3,19 +3,11 @@
 Written 2026-12-20, from the commands of the rec* programs that administer an
 installed system (Recipe, recab, recupdate, recboot), held against the tools of
 the full-system build and the rows of the helper's `TABLE` (`src/helper.rs`).
-Each gap below is something that still needs `sudo` in a terminal: an agent
-cannot do it through recmcp at any level.
+There is no open gap: every command of these programs is either a tool or left
+out on purpose below, and what is left out still needs `sudo` in a terminal.
 
 Not looked at: reclogin, recguest and the programs of the installer (recpart,
 recstrap, reciso).
-
-## recab
-
-1. **The passphrase and the recovery key** of an encrypted installation
-   (`recab passphrase`). Nothing in recmcp, and not built until the owner
-   decides whether an agent should ever be able to do it: the command takes the
-   current passphrase or recovery key and the new one, so it takes secrets, and
-   needs a terminal (`--stdin` reads them from standard input).
 
 ## Left out on purpose
 
@@ -25,6 +17,11 @@ the comment above `TABLE` say why they stay with the person.
 - `recab settings restore`, which brings back a whole /etc with its passwords,
   accounts and sudo rules.
 - `recab boot-other --unchecked`, which starts a root that recab found broken.
+- `recab passphrase` (and `--recovery-key`). Decided by the owner, 2026-12-21:
+  never an agent. It takes the current passphrase or recovery key and the new
+  one, and a new recovery key is shown once, so the agent would see it and it
+  would stay in its chat. Whoever loses these loses the disks. The person runs
+  `sudo recab passphrase`.
 - `recboot refresh`, which puts a newer systemd-boot on the EFI system partition
   and writes the firmware's boot entries. Decided, 2026-12-21: it runs by itself
   after every start that proved good (`recboot-refresh.service`), and writing the

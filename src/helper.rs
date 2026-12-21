@@ -60,7 +60,9 @@ use std::time::{Duration, Instant};
 ///
 /// Not here on purpose: `recab.settings-restore`, which brings back a whole
 /// `/etc` with the passwords, accounts and sudo rules it had, `unchecked`
-/// of `recab.boot-other`, which starts a root that recab found broken, and
+/// of `recab.boot-other`, which starts a root that recab found broken,
+/// `recab passphrase`, which takes the disks' secrets and shows a new recovery
+/// key (the owner decided that an agent never does it), and
 /// `recboot refresh`, which writes the EFI system partition and the firmware.
 const TABLE: &[Row] = &[
     ("recab.status", PREPARE, None, &[]),

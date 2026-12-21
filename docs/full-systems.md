@@ -96,6 +96,11 @@ refusal names the command (`src/limits.rs`):
   `reclogin.conf` can let a guest in again. Of the files of software installed
   later nobody can know that beforehand. Bringing back the settings saved before an update stays with the person
   altogether, because it brings back old passwords and sudo rules in one step.
+- **The passphrase and the recovery key.** `recab passphrase` takes the current
+  passphrase or recovery key and the new one, and a new recovery key is shown
+  once: an agent would see them and keep them in its chat, and whoever loses
+  them loses the disks. The owner decided on 2026-12-21 that an agent never does
+  it. The person runs `sudo recab passphrase`.
 - **The boot loader.** `recboot refresh` writes the EFI system partition and the
   firmware's boot entries, and a fault there leaves the computer unable to start.
   It runs by itself after every proven start. `system` reads the loader, Secure
