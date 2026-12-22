@@ -101,6 +101,23 @@ pub fn remember_connection() {
     let _ = CONNECTION.set(port);
 }
 
+/// A stand-in for recagent, which `rules` calls: `RECAGENT_BIN` with `--dev`.
+/// Kept like the connection, since the environment is gone later.
+#[cfg(feature = "system")]
+static RECAGENT: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// What `main` does before it serves with `--dev`.
+#[cfg(feature = "system")]
+pub fn remember_stand_ins() {
+    let named = std::env::var_os("RECAGENT_BIN").filter(|named| !named.is_empty());
+    let _ = RECAGENT.set(named.map(PathBuf::from));
+}
+
+#[cfg(feature = "system")]
+pub(crate) fn recagent_stand_in() -> Option<&'static Path> {
+    RECAGENT.get().and_then(Option::as_deref)
+}
+
 #[cfg(feature = "system")]
 pub(crate) fn connection() -> Option<u16> {
     CONNECTION.get().copied().flatten()

@@ -5,6 +5,26 @@ description: Have the agent react by itself when something happens on this compu
 
 # React to an event
 
+Two ways, in this order. Rules of recagent work with no agent program open and nobody signed in. The events this server pushes reach only a program that is running and subscribed.
+
+## Rules: an agent that starts by itself
+
+recagent keeps the rules, watches for the events and starts the agents. This server only passes a rule on. Its tool is `rules`:
+
+```
+rules(what="add", name="nginx-down", event="service_failed", service="nginx", agent="claude", may="look", instructions="nginx failed on this computer. Read its log, find the cause and tell me with tell_person. Change nothing.")
+```
+
+- `rules(what="show")` lists them, with `name` it shows one. `rules(what="try", name="nginx-down")` starts one now. `rules(what="remove", name="nginx-down")` takes one away, `rules(what="off")` stops all and `rules(what="on")` turns them on again.
+- The agent that starts knows nothing of your conversation. Say in `instructions` what happened, what to read first and what it may do.
+- `may` is `look` or `fix`. Ask the person which they want. A `fix` agent is root, and whoever can make the service fail can put text before it: name one `service` or `mount`.
+- `agent` is `claude`, `codex` or `opencode`, or give `command` instead. `opencode` cannot be used with `look`.
+- Each start costs the person's own provider plan. The limits are `longest_minutes`, `pause_minutes` and `per_day`; left out, they are 20, 10 and 3.
+- `add`, `try` and `on` need root, which works without a password inside a mark. Elsewhere the answer is a command: give it to the person, such as `sudo recagent rules on`.
+- recagent sends "started" and "ended" to the person's phone where they set that up with `sudo recmcp messages ntfy`.
+
+## Events in a running agent program
+
 This server pushes four events to a program that subscribes. Nothing subscribes by itself, and recmcp starts no agent: the person sets it up in their agent program. An event gives no rights. Without a grant the agent can only look.
 
 ## The events

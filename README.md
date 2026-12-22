@@ -43,7 +43,9 @@ the account's own again, or to delete downloads, build material and logs
 (also the system's, with `for` `everyone`). Everything else does, and so does
 `clean_up` with a `name`, because the cleanup of that recipe runs then, and so
 does `change_sources` for everyone, `refresh` included. `tell_person`, on a full
-system, changes nothing here and asks nobody.
+system, changes nothing here and asks nobody. Nor does `rules` there: adding,
+trying and turning on recagent's rules need root through `sudo` without a
+password, which is what a mark gives, and recmcp asks no question of its own.
 
 - A question is made of checked facts (`recipe info --json`): every program with
   its version and its source, every other recipe that runs because it is needed,
@@ -147,6 +149,16 @@ them elsewhere, but it can read the topic; the tools never say it. The server
 the messages go through can read them. With a server of your own, an iPhone gets
 them late unless that server is set up for it (`upstream-base-url` in ntfy's
 own settings).
+
+`rules` sets up agents that start by themselves when something happens, with no
+chat open. recagent keeps the rules, watches and starts the agents; recmcp keeps
+nothing and passes its answers on. `what` is `add`, `show`, `try`, `remove`,
+`off` or `on`. It goes through no level and not through root's helper: `add`,
+`try` and `on` run `sudo -n recagent`, and where sudo refuses, the answer is the
+command for a terminal; the others run without root. The instructions go to
+recagent on standard input. Only a recagent that root alone can change is run.
+With `--dev`, `RECAGENT_BIN` and `RECMCP_SUDO` name stand-ins. recagent is in no
+release yet, and the tool was tried against a stand-in only.
 
 `sudo recmcp allow` lists what is given, and `sudo recmcp allow none` takes it
 back. Each change of the running system asks the person in the chat, and so does

@@ -159,6 +159,10 @@ fn main() -> anyhow::Result<()> {
             }
             #[cfg(feature = "system")]
             recmcp::remember_connection();
+            #[cfg(feature = "system")]
+            if cli.dev {
+                recmcp::remember_stand_ins();
+            }
             mcp::serve_with(
                 SURFACE,
                 mcp::Options {

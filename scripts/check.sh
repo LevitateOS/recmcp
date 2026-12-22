@@ -1,8 +1,8 @@
 #!/bin/sh
 # The quick checks of recmcp, in one command, for both builds (the container's
 # and the full system's): clippy and the skills against the program.
-# Skips the lines about `recipe` and `recab` where those are not installed
-# ($RECIPE_BIN, $RECAB_BIN and $RECUPDATE_BIN name them).
+# Skips the lines about `recipe`, `recab` and `recagent` where those are not
+# installed ($RECIPE_BIN, $RECAB_BIN, $RECUPDATE_BIN and $RECAGENT_BIN name them).
 set -eu
 cd "$(dirname "$0")/.."
 for features in "" "--features system"; do

@@ -29,6 +29,8 @@ use std::time::Duration;
 #[cfg(feature = "system")]
 mod change;
 #[cfg(feature = "system")]
+mod rules;
+#[cfg(feature = "system")]
 mod spare;
 #[cfg(feature = "system")]
 mod system;
@@ -722,6 +724,45 @@ pub static TOOLS: &[Tool] = &[
         },
         output: || out(json!({"sent": {"type": "boolean"}}), &["sent"]),
         run: tell_person,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "rules",
+        title: "Start an agent when something happens",
+        description: "The rules of recagent: when a service fails, a disk fills, a release appears or a root falls back, start an agent program with your instructions, also with nobody signed in and no chat open. `what`: `add` (a `name` that exists is replaced), `show` (all, or one `name`), `try` (start it now), `remove`, `off` and `on` (all rules). A rule `may` `look` (changes nothing, the default) or `fix` (its agent is root). Without limits: 20 minutes a run, 10 between starts, 3 starts a day. recagent keeps the rules and decides what is allowed. `add`, `try` and `on` need root through sudo without a password, as inside a mark; where that fails the answer is the command for a terminal.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: true,
+        input: || {
+            obj(
+                json!({
+                    "what": {"type": "string", "enum": ["add", "show", "try", "remove", "off", "on"]},
+                    "name": text_schema("The rule's name: up to 40 letters, digits, `-` and `_`. For `add`, `try`, `remove`; with `show`, only that rule."),
+                    "event": {"type": "string", "enum": rules::EVENTS, "description": "For `add`: what wakes the rule."},
+                    "service": text_schema("With `service_failed`: only this service, such as `nginx`."),
+                    "mount": text_schema("With `disk_nearly_full`: only the disk mounted here, such as `/home`."),
+                    "agent": {"type": "string", "enum": rules::AGENTS, "description": "The agent program to start. This or `command`. recagent refuses `opencode` with `look`."},
+                    "command": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Another program and its arguments, which reads the instructions on standard input. This or `agent`."},
+                    "instructions": text_schema("For `add`: the task, in the words of the person or yours, at most 16 KiB. The agent has nothing of this conversation: say what to read first and what to do."),
+                    "may": {"type": "string", "enum": ["look", "fix"], "description": "Default `look`."},
+                    "longest_minutes": {"type": "integer", "minimum": 1, "description": "The longest run."},
+                    "pause_minutes": {"type": "integer", "minimum": 1, "description": "The shortest time between two starts."},
+                    "per_day": {"type": "integer", "minimum": 1, "description": "The most starts a day."}
+                }),
+                &["what"],
+            )
+        },
+        output: || out(json!({
+            "what": {"type": "string"},
+            "on": {"type": "boolean"},
+            "stopped": {"type": "boolean"},
+            "rules": {"type": "array", "items": {"type": "object"}}
+        }), &["what"]),
+        run: rules::rules,
     },
     Tool {
         name: "change_sources",

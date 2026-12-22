@@ -401,7 +401,7 @@ fn fault(text: String) -> Stop {
 /// A word for a shell: as it is where it has only plain characters, else in
 /// single quotes.
 #[cfg(feature = "system")]
-fn quoted(word: &str) -> String {
+pub(crate) fn quoted(word: &str) -> String {
     if !word.is_empty()
         && word
             .chars()

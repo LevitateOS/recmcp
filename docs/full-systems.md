@@ -133,7 +133,7 @@ If the account can use `sudo` without a password, no level means anything. The
 
 ## 4. The tools
 
-Twenty-two, and two for the pages. Twelve are AcornOCI's: `show`, `find_recipes`, `read_recipe`,
+Twenty-four, and two for the pages. Twelve are AcornOCI's: `show`, `find_recipes`, `read_recipe`,
 `installed`, `history`, `install`, `update`, `remove`, `change_sources`, `clean_up`,
 `run_status` and `stop_run`. `install`, `update`, `remove`, `history`, `change_sources` and `clean_up` get `for`: `me` or
 `everyone`. For everyone `change_sources` is level `change` and asked every time
@@ -152,6 +152,8 @@ level `prepare` and asks nobody, and takes no `name`.
 | `firewall` | Opens or closes a port or a service | change |
 | `put_recipe` | Puts a recipe the agent wrote into the system's own recipe folder (`local:NAME` for everyone), after Recipe validated it | change |
 | `restart` | Restarts the computer | change |
+| `tell_person` | Sends the person a message on their phone, once they set that up | look |
+| `rules` | Sets up recagent's rules, which start an agent when something happens (section 9) | none: `sudo -n`, as in a mark |
 
 Not here: `container`, `containerfile`, `read_file`, `write_file` and
 `run_command`. An agent on the computer, or one with SSH to it, has a shell and
@@ -259,3 +261,9 @@ runs two commands of recmcp as children, so that the code exists once.
 
 Neither needs root's helper or a grant: `events` only reads, and `tell` sends only
 where the person set it up.
+
+The tool `rules` is how an agent sets up recagent's rules (`what`: `add`, `show`,
+`try`, `remove`, `off`, `on`). recmcp keeps nothing of them: recagent decides and
+refuses. A rule needs root through `sudo`, which a mark has, and nobody is asked;
+it does not go through root's helper or recmcp's levels. Where `sudo -n` refuses,
+the answer is the command the person types.

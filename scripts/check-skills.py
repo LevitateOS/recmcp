@@ -12,7 +12,8 @@ what is packed in it:
     event;
   - every command line (`recipe ...`, `recab ...`, `recmcp ...`, with or
     without sudo) names a subcommand and options that the program's --help has.
-    recipe, recab and recupdate come from $RECIPE_BIN, $RECAB_BIN and $RECUPDATE_BIN or the path; where
+    recipe, recab, recupdate and recagent come from $RECIPE_BIN, $RECAB_BIN,
+    $RECUPDATE_BIN and $RECAGENT_BIN or the path; where
     they are not there their lines are skipped, and the output says so.
 """
 import hashlib
@@ -132,7 +133,7 @@ def check_command(skill, line, programs):
     words = line.split()
     if words and words[0] == "sudo":
         words = words[1:]
-    if not words or words[0] not in ("recipe", "recab", "recupdate", "recmcp"):
+    if not words or words[0] not in ("recipe", "recab", "recupdate", "recagent", "recmcp"):
         return
     program = programs.get(words[0])
     if program is None:
@@ -200,7 +201,7 @@ def main():
     if os.path.exists(source):
         words |= set(re.findall(r'"([a-z]+(?:_[a-z]+)+)"', open(source).read()))
     programs = {"recmcp": binary}
-    for name in ("recipe", "recab", "recupdate"):
+    for name in ("recipe", "recab", "recupdate", "recagent"):
         found = os.environ.get(name.upper() + "_BIN") or shutil.which(name)
         if found:
             programs[name] = found
@@ -249,7 +250,7 @@ def main():
                         if wanted and text_value is not None and text_value not in wanted:
                             bad(folder, f"`{span}`: `{key}` is one of {wanted}, not `{text_value}`")
                 continue
-            if kind == "line" or re.match(r"(sudo )?(recipe|recab|recupdate|recmcp) ", span):
+            if kind == "line" or re.match(r"(sudo )?(recipe|recab|recupdate|recagent|recmcp) ", span):
                 check_command(folder, span, programs)
             if kind == "span":
                 for word in re.findall(r"\b[a-z]+_[a-z_]+\b", span):
