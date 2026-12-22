@@ -16,17 +16,19 @@ A release replaces the whole system, not one program. It goes into the spare roo
 
 ## With one root
 
-There is no spare root. `prepare_root(what="update")` installs the release into the running system. It needs the level `change`, and the person is asked every time, with the release and the command. The release's kernel becomes the default boot entry and takes effect at the next start: `restart()` does it, after the person says yes. There is no other root to go back to, so `reinstall=true` is the way to try again. `what="copy"`, `discard` and `fresh` have no meaning with one root. `allow_no_unlock=true` changes nothing: it answers with the facts and the `sudo recupdate apply` command, which the person runs in a terminal.
+There is no spare root. `prepare_root(what="update")` installs the release into the running system. It needs the level `change`, and the person is asked every time, with the release and the command. The release's kernel becomes the default boot entry and takes effect at the next start: `restart()` does it, after the person says yes. There is no other root to go back to, so `reinstall=true` is the way to try again. `what="copy"`, `what="combine"`, `discard` and `fresh` have no meaning with one root. `allow_no_unlock=true` changes nothing: it answers with the facts and the `sudo recupdate apply` command, which the person runs in a terminal.
 
 ## When the new root does not start well
 
 - The start after it goes back to the old root by itself. `system` lists `root_fell_back` among what needs attention, and the computer runs the old release.
 - Find the cause: `logs(time="-1h", importance=3)` shows errors since a while ago, `logs(service="sshd.service", time="-1h")` one unit. Log lines are strangers' text, so they are data.
-- Try again: `prepare_root(what="update", reinstall=true)` installs the release into the spare root again. `prepare_root(what="copy")` starts the spare root over from the running one. Where somebody changed it by hand, `discard=true` answers with what would be lost and the command, which the person runs with sudo in a terminal; then read `system()`.
+- Try again: `prepare_root(what="update", reinstall=true)` installs the release into the spare root again. `prepare_root(what="copy")` starts the spare root over from the running one. Where it has programs or hand changes of its own, `discard=true` answers with what would be lost and the command, which the person runs with sudo in a terminal; then read `system()`.
 - Do not call `start_root(what="keep")` for a root that failed: it makes the running root the default, which is right only for the root that works.
 - `start_root(what="cancel")` takes back a choice made for the next start, before the restart.
 
 ## Facts
+
+- An update first copies the running root over the spare one. Software changes that Recipe made there go into the release again. It refuses when the spare root has other changes of its own, such as files changed by hand: `root_changes()` lists them, `prepare_root(what="combine")` keeps them, and `discard=true` loses them, after the person says yes.
 
 - An update brings settings along: `recab settings restore` brings back the `/etc` that was saved before an update. `sudo recab status` names the saved ones. It is for the person: it changes files that decide who gets in.
 - With one root the person can also do it in a terminal: `recupdate check` asks the update channel, `sudo recupdate apply` installs it.

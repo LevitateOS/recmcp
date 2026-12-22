@@ -110,7 +110,8 @@ refusal names the command (`src/limits.rs`):
   It runs by itself after every proven start. `system` reads the loader, Secure
   Boot and the key (`part` `boot`), and says when the person should run it.
 - **The next root.** Only one that recab finds fit to start. `--unchecked` stays
-  with the person.
+  with the person. A root that only lacks changes of the running system starts
+  with `older`, after a question that names them.
 - **A restart** is refused while a change is going on, also one the person started
   in a terminal: the helper takes the locks of recab and Recipe and holds them
   until the restart. It is refused in the first two minutes after a start too, so
@@ -133,7 +134,7 @@ If the account can use `sudo` without a password, no level means anything. The
 
 ## 4. The tools
 
-Twenty-four, and two for the pages. Twelve are AcornOCI's: `show`, `find_recipes`, `read_recipe`,
+Twenty-six, and two for the pages. Twelve are AcornOCI's: `show`, `find_recipes`, `read_recipe`,
 `installed`, `history`, `install`, `update`, `remove`, `change_sources`, `clean_up`,
 `run_status` and `stop_run`. `install`, `update`, `remove`, `history`, `change_sources` and `clean_up` get `for`: `me` or
 `everyone`. For everyone `change_sources` is level `change` and asked every time
@@ -145,8 +146,10 @@ level `prepare` and asks nobody, and takes no `name`.
 | `system` | Facts: what this computer is, what needs attention, roots, release, services, disks, network, and the level this agent has | look |
 | `logs` | Reads logs by service, time, importance and text | look |
 | `recover` | Finishes or undoes a system change that a power cut or a crash cut off (`recipe --system recover`, never `--abandon`) | prepare, and change with one root (asked) |
-| `prepare_root` | Fills the spare root: a copy of the running one, or the newest release. With one root: installs the newest release into the running system (`recupdate apply`), asked every time | prepare, and change with one root |
+| `root_changes` | What each root has that the other lacks, hand changes included, and what a combine would do | prepare |
+| `prepare_root` | Fills the spare root: a copy of the running one, both roots combined, or the newest release. With one root: installs the newest release into the running system (`recupdate apply`), asked every time | prepare, and change with one root |
 | `start_root` | Starts the spare root at the next boot, once; takes that back; or keeps the running root as the default | change |
+| `copy_when` | Sets when a spare root that is only behind is copied over by itself | change |
 | `undo_settings` | Sets one file in `/etc` back to what the system ships; applies at the next boot | change |
 | `service` | Starts, stops, restarts, enables or disables a service | change |
 | `firewall` | Opens or closes a port or a service | change |
@@ -174,9 +177,10 @@ and that `system` is the first call. The rest says:
 1. Read `system` first. It names what needs attention.
 2. Change the spare root, not the running one. Nothing there is active until the
    computer starts into it.
-3. Copy first when the spare root is older than the running one. `prepare_root`
-   refuses to discard changes somebody made there by hand; only the person can
-   discard them, with sudo in a terminal.
+3. A spare root that is only behind is copied over before the next change. One
+   with changes of its own is not overwritten: `root_changes` lists them and
+   `prepare_root` can combine both. Only the person can drop them, or choose a
+   side where both roots changed the same thing, with sudo in a terminal.
 4. `/etc` and `/home` are shared. Going back to the other root does not undo a
    setting or bring back a file.
 5. After a restart, read `system` again and compare.
@@ -198,11 +202,12 @@ that hangs very early still needs the power button.
 - **look**: as on AcornOCI. Each install, update or removal of the person's own
   software is a question.
 - **prepare**: no question for each change, because the grant was the yes and the
-  result can be thrown away. Three things no grant covers: discarding hand-made
-  changes in the spare root, making its file system anew (`fresh`) and accepting
-  an initramfs without the unlock step of an encrypted installation
-  (`allow_no_unlock`). The tools and root's helper refuse them and name the
-  command, and the person runs it with sudo in a terminal.
+  result can be thrown away. Four things no grant covers: discarding what only
+  the spare root has (`discard`), choosing which side of a clash stays (`take`),
+  making its file system anew (`fresh`) and accepting an initramfs without the
+  unlock step of an encrypted installation (`allow_no_unlock`). The tools and
+  root's helper refuse them and name the command, and the person runs it with
+  sudo in a terminal.
 - **change**: always a question, with the facts. Stopping SSH, closing its port or
   the connection in use says so in the question (recweb REQ-14).
 - **Nobody there**, as in a scheduled job: `prepare` works, on two roots. What needs a question is

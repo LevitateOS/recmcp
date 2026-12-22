@@ -427,7 +427,22 @@ pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
             if set("allow_no_unlock") { " --allow-initramfs-without-unlock" } else { "" }
         ),
         "recab.boot-other" if set("cancel") => "sudo recab boot-other --cancel".to_string(),
+        "recab.boot-other" if set("older") => "sudo recab boot-other --older".to_string(),
         "recab.boot-other" => "sudo recab boot-other".to_string(),
+        "recab.combine" => {
+            let mut command = "sudo recab combine".to_string();
+            for (key, root) in [("take_a", "A"), ("take_b", "B")] {
+                let ids = args.get(key).and_then(Value::as_array);
+                for id in ids.into_iter().flatten().filter_map(Value::as_str) {
+                    command.push_str(&format!(" --take {root} {}", quoted(id)));
+                }
+            }
+            command
+        }
+        "recab.copy-when" => match args.get("days").and_then(Value::as_u64) {
+            Some(days) => format!("sudo recab copy-when days {days}"),
+            None => "sudo recab copy-when before-change".to_string(),
+        },
         "recab.keep" => "sudo recab keep".to_string(),
         "recab.settings-reset" => format!("sudo recab settings reset {}", text("path")),
         "recipe.source-add" => match (text("address"), text("folder")) {

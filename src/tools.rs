@@ -359,7 +359,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "prepare_root",
         title: "Prepare the spare root",
-        description: "Fills the spare root, so that the running system stays as it is: `copy` makes it a copy of the running root, `update` installs the newest release into it, and `reinstall` (with `update`) installs the release it has again. Nothing there is active until the computer starts into that root. It needs the level `prepare`, which the person gives with `sudo recmcp allow prepare`, and then asks nobody. `discard` (throw away what somebody changed in the spare root by hand), `fresh` (make its file system anew, which erases everything on it) and `allow_no_unlock` (with `update`: let in an initramfs without the unlock step) change nothing here, with any grant: the answer says what would be lost, and the command for the person to run with sudo in a terminal. On a computer with one root only `update` works: it installs the release into the running system, with the level `change` (`sudo recmcp allow change`), and the person is asked every time; the release's kernel becomes the default boot entry and takes effect at the next start, and there is no other root to go back to. It returns a run at once: follow it with `run_status`.",
+        description: "Fills the spare root, so that the running system stays as it is: `copy` makes it a copy of the running root, `combine` does that and then puts back what only the spare root had (programs and files changed by hand), `update` installs the newest release into it, and `reinstall` (with `update`) installs the release it has again. Nothing there is active until the computer starts into that root. It needs the level `prepare`, which the person gives with `sudo recmcp allow prepare`, and then asks nobody. `copy` refuses when the spare root has changes the running system lacks (`root_changes` lists them), and `update` when it has changes nothing would write again. With `combine`, what both roots changed differently clashes, and the call changes nothing: the answer has both sides of each clash. A combine that was cut off is finished by `combine` alone. These change nothing here, with any grant, because they lose what nobody can bring back; the answer says what would be lost, and the command for the person to run with sudo in a terminal: `discard` (overwrite the spare root although it has changes of its own), `take` (with `combine`: the root whose side stays, for each clash), `fresh` (make its file system anew, which erases everything on it) and `allow_no_unlock` (with `update`: let in an initramfs without the unlock step). On a computer with one root only `update` works: it installs the release into the running system, with the level `change` (`sudo recmcp allow change`), and the person is asked every time; the release's kernel becomes the default boot entry and takes effect at the next start, and there is no other root to go back to. It returns a run at once: follow it with `run_status`.",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -370,8 +370,9 @@ pub static TOOLS: &[Tool] = &[
         input: || {
             obj(
                 json!({
-                    "what": {"type": "string", "enum": ["copy", "update"], "description": "`copy` of the running root, or `update` to the newest release."},
-                    "discard": {"type": "boolean", "description": "Throwing away changes made by hand in the spare root. Changes nothing: the answer says what would be lost and the command for the person. Default false."},
+                    "what": {"type": "string", "enum": ["copy", "combine", "update"], "description": "`copy` of the running root, `combine` both roots' changes, or `update` to the newest release."},
+                    "take": {"type": "array", "description": "With `combine`: for each clash, the root whose side the person wants to keep. Changes nothing: the answer says what each choice loses and the command for the person.", "items": {"type": "object", "properties": {"root": {"type": "string", "enum": ["A", "B"]}, "id": {"type": "string", "description": "As `root_changes` names it, such as `package:kitty` or `file:/usr/share/x`."}}, "required": ["root", "id"], "additionalProperties": false}},
+                    "discard": {"type": "boolean", "description": "Overwriting the spare root although it has changes of its own: programs changed only there and files changed by hand there. Changes nothing: the answer says what would be lost and the command for the person. Default false."},
                     "reinstall": {"type": "boolean", "description": "With `update`: install the release the system has again."},
                     "fresh": {"type": "boolean", "description": "Creating the spare root's file system anew, also over one that is not this installation's: everything on it would be erased. Changes nothing: the answer says what would be lost and the command for the person. Not with one root."},
                     "allow_no_unlock": {"type": "boolean", "description": "With `update`: accepting a release initramfs without the unlock step on an encrypted installation. Changes nothing: the answer says what would happen and the command for a person who replaces the initramfs before that root starts."}
@@ -381,6 +382,22 @@ pub static TOOLS: &[Tool] = &[
         },
         output: || out(json!({"run": {"type": "string"}, "confirmed_by": {"type": "string"}}), &["run", "confirmed_by"]),
         run: system::prepare_root,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "root_changes",
+        title: "Compare the two roots' changes",
+        description: "What each root has that the other lacks since the last copy: programs installed, updated or removed, a release, and files changed by hand. `relation` is `same`, `ahead` (only the spare root has changes), `behind` (only the running one), `both` or `unknown`. With `plan` true it also says what `prepare_root` with `what` `combine` would do and what clashes. It reads both roots and changes neither. It needs the level `prepare` (`sudo recmcp allow prepare`) and a computer with two roots.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({"plan": {"type": "boolean", "description": "Also what a combine would do, with its clashes. Default false."}}), &[]),
+        output: || out(json!({"relation": {"type": "string"}, "changes": {"type": "array", "items": {"type": "object"}}, "plan": {"type": ["object", "null"]}}), &["relation", "changes", "plan"]),
+        run: system::root_changes,
     },
     #[cfg(feature = "system")]
     Tool {
@@ -583,7 +600,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "start_root",
         title: "Choose the root that starts",
-        description: "Chooses what the computer starts into, with recab. `next`: the spare root at the next start, once; when that start goes badly, the one after it goes back by itself. `cancel`: takes that back. `keep`: the running root becomes the one that every start goes into. The person is asked first. Nothing restarts: `restart` does. It needs the level `change` (`sudo recmcp allow change`), and a computer with two roots.",
+        description: "Chooses what the computer starts into, with recab. `next`: the spare root at the next start, once; when that start goes badly, the one after it goes back by itself. `cancel`: takes that back. `keep`: the running root becomes the one that every start goes into. `next` refuses a spare root that lacks changes of the running system; `older` true starts it all the same, for a person who wants the older system. The person is asked first. Nothing restarts: `restart` does. It needs the level `change` (`sudo recmcp allow change`), and a computer with two roots.",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -591,9 +608,31 @@ pub static TOOLS: &[Tool] = &[
         destructive: true,
         idempotent: true,
         open_world: false,
-        input: || obj(json!({"what": {"type": "string", "enum": ["next", "cancel", "keep"], "description": "`next`: start the spare root once. `cancel`: take that back. `keep`: make the running root the default."}}), &["what"]),
+        input: || obj(json!({
+            "what": {"type": "string", "enum": ["next", "cancel", "keep"], "description": "`next`: start the spare root once. `cancel`: take that back. `keep`: make the running root the default."},
+            "older": {"type": "boolean", "description": "With `next`: start the spare root although it lacks changes of the running system. Default false."}
+        }), &["what"]),
         output: changed,
         run: change::start_root,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "copy_when",
+        title: "Set when the spare root is copied again",
+        description: "Sets when recab copies the running system over a spare root that is only behind, without being asked: `before-change` (right before the next change of a program, the default, so the older system stays as long as possible) or `days` with `days` (so many days after it fell behind, by a daily job). Either way the older system is gone then. To copy now, use `prepare_root` with `what` `copy`. The person is asked first. It needs the level `change` (`sudo recmcp allow change`), and a computer with two roots.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: true,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({
+            "when": {"type": "string", "enum": ["before-change", "days"], "description": "`before-change`, or `days` after it fell behind."},
+            "days": {"type": "integer", "minimum": 1, "maximum": 365, "description": "With `when` `days`."}
+        }), &["when"]),
+        output: changed,
+        run: change::copy_when,
     },
     #[cfg(feature = "system")]
     Tool {

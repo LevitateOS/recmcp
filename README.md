@@ -125,8 +125,8 @@ hours unless they say otherwise:
 
 | | Two roots | One root |
 | --- | --- | --- |
-| `sudo recmcp allow prepare` | fills the spare root: `prepare_root`, `recover` (finishes or undoes a system change that a power cut or a crash cut off), and `install`, `update` and `remove` with `for` `everyone`. Nothing there is active until the computer starts into it | there is no spare root, so this level is not given |
-| `sudo recmcp allow change` | also `start_root`, `undo_settings`, `service`, `firewall`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` | `install`, `update`, `remove`, `recover` and `prepare_root` with `what` `update` (`recupdate apply`), in the running system, and `service`, `firewall`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` |
+| `sudo recmcp allow prepare` | reads what each root has of its own (`root_changes`) and fills the spare root: `prepare_root`, `recover` (finishes or undoes a system change that a power cut or a crash cut off), and `install`, `update` and `remove` with `for` `everyone`. Nothing there is active until the computer starts into it | there is no spare root, so this level is not given |
+| `sudo recmcp allow change` | also `start_root`, `copy_when`, `undo_settings`, `service`, `firewall`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` | `install`, `update`, `remove`, `recover` and `prepare_root` with `what` `update` (`recupdate apply`), in the running system, and `service`, `firewall`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` |
 
 With two roots, the settings in `/etc` are saved before the first lasting change
 of services or the firewall (again after an hour without one, or a restart).

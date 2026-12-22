@@ -1,13 +1,15 @@
 //! The recab operations of PLAN.md 3.2: their rows, and the command each one
 //! runs, in the order `gui/recab/src/client.cpp` gives the arguments. Behind the
-//! feature `system`.
+//! feature `system`. `recab combine` is in no app's order: its `--take` answers
+//! come here as two lists of ids, one for each root.
 
 use super::system::Programs;
 use crate::ops::{
-    bad_request, Answer, Argument, Call, Context, Kind, Op, Prepared, Read, Schema, Single, Who,
-    READ_LIMIT,
+    bad_request, qualified_name, readable, Answer, Argument, Call, Context, Kind, Op, Prepared,
+    Read, Schema, Single, Who, READ_LIMIT,
 };
 use crate::wire::{EventSink, Failure, RunTask};
+use serde_json::Value;
 use std::path::Path;
 
 pub static OPS: &[Op] = &[
@@ -17,6 +19,45 @@ pub static OPS: &[Op] = &[
         who: Who::Best,
         answer: Answer::Json,
         changes: false,
+        build,
+    },
+    Op {
+        name: "recab.changes",
+        arguments: &[],
+        who: Who::Root,
+        answer: Answer::Json,
+        changes: false,
+        build,
+    },
+    Op {
+        name: "recab.combine-plan",
+        arguments: &[],
+        who: Who::Root,
+        answer: Answer::Json,
+        changes: false,
+        build,
+    },
+    Op {
+        name: "recab.combine",
+        arguments: &[
+            Argument::new("take_a", Kind::Other(clash_ids)).optional(),
+            Argument::new("take_b", Kind::Other(clash_ids)).optional(),
+        ],
+        who: Who::Root,
+        answer: Answer::Run {
+            events: EventSink::Stderr,
+            stoppable: true,
+        },
+        changes: true,
+        build,
+    },
+    Op {
+        name: "recab.copy-when",
+        // With `days`, so many days; without, right before the next change.
+        arguments: &[Argument::new("days", Kind::Other(days)).optional()],
+        who: Who::Root,
+        answer: Answer::JsonOrText,
+        changes: true,
         build,
     },
     Op {
@@ -54,6 +95,7 @@ pub static OPS: &[Op] = &[
         arguments: &[
             Argument::new("cancel", Kind::Flag).optional(),
             Argument::new("unchecked", Kind::Flag).optional(),
+            Argument::new("older", Kind::Flag).optional(),
         ],
         who: Who::Root,
         answer: Answer::Json,
@@ -86,10 +128,49 @@ pub static OPS: &[Op] = &[
     },
 ];
 
+/// The most ids of one root's `--take`.
+const MOST_CLASHES: usize = 64;
+/// The longest `days` recab takes.
+pub(crate) const MOST_DAYS: u64 = 365;
+
+/// What `recab combine --dry-run` names a clash: `package:NAME` or `file:/PATH`.
+fn clash_id(id: &str) -> bool {
+    match id.split_once(':') {
+        Some(("package", name)) => qualified_name(name).is_some_and(|_| !name.contains(':')),
+        Some(("file", path)) => {
+            path.starts_with('/') && path.len() <= 1024 && readable(path, 1024)
+        }
+        _ => false,
+    }
+}
+
+fn clash_ids(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
+    let fine = value.as_array().is_some_and(|ids| {
+        ids.len() <= MOST_CLASHES && ids.iter().all(|id| id.as_str().is_some_and(clash_id))
+    });
+    if !fine {
+        return Err(bad_request(format!(
+            "`{}` takes as `{}` a list of at most {MOST_CLASHES} ids, each `package:NAME` or `file:/PATH`.",
+            op.name, argument.name
+        )));
+    }
+    Ok(value.clone())
+}
+
+fn days(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
+    match value.as_u64() {
+        Some(days) if (1..=MOST_DAYS).contains(&days) => Ok(value.clone()),
+        _ => Err(bad_request(format!(
+            "`{}` takes as `{}` a whole number from 1 to {MOST_DAYS}.",
+            op.name, argument.name
+        ))),
+    }
+}
+
 fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
-    if call.flag("cancel") && call.flag("unchecked") {
+    if call.flag("cancel") && (call.flag("unchecked") || call.flag("older")) {
         return Err(bad_request(
-            "`recab.boot-other` takes `cancel` or `unchecked`, not both.",
+            "`recab.boot-other` takes `cancel` alone.",
         ));
     }
     let programs = &Programs::read(context);
@@ -98,8 +179,44 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
         "recab.status" => read(
             &programs.recab,
             words(&["status", "--json"]),
-            Single::Json(Schema::Version(12)),
+            Single::Json(Schema::Version(13)),
         ),
+        "recab.changes" => read(
+            &programs.recab,
+            words(&["changes", "--json"]),
+            Single::Json(Schema::Version(1)),
+        ),
+        "recab.combine-plan" => read(
+            &programs.recab,
+            words(&["combine", "--dry-run", "--json"]),
+            Single::Json(Schema::Version(1)),
+        ),
+        "recab.combine" => {
+            let mut arguments = vec!["combine".to_string()];
+            let given = call.args();
+            for (key, root) in [("take_a", "A"), ("take_b", "B")] {
+                for id in given[key].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    arguments.extend(words(&["--take", root, id]));
+                }
+            }
+            arguments.push("--machine-events".to_string());
+            arguments.push("--stop-on-stdin-close".to_string());
+            run(
+                call,
+                programs,
+                arguments,
+                "Bringing the changes of both roots into the other root".to_string(),
+                EventSink::Stderr,
+                true,
+            )
+        }
+        "recab.copy-when" => {
+            let arguments = match call.args()["days"].as_u64() {
+                Some(days) => words(&["copy-when", "days", &days.to_string(), "--json"]),
+                None => words(&["copy-when", "before-change", "--json"]),
+            };
+            read(&programs.recab, arguments, Single::JsonOrText)
+        }
         "recab.copy" => {
             let mut arguments = vec!["copy".to_string()];
             if call.flag("discard") {
@@ -154,10 +271,14 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
         }
         "recab.boot-other" => {
             let mut arguments = vec!["boot-other".to_string()];
-            if call.flag("cancel") {
-                arguments.push("--cancel".to_string());
-            } else if call.flag("unchecked") {
-                arguments.push("--unchecked".to_string());
+            for (key, option) in [
+                ("cancel", "--cancel"),
+                ("unchecked", "--unchecked"),
+                ("older", "--older"),
+            ] {
+                if call.flag(key) {
+                    arguments.push(option.to_string());
+                }
             }
             arguments.push("--json".to_string());
             read(&programs.recab, arguments, Single::Json(Schema::Version(1)))

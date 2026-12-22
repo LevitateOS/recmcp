@@ -69,11 +69,15 @@ use std::time::{Duration, Instant, SystemTime};
 /// only yes the helper could trust.
 const TABLE: &[Row] = &[
     ("recab.status", PREPARE, None, &[]),
+    ("recab.changes", PREPARE, None, &[]),
+    ("recab.combine-plan", PREPARE, None, &[]),
+    ("recab.combine", PREPARE, None, &[]),
     ("recboot.status", PREPARE, CHANGE, &[]),
     ("recab.copy", PREPARE, None, &[]),
     ("recab.update", PREPARE, None, &["reinstall"]),
     ("release.apply", None, CHANGE, &["reinstall"]),
-    ("recab.boot-other", CHANGE, None, &["cancel"]),
+    ("recab.boot-other", CHANGE, None, &["cancel", "older"]),
+    ("recab.copy-when", CHANGE, None, &["days"]),
     ("recab.keep", CHANGE, None, &[]),
     ("recab.settings-reset", CHANGE, None, &["path"]),
     ("recipe.install", PREPARE, CHANGE, &["place", "name"]),
@@ -94,7 +98,7 @@ const TABLE: &[Row] = &[
 ];
 /// The arguments of operations of [`TABLE`] that only the person uses, with
 /// sudo in a terminal. No grant covers them.
-const THEIRS: &[&str] = &["discard", "fresh", "allow_no_unlock"];
+const THEIRS: &[&str] = &["discard", "fresh", "allow_no_unlock", "take_a", "take_b"];
 type Row = (
     &'static str,
     Option<Level>,
@@ -204,7 +208,7 @@ fn row(name: &str, args: &Value) -> Result<(&'static Op, Level), Failure> {
             "Nothing was changed: this computer has {has}, and `{name}` is for those with {for_those}.{}",
             match name {
                 "recab.update" => " `prepare_root` with `what` `update` installs the newest release into the running system.",
-                "recab.copy" => " `install`, `update` and `remove` with `for` `everyone` change the running system.",
+                "recab.copy" | "recab.combine" => " `install`, `update` and `remove` with `for` `everyone` change the running system.",
                 "release.apply" => " `prepare_root` with `what` `update` installs the newest release into the spare root.",
                 _ => "",
             }
@@ -538,6 +542,10 @@ fn carry_out(asked: Do, uid: u32) -> Result<Done, Failure> {
     if let Prepared::Read(read) = &prepared {
         if !read.changes() {
             covered(uid, &asked.op, &asked.args)?;
+            // These two wait for recab's lock, and the caller with them.
+            if matches!(op.name, "recab.changes" | "recab.combine-plan") {
+                limits::nobody_writes()?;
+            }
             return read.read().map(Done::from);
         }
     }
@@ -723,7 +731,8 @@ fn fits(op: &Op, args: &Value, prepared: &Prepared, uid: u32) -> Result<File, Fa
         "recipe.source-add" => everyone_source(args).map_err(no)?,
         "recipe.update" => only_roots_recipes(roots, &texts(&args["names"]))?,
         // Recover may run the root's effects recipe, as an install does.
-        "recipe.install" | "recipe.remove" | "recab.update" | "recipe.recover" | "release.apply" => {
+        "recipe.install" | "recipe.remove" | "recab.update" | "recab.combine" | "recipe.recover"
+        | "release.apply" => {
             only_roots_recipes(roots, &[])?
         }
         _ => limits::check(op.name, args, uid)?,
@@ -837,8 +846,8 @@ fn spare_root() -> Result<(), Failure> {
 ///
 /// Recipe runs a recipe of the system by its path, as it finds it: from a
 /// source that is a folder, from its own store, again from where an earlier
-/// change came from when a copy of the root wiped that change (also in the
-/// middle of an update), and from where an installed package came from. A
+/// change came from when an update or a combine puts that change into the new
+/// root, and from where an installed package came from. A
 /// person who once installed from their home left such a path behind, and
 /// their agent can write there: what it put in would run in the next root as
 /// root, or in the running one where there is no other.
@@ -1168,7 +1177,8 @@ pub(crate) fn may(op: &Op, args: &Value) -> Result<Level, Failure> {
 }
 
 /// Read with root's rights what this account may not read itself. Of the
-/// reads [`TABLE`] has `recab.status`, `recboot.status` (the EFI system
+/// reads [`TABLE`] has `recab.status`, `recab.changes` and
+/// `recab.combine-plan` (they read both roots), `recboot.status` (the EFI system
 /// partition may be mounted for root alone), and `network.read`: firewalld tells an
 /// ordinary account its zones and not what they let in.
 pub fn read(name: &'static str) -> Result<Value, Failure> {

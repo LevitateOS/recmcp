@@ -332,9 +332,13 @@ pub(super) fn recover(arguments: &Value, caller: &Caller) -> Out {
 // ----------------------------------------------------------------- prepare_root
 
 pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
-    let a = args(arguments, "prepare_root", &["what", "discard", "reinstall", "fresh", "allow_no_unlock"])?;
+    let a = args(arguments, "prepare_root", &["what", "discard", "reinstall", "fresh", "allow_no_unlock", "take"])?;
     let (discard, reinstall) = (a.flag("discard")?, a.flag("reinstall")?);
     let (fresh, no_unlock) = (a.flag("fresh")?, a.flag("allow_no_unlock")?);
+    let take = takes(arguments)?;
+    if !take.is_empty() && a.need("what")? != "combine" {
+        return Err(bad("`take` goes with `what` `combine`."));
+    }
     if grant::roots() == Ok(Roots::One) {
         return one_root(caller, a.need("what")?, discard, fresh, reinstall, no_unlock);
     }
@@ -343,9 +347,19 @@ pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
         "copy" if no_unlock => return Err(bad("`allow_no_unlock` goes with `what` `update`.")),
         "copy" => ("recab.copy", "Making the spare root a copy of the running root."),
         "update" => ("recab.update", if reinstall { "Installing the release again into the spare root." } else { "Installing the newest release into the spare root." }),
-        _ => return Err(bad("`what` is `copy` or `update`.")),
+        "combine" if discard || reinstall || fresh || no_unlock => {
+            return Err(bad("`what` `combine` takes `take` and nothing else."))
+        }
+        "combine" => ("recab.combine", "Bringing the changes of both roots into the spare root."),
+        _ => return Err(bad("`what` is `copy`, `combine` or `update`.")),
     };
     let mut change = Map::new();
+    for (key, root) in [("take_a", "A"), ("take_b", "B")] {
+        let ids: Vec<&str> = take.iter().filter(|(each, _)| each == root).map(|(_, id)| id.as_str()).collect();
+        if !ids.is_empty() {
+            change.insert(key.to_string(), json!(ids));
+        }
+    }
     for (key, set) in [("discard", discard), ("reinstall", reinstall), ("fresh", fresh), ("allow_no_unlock", no_unlock)] {
         if set {
             change.insert(key.to_string(), json!(true));
@@ -357,6 +371,9 @@ pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
     // What cannot be undone is the person's alone, with or without a grant.
     if discard || fresh || no_unlock {
         return Err(refused(lost(caller, name == "recab.update", &checked.args())));
+    }
+    if name == "recab.combine" {
+        combine_clashes(caller, &take, &checked.args())?;
     }
     helper::may(op, &checked.args())?;
     let plan = Plan {
@@ -376,10 +393,10 @@ pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
     let mut doc = Doc::new();
     doc.line(format!("{title} Run {id}."));
     doc.line(GRANTED);
-    doc.line(if name == "recab.copy" {
-        "The spare root is a copy only when the run has finished. The running system stays as it is, and the spare root starts only if somebody chooses it."
-    } else {
-        "When the run has finished the spare root holds the release, and the next start goes into it, once. Nothing there is active until then: `restart` does it after the person says yes, or they do it when it suits them."
+    doc.line(match name {
+        "recab.copy" => "The spare root is a copy only when the run has finished. The running system stays as it is, and the spare root starts only if somebody chooses it. recab refuses when the spare root has changes of its own: `root_changes` lists them.",
+        "recab.combine" => "The spare root holds both roots' changes only when the run has finished; if it is cut off, the same call finishes it. The running system stays as it is, and the spare root starts only if somebody chooses it, with `start_root`.",
+        _ => "When the run has finished the spare root holds the release, and the next start goes into it, once. Nothing there is active until then: `restart` does it after the person says yes, or they do it when it suits them.",
     });
     doc.line(if ended.is_some() {
         "It has already finished, and it went well.".to_string()
@@ -394,13 +411,13 @@ pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
 /// the person says yes. There is no spare root to copy into or to throw away.
 fn one_root(caller: &Caller, what: &str, discard: bool, fresh: bool, reinstall: bool, no_unlock: bool) -> Out {
     match what {
-        "copy" => {
+        "copy" | "combine" => {
             return Err(refused(
-                "Nothing was changed: this computer has one root, so there is no spare root to copy into. `install`, `update` and `remove` with `for` `everyone` change the running system.",
+                "Nothing was changed: this computer has one root, so there is no spare root to copy or combine into. `install`, `update` and `remove` with `for` `everyone` change the running system.",
             ))
         }
         "update" => {}
-        _ => return Err(bad("`what` is `copy` or `update`.")),
+        _ => return Err(bad("`what` is `copy`, `combine` or `update`.")),
     }
     if discard || fresh {
         return Err(refused(format!(
@@ -481,8 +498,8 @@ fn release_question(caller: &Caller, args: &Value) -> String {
     text
 }
 
-/// The refusal that says what is lost by what cannot be undone in the spare root: throwing away what
-/// was done by hand (`discard`), making its file system anew (`fresh`), and
+/// The refusal that says what is lost by what cannot be undone in the spare root:
+/// throwing away what only it has (`discard`), making its file system anew (`fresh`), and
 /// letting an encrypted system's initramfs in without its unlock step
 /// (`allow_no_unlock`), from what recab says about it, with the command for the
 /// person.
@@ -517,10 +534,17 @@ fn lost(caller: &Caller, update: bool, args: &Value) -> String {
             Ok(status) => {
                 let (booted, other) = (super::plain_word(&text_of(status, "booted"), 20), super::plain_word(&text_of(status, "other"), 20));
                 if discard {
-                    if status["other_changed"].as_bool() == Some(true) {
-                        text.push_str(&format!("Root {other} was changed by hand after recab or Recipe last wrote it. Those changes are lost. `recab compare` lists them.\n"));
-                    } else {
-                        text.push_str(&format!("recab does not report anything changed by hand in root {other}. What is there is overwritten all the same.\n"));
+                    text.push_str(&format!("The programs installed, updated or removed only in root {other} and the files changed by hand there are lost for good, also what a combine that did not finish kept of them.\n"));
+                    match root_read(caller, &standing, "recab.changes") {
+                        Ok(answer) => {
+                            let own = changes_in(&answer["changes"], &other);
+                            if own.is_empty() {
+                                text.push_str(&format!("recab reports no change of its own in root {other} now. What is there is overwritten all the same.\n"));
+                            } else {
+                                text.push_str(&format!("Only in root {other}:\n{}", listed(&own, NAMED)));
+                            }
+                        }
+                        Err(why) => text.push_str(&format!("Which these are could not be read: {why}\n")),
                     }
                 }
                 match (status["other_holds"].as_str(), Spare::read(caller, status).holds()) {
@@ -545,6 +569,199 @@ fn lost(caller: &Caller, update: bool, args: &Value) -> String {
     text
 }
 
+// ----------------------------------------------------- the two roots' changes
+
+/// How many changes a question or a refusal names.
+const NAMED: usize = 8;
+/// How many clashes.
+const CLASHES: usize = 20;
+
+/// `take` of `prepare_root`: which root's side stays, for each clash.
+fn takes(arguments: &Value) -> Result<Vec<(String, String)>, Stop> {
+    let wrong = || bad("`take` is a list of {\"root\": \"A\" or \"B\", \"id\": \"package:NAME\" or \"file:/PATH\"}, one for each clash.");
+    let list = match &arguments["take"] {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(list) => list,
+        _ => return Err(wrong()),
+    };
+    let mut takes: Vec<(String, String)> = Vec::new();
+    for each in list {
+        let (root, id) = match (each["root"].as_str(), each["id"].as_str()) {
+            (Some(root @ ("A" | "B")), Some(id)) if each.as_object().is_some_and(|each| each.len() == 2) => (root, id),
+            _ => return Err(wrong()),
+        };
+        if takes.iter().any(|(_, taken)| taken == id) {
+            return Err(bad("`take` names one id twice."));
+        }
+        takes.push((root.to_string(), id.to_string()));
+    }
+    Ok(takes)
+}
+
+/// One change of a root, as recab's answers have it, in a line.
+pub(super) fn change_line(change: &Value) -> String {
+    let name = word(&text_of(change, "name"), 100);
+    let action = word(&text_of(change, "action"), 20);
+    let hand = if change["by_hand"].as_bool() == Some(true) { " by hand" } else { "" };
+    let version = |key: &str| change[key].as_str().map(|each| word(each, 40));
+    match text_of(change, "kind").as_str() {
+        "files" => format!("{name}: {} files {action}{hand}", change["count"].as_u64().unwrap_or(0)),
+        "file" => format!("{name}: {action}{hand}"),
+        kind => {
+            let name = if kind == "release" { "the release".to_string() } else { name };
+            match (version("from"), version("to")) {
+                (Some(from), Some(to)) if from != to => format!("{name}: {action} from {from} to {to}"),
+                (_, Some(version)) | (Some(version), None) => format!("{name}: {action} {version}"),
+                (None, None) => format!("{name}: {action}"),
+            }
+        }
+    }
+}
+
+/// The lines of the changes only root `root` has.
+pub(super) fn changes_in(changes: &Value, root: &str) -> Vec<String> {
+    changes
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|change| change["root"].as_str() == Some(root))
+        .map(change_line)
+        .collect()
+}
+
+/// The first `most` of `lines`, each with a dash, and how many are left out.
+pub(super) fn listed(lines: &[String], most: usize) -> String {
+    let mut text: String = lines.iter().take(most).map(|line| format!("- {line}\n")).collect();
+    if lines.len() > most {
+        text.push_str(&format!("- and {} more (`root_changes` lists them)\n", lines.len() - most));
+    }
+    text
+}
+
+/// What one side of a clash has, in words.
+fn side(clash: &Value, root: &str) -> String {
+    let side = &clash[root];
+    let what = side["version"].as_str().or(side["description"].as_str()).unwrap_or("nothing");
+    word(what, 60)
+}
+
+fn clash_lines(plan: &Value) -> Vec<String> {
+    plan["clashes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|clash| format!("{}: root A has {}, root B has {}", word(&text_of(clash, "id"), 120), side(clash, "A"), side(clash, "B")))
+        .collect()
+}
+
+/// `what` `combine` with clashes is refused: whichever side stays, the other's
+/// version is lost from the spare root, and that choice is the person's alone.
+/// The refusal has both sides of each clash and the command. Without clashes
+/// nothing is lost that a copy would not lose.
+fn combine_clashes(caller: &Caller, take: &[(String, String)], args: &Value) -> Result<(), Stop> {
+    let plan = root_read(caller, &grant::standing(), "recab.combine-plan");
+    if take.is_empty() {
+        // A plan that cannot be read is left to recab, which refuses clashes
+        // itself: it may be a run that was cut off, which this call finishes.
+        let clashes = plan.map(|plan| clash_lines(&plan)).unwrap_or_default();
+        if clashes.is_empty() {
+            return Ok(());
+        }
+        return Err(refused(format!(
+            "Nothing was changed: both roots changed these, and only one side of each can stay:\n{}Which side stays is the person's choice, and no grant covers it. Show them both sides. They do it in a terminal: `sudo recab combine --dry-run` lists the clashes, and `sudo recab combine` takes one `--take A ID` or `--take B ID` for each. This call with `take` answers with the whole command for their choice.\nAfter the person has run it, read `system`.",
+            listed(&clashes, CLASHES)
+        )));
+    }
+    let command = crate::ask::in_terminal("recab.combine", args);
+    let own = format!("The person does this themselves, in a terminal: `{command}`.\n");
+    let after = "After the person has run it, read `system`.";
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(why) => return Err(refused(format!("Nothing was changed. {own}What it would leave out could not be read: {why} `sudo recab combine --dry-run` lists it. A combine that was cut off is finished by the same call without `take`.\n{after}"))),
+    };
+    let clashes = plan["clashes"].as_array().cloned().unwrap_or_default();
+    if let Some((_, id)) = take.iter().find(|(_, id)| clashes.iter().all(|clash| clash["id"].as_str() != Some(id))) {
+        return Err(refused(format!("Nothing was changed: `{}` is not something both roots changed. `root_changes` with `plan` true lists what is.", word(id, 120))));
+    }
+    let open: Vec<Value> = clashes.iter().filter(|clash| !take.iter().any(|(_, id)| clash["id"].as_str() == Some(id))).cloned().collect();
+    if !open.is_empty() {
+        return Err(refused(format!("Nothing was changed: these clashes have no side in `take` yet, and the person chooses it:\n{}", listed(&clash_lines(&json!({"clashes": open})), CLASHES))));
+    }
+    let (into, from) = (super::plain_word(&text_of(&plan, "into"), 2), super::plain_word(&text_of(&plan, "from"), 2));
+    let lines: Vec<String> = clashes
+        .iter()
+        .map(|clash| {
+            let id = text_of(clash, "id");
+            let root = take.iter().find(|(_, taken)| *taken == id).map_or("", |(root, _)| root.as_str());
+            let other = if root == "A" { "B" } else { "A" };
+            let gone = if other == into { "is lost for good".to_string() } else { format!("stays only in root {other}") };
+            format!("{}: root {root}'s stays ({}); root {other}'s ({}) {gone}", word(&id, 120), side(clash, root), side(clash, other))
+        })
+        .collect();
+    Err(refused(format!(
+        "Nothing was changed. {own}Root {into} becomes a copy of root {from} and gets back what only it had. Where both changed the same thing, one side stays:\n{}Root {from} is not changed.\n{after}",
+        listed(&lines, CLASHES)
+    )))
+}
+
+// --------------------------------------------------------------- root_changes
+
+pub(super) fn root_changes(arguments: &Value, caller: &Caller) -> Out {
+    let a = args(arguments, "root_changes", &["plan"])?;
+    let with_plan = a.flag("plan")?;
+    if grant::roots() == Ok(Roots::One) {
+        return Err(refused("Nothing was read: this computer has one root, so there is nothing to compare."));
+    }
+    let standing = grant::standing();
+    let read = |name| {
+        root_read(caller, &standing, name).map_err(|why| refused(format!("Nothing was changed: {why} It needs the level `prepare` (`sudo recmcp allow prepare`), or the person runs `sudo recab changes`.")))
+    };
+    let changes = read("recab.changes")?;
+    let (booted, other) = (super::plain_word(&text_of(&changes, "booted"), 2), super::plain_word(&text_of(&changes, "other"), 2));
+    let mut doc = Doc::new();
+    doc.line(format!("Root {booted} runs; root {other} is the spare one. {}", relation_words(&text_of(&changes, "relation"), &booted, &other)));
+    for root in [&booted, &other] {
+        let own = changes_in(&changes["changes"], root);
+        if !own.is_empty() {
+            doc.quoted(&format!("recab, only in root {root}"), &listed(&own, 60), 4000);
+        }
+    }
+    if let Some(note) = changes["note"].as_str() {
+        doc.line(format!("recab says: {}", word(note, 300)));
+    }
+    let mut plan = Value::Null;
+    if with_plan {
+        plan = read("recab.combine-plan")?;
+        let clashes = clash_lines(&plan);
+        if clashes.is_empty() {
+            doc.line("A combine would keep everything of both: nothing clashes. `prepare_root` with `what` `combine` does it.");
+        } else {
+            doc.line("A combine needs a side for each of these. The person chooses it and combines in a terminal; `prepare_root` with `what` `combine` and `take` answers with the command:");
+            doc.quoted("recab, clashes", &listed(&clashes, 40), 3000);
+            for clash in plan["clashes"].as_array().into_iter().flatten().take(10) {
+                for root in ["A", "B"] {
+                    let lines = texts_of(&clash[root], "lines");
+                    if !lines.is_empty() {
+                        doc.quoted(&format!("{}, lines only root {root} has", word(&text_of(clash, "id"), 100)), &lines.join("\n"), 1000);
+                    }
+                }
+            }
+        }
+    }
+    reply(doc, json!({"relation": changes["relation"], "changes": changes["changes"], "plan": plan}))
+}
+
+/// recab's word for how the two roots stand to each other, in a sentence.
+fn relation_words(relation: &str, booted: &str, other: &str) -> String {
+    match relation {
+        "same" => "Both have the same system.".to_string(),
+        "ahead" => format!("Only root {other} has changes of its own."),
+        "behind" => format!("Root {other} is behind root {booted}."),
+        "both" => "Each has changes the other lacks: `prepare_root` with `what` `combine` brings them together.".to_string(),
+        _ => format!("What root {other} has and root {booted} lacks cannot be told."),
+    }
+}
+
 // ----------------------------------------------------------------------- system
 
 /// A read that failed, in words.
@@ -558,10 +775,15 @@ fn why(stop: Stop) -> String {
 /// What recab says of the roots. Where this account may not read it and has a
 /// grant, root's helper reads it.
 pub(super) fn status(caller: &Caller, standing: &Standing) -> Result<Value, String> {
-    let answer = match read(caller, "recab.status", json!({})) {
+    root_read(caller, standing, "recab.status")
+}
+
+/// One of recab's reads, the same way.
+pub(super) fn root_read(caller: &Caller, standing: &Standing, name: &'static str) -> Result<Value, String> {
+    let answer = match read(caller, name, json!({})) {
         Ok(answer) => answer,
         Err(Stop::Failed(failure)) if failure.kind == FailureKind::NeedsAdmin && standing.level >= Level::Prepare => {
-            helper::read("recab.status").map_err(|failure| super::sentence(&failure.text, 300))?
+            helper::read(name).map_err(|failure| super::sentence(&failure.text, 300))?
         }
         Err(Stop::Failed(failure)) if failure.kind == FailureKind::NeedsAdmin => {
             return Err(format!(
@@ -827,7 +1049,7 @@ fn roots_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut 
         None => "not mounted".to_string(),
     });
     if s["other_changed"].as_bool() == Some(true) {
-        spare.push("changed by hand since recab or Recipe last wrote it, which `prepare_root` throws away only with `discard`".to_string());
+        spare.push("changed by hand since recab or Recipe last wrote it".to_string());
     }
     if s["other_bootable"].as_bool() == Some(false) {
         spare.push("cannot be started: a copy into it did not finish".to_string());
@@ -838,6 +1060,24 @@ fn roots_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut 
         spare.push("a Recipe write into it is not recorded as finished: it is still running, or it was interrupted".to_string());
     }
     lines.push(format!("Root {other}: {}.", spare.join("; ")));
+    let relation = text(&s, "relation");
+    lines.push(relation_words(relation, &booted, &other));
+    for root in [&booted, &other] {
+        let own = changes_in(&s["changes"], root);
+        if !own.is_empty() {
+            lines.push(format!("Only in root {root}:\n{}", listed(&own, if full { 20 } else { 5 }).trim_end()));
+        }
+    }
+    if let Some(note) = s["relation_note"].as_str() {
+        lines.push(format!("recab says: {}", word(note, 300)));
+    }
+    if s["by_hand_checked"].as_bool() == Some(false) {
+        lines.push("Files changed by hand were not looked for since the last start or write: `root_changes` looks.".to_string());
+    }
+    lines.push(match s["copy_when"]["days"].as_u64() {
+        Some(days) => format!("The spare root is copied again {days} days after it falls behind (`copy_when` sets this)."),
+        None => "The spare root is copied again right before the next change of a program, when it is only behind (`copy_when` sets this).".to_string(),
+    });
     if full {
         for problem in texts_of(&s, "other_problems") {
             lines.push(format!("Problem found in root {other}: {}", word(&problem, 200)));

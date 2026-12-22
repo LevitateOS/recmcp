@@ -46,7 +46,7 @@ pub(crate) fn check(op: &str, args: &Value, caller: u32) -> Result<(), Failure> 
         }
         "system.restart" => restart(),
         // recab would wait for its lock, and the caller with it.
-        "recab.boot-other" | "recab.keep" => nobody_writes().map(|_| ()),
+        "recab.boot-other" | "recab.keep" | "recab.copy-when" => nobody_writes().map(|_| ()),
         _ => Ok(()),
     }
 }
