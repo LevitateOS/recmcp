@@ -538,7 +538,8 @@ fn lost(caller: &Caller, update: bool, args: &Value) -> String {
                     match root_read(caller, &standing, "recab.changes") {
                         Ok(answer) => {
                             let own = changes_in(&answer["changes"], &other);
-                            if answer["by_hand_checked"].as_bool() != Some(true) {
+                            // Without a record of the last copy the list is empty or short.
+                            if answer["by_hand_checked"].as_bool() != Some(true) || answer["relation"] == "unknown" {
                                 text.push_str(&format!("Root {other} could not be compared, so what it has of its own is not fully known.\n"));
                                 if !own.is_empty() {
                                     text.push_str(&format!("Known to be only there:\n{}", listed(&own, NAMED)));
@@ -646,8 +647,9 @@ pub(super) fn listed(lines: &[String], most: usize) -> String {
 /// What one side of a clash has, in words.
 fn side(clash: &Value, root: &str) -> String {
     let side = &clash[root];
+    // A program with a file changed by hand is said in a sentence with its path.
     let what = side["version"].as_str().or(side["description"].as_str()).unwrap_or("nothing");
-    word(what, 60)
+    word(what, 160)
 }
 
 fn clash_lines(plan: &Value) -> Vec<String> {
@@ -755,6 +757,9 @@ pub(super) fn root_changes(arguments: &Value, caller: &Caller) -> Out {
     let mut plan = Value::Null;
     if with_plan && (unfinished.is_some() || !compared) {
         doc.line("No plan for a combine can be made now.");
+    } else if with_plan && relation == "unknown" {
+        // recab refuses to combine without a record of the last copy.
+        doc.line("No plan for a combine can be made: it cannot be told which root made which change. `prepare_root` with `what` `copy` starts the record, and overwrites the spare root.");
     } else if with_plan {
         plan = read("recab.combine-plan")?;
         let clashes = clash_lines(&plan);
@@ -767,7 +772,9 @@ pub(super) fn root_changes(arguments: &Value, caller: &Caller) -> Out {
                 for root in ["A", "B"] {
                     let lines = texts_of(&clash[root], "lines");
                     if !lines.is_empty() {
-                        doc.quoted(&format!("{}, lines only root {root} has", word(&text_of(clash, "id"), 100)), &lines.join("\n"), 1000);
+                        let id = text_of(clash, "id");
+                        let what = if id.starts_with("package:") { "files changed by hand in" } else { "lines only in" };
+                        doc.quoted(&format!("{}, {what} root {root}", word(&id, 100)), &lines.join("\n"), 1000);
                     }
                 }
             }
