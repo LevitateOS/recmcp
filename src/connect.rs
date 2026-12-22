@@ -13,7 +13,9 @@
 //!   gone from one of them was taken out by the person;
 //! - it changes a settings file whole or not at all, keeps every other byte of
 //!   it, keeps its permissions, follows a link only to a file of the account,
-//!   and leaves a file it cannot read as it is, with a line that says why.
+//!   and leaves a file it cannot read as it is, with a line that says why;
+//! - where a program's own command fails, the run of the unit (`--quiet`)
+//!   tries again for some minutes: an installer may still be at work.
 //!
 //! No model is called and no program is started but the agent programs' own
 //! `mcp` commands of Claude Code and Codex, and `opencode --version`.
@@ -32,6 +34,15 @@ use std::time::{Duration, Instant};
 const LARGEST: u64 = 8 * 1024 * 1024;
 /// How long a program's own `mcp` command may take.
 const PATIENCE: Duration = Duration::from_secs(30);
+/// Claude Code's commands are told to wait up to a minute for its own lock on
+/// its settings file, and get that minute and the usual time.
+const CLAUDE_LOCK_WAIT: (&str, &str) = ("CLAUDE_CODE_CONFIG_LOCK_WAIT_MS", "60000");
+const CLAUDE_PATIENCE: Duration = Duration::from_secs(90);
+/// How long one run waits for another: longer than its slowest command.
+const LOCK_PATIENCE: Duration = Duration::from_secs(120);
+/// The seconds before each new try of a command that failed, two minutes in
+/// all: an installer that downloads slowly.
+const PAUSES: [u64; 5] = [4, 8, 16, 32, 60];
 
 /// What `recmcp connect` is told.
 #[derive(Debug, clap::Args)]
@@ -360,71 +371,126 @@ pub fn main(asked: Asked) -> anyhow::Result<()> {
         asked.programs.clone()
     };
 
-    // One run at a time for the account: the unit and a login may meet.
-    // Reading changes nothing, and waits for nobody.
-    let _lock = if asked.list { None } else { Some(lock()?) };
-    let mut state = State::read()?;
-
-    // A change that comes while this runs may not start it again (systemd
-    // does not queue it): look at the folders before and after, and go over
-    // the programs once more when they changed.
-    let passes = if asked.list || asked.remove { 1 } else { 5 };
-    let mut failed = false;
+    // A person who typed it gets the answer at once.
+    let pauses: &[u64] = if asked.quiet && !asked.list && !asked.remove {
+        &PAUSES
+    } else {
+        &[]
+    };
+    let mut tries = 0;
+    // Programs whose command failed: all that did, and those still to connect.
+    let mut failed_before: Vec<Agent> = Vec::new();
+    let mut pending: Vec<Agent> = Vec::new();
     let mut told: Vec<String> = Vec::new();
-    let mut quiet_lines: Vec<String> = Vec::new();
-    for _ in 0..passes {
-        let before = fingerprint(&context);
-        quiet_lines.clear();
-        for &agent in &chosen {
-            let line = if asked.list {
-                list_one(&context, &state, agent)
-            } else if asked.remove {
-                remove_one(&context, &mut state, agent)
-            } else {
-                if asked.again {
-                    state.removed.retain(|id| id != agent.id());
+    loop {
+        // One run at a time for the account: the unit and a login may meet.
+        // Reading changes nothing, and waits for nobody. Not held in a pause:
+        // another run need not wait for this one's next try.
+        let lock = if asked.list { None } else { Some(lock()?) };
+        let mut state = State::read()?;
+
+        // A change that comes while this runs may not start it again (systemd
+        // does not queue it): look at the folders before and after, and go over
+        // the programs once more when they changed. So does every new try.
+        let passes = if asked.list || asked.remove { 1 } else { 5 };
+        let mut failed = false;
+        let mut failures: Vec<(Agent, String)> = Vec::new();
+        let mut quiet_lines: Vec<String> = Vec::new();
+        for _ in 0..passes {
+            let before = fingerprint(&context);
+            quiet_lines.clear();
+            for &agent in &chosen {
+                // Its next try comes after a pause, not with the next pass.
+                if failures.iter().any(|(failing, _)| *failing == agent) {
+                    continue;
                 }
-                connect_one(&context, &mut state, agent)
-            };
-            match line {
-                Line::Quiet(text) => quiet_lines.push(format!("{}: {text}", agent.id())),
-                Line::Said(text) => println!("{}: {text}", agent.id()),
-                Line::Wrong(text) => {
-                    failed = true;
-                    let line = format!("{}: {text}", agent.id());
-                    if !told.contains(&line) {
-                        eprintln!("{line}");
-                        told.push(line);
+                let line = if asked.list {
+                    list_one(&context, &state, agent)
+                } else if asked.remove {
+                    remove_one(&context, &mut state, agent)
+                } else {
+                    if asked.again && failed_before.is_empty() {
+                        state.removed.retain(|id| id != agent.id());
                     }
+                    connect_one(&context, &mut state, agent)
+                };
+                match line {
+                    Line::Quiet(text) => {
+                        if pending.contains(&agent) && find_program(&context, agent).is_some() {
+                            println!("{}: {text}", agent.id());
+                            pending.retain(|other| *other != agent);
+                        }
+                        quiet_lines.push(format!("{}: {text}", agent.id()));
+                    }
+                    Line::Said(text) => {
+                        println!("{}: {text}", agent.id());
+                        pending.retain(|other| *other != agent);
+                    }
+                    Line::Wrong(text) => {
+                        failed = true;
+                        let line = format!("{}: {text}", agent.id());
+                        if !told.contains(&line) {
+                            eprintln!("{line}");
+                            told.push(line);
+                        }
+                    }
+                    Line::Failed(text) => failures.push((agent, text)),
                 }
             }
-        }
-        if fingerprint(&context) != before {
-            continue;
-        }
-        // A burst of changes (2,000 files written to /usr/bin) starts this
-        // once and not once each: wait a moment after the work, not before it,
-        // and go over the programs again when something came meanwhile.
-        if !asked.list && !asked.remove {
-            std::thread::sleep(Duration::from_millis(300));
             if fingerprint(&context) != before {
                 continue;
             }
+            // A burst of changes (2,000 files written to /usr/bin) starts this
+            // once and not once each: wait a moment after the work, not before it,
+            // and go over the programs again when something came meanwhile.
+            if !asked.list && !asked.remove {
+                std::thread::sleep(Duration::from_millis(300));
+                if fingerprint(&context) != before {
+                    continue;
+                }
+            }
+            break;
         }
-        break;
-    }
-    if !asked.quiet {
-        for line in &quiet_lines {
-            println!("{line}");
+        if !asked.quiet {
+            for line in &quiet_lines {
+                println!("{line}");
+            }
+        }
+        if !asked.list {
+            state.write()?;
+        }
+        drop(lock);
+
+        for (agent, _) in &failures {
+            // One that appeared meanwhile gets all its tries too.
+            if !failed_before.contains(agent) {
+                failed_before.push(*agent);
+                tries = 0;
+            }
+            if !pending.contains(agent) {
+                pending.push(*agent);
+            }
+        }
+        let pause = pauses.get(tries).copied();
+        for (agent, why) in &failures {
+            match pause {
+                Some(seconds) => eprintln!("{}: {why} (trying again in {seconds} s)", agent.id()),
+                None => eprintln!("{}: {why} (run `recmcp connect` to try again)", agent.id()),
+            }
+        }
+        match pause {
+            Some(seconds) if !pending.is_empty() => {
+                std::thread::sleep(Duration::from_secs(seconds));
+                tries += 1;
+            }
+            _ => {
+                if failed || !failures.is_empty() {
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
         }
     }
-    if !asked.list {
-        state.write()?;
-    }
-    if failed {
-        std::process::exit(1);
-    }
-    Ok(())
 }
 
 /// The folders where programs appear, as they are now: their change times and
@@ -461,6 +527,35 @@ enum Line {
     Said(String),
     /// Something is wrong, and nothing was changed.
     Wrong(String),
+    /// A program's own command failed: worth another try.
+    Failed(String),
+}
+
+/// Why something could not be done: the program's own command failed, or
+/// something that another try does not change, as a settings file that is wrong.
+enum Why {
+    Command(String),
+    File(String),
+}
+
+impl From<String> for Why {
+    fn from(text: String) -> Why {
+        Why::File(text)
+    }
+}
+
+impl From<&str> for Why {
+    fn from(text: &str) -> Why {
+        Why::File(text.to_string())
+    }
+}
+
+impl From<Why> for String {
+    fn from(why: Why) -> String {
+        match why {
+            Why::Command(text) | Why::File(text) => text,
+        }
+    }
 }
 
 struct Account {
@@ -626,7 +721,7 @@ fn lock() -> anyhow::Result<std::fs::File> {
         .open(dir.join("connect.lock"))
         .context("could not open the lock of this run")?;
     use std::os::fd::AsRawFd;
-    let end = Instant::now() + PATIENCE;
+    let end = Instant::now() + LOCK_PATIENCE;
     loop {
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             return Ok(file);
@@ -645,8 +740,10 @@ fn connect_one(context: &Account, state: &mut State, agent: Agent) -> Line {
         return Line::Quiet("not installed".into());
     };
     if agent == Agent::Opencode {
-        if let Err(why) = opencode_update_shape(context, &binary) {
-            return Line::Wrong(format!("left alone: {why}"));
+        match opencode_update_shape(context, &binary) {
+            Ok(()) => {}
+            Err(Why::Command(why)) => return Line::Failed(format!("left alone: {why}")),
+            Err(Why::File(why)) => return Line::Wrong(format!("left alone: {why}")),
         }
     }
     match read(context, agent, &binary) {
@@ -684,7 +781,8 @@ fn connect_one(context: &Account, state: &mut State, agent: Agent) -> Line {
                     state.mark_connected(agent);
                     Line::Said(format!("connected as `{}`", context.name))
                 }
-                Err(why) => Line::Wrong(format!("not connected: {why}")),
+                Err(Why::Command(why)) => Line::Failed(format!("not connected: {why}")),
+                Err(Why::File(why)) => Line::Wrong(format!("not connected: {why}")),
             }
         }
     }
@@ -1019,14 +1117,14 @@ fn read(context: &Account, agent: Agent, _binary: &Path) -> Result<Entry, String
     }
 }
 
-fn add(context: &Account, agent: Agent, binary: &Path) -> Result<(), String> {
+fn add(context: &Account, agent: Agent, binary: &Path) -> Result<(), Why> {
     let name = context.name.as_str();
     let server = context
         .program
         .to_str()
         .ok_or("this program's path is not text")?;
     match agent {
-        Agent::Claude => run_program(
+        Agent::Claude => run_claude(
             binary,
             &["mcp", "add", "--scope", "user", name, "--", server],
         ),
@@ -1043,7 +1141,8 @@ fn add(context: &Account, agent: Agent, binary: &Path) -> Result<(), String> {
                 Document::parse(base)?
                     .with_member(&["mcpServers", name], &entry)
                     .map(Some)
-            })
+            })?;
+            Ok(())
         }
         Agent::Pi => {
             // Its command cannot say `exposure`, and the default hides the tools from the model.
@@ -1053,7 +1152,8 @@ fn add(context: &Account, agent: Agent, binary: &Path) -> Result<(), String> {
                 Document::parse(base)?
                     .with_member(&["mcpServers", name], &entry)
                     .map(Some)
-            })
+            })?;
+            Ok(())
         }
         Agent::Opencode => {
             let version = opencode_major(binary)?;
@@ -1066,7 +1166,8 @@ fn add(context: &Account, agent: Agent, binary: &Path) -> Result<(), String> {
             edit_file(&opencode_file(context), |old| {
                 let base = old.filter(|text| !text.trim().is_empty()).unwrap_or("{}\n");
                 Document::parse(base)?.with_member(&path, &entry).map(Some)
-            })
+            })?;
+            Ok(())
         }
         _ => {
             let plain = agent.plain().expect("the others are above");
@@ -1076,7 +1177,8 @@ fn add(context: &Account, agent: Agent, binary: &Path) -> Result<(), String> {
                 Document::parse(base)?
                     .with_member(&[plain.table, name], &entry)
                     .map(Some)
-            })
+            })?;
+            Ok(())
         }
     }
 }
@@ -1085,7 +1187,10 @@ fn add(context: &Account, agent: Agent, binary: &Path) -> Result<(), String> {
 fn take_out(context: &Account, agent: Agent, binary: &Path, by_system: bool) -> Result<(), String> {
     let name = context.name.as_str();
     match agent {
-        Agent::Claude => run_program(binary, &["mcp", "remove", "--scope", "user", name]),
+        Agent::Claude => Ok(run_claude(
+            binary,
+            &["mcp", "remove", "--scope", "user", name],
+        )?),
         Agent::Codex => {
             // Taking the person's own table out lets the system's file show through;
             // the system's file is not the account's to change, so it is switched off.
@@ -1165,7 +1270,7 @@ fn take_out(context: &Account, agent: Agent, binary: &Path, by_system: bool) -> 
 /// OpenCode 2 reads `mcp.servers.<name>` and OpenCode 1 `mcp.<name>`, and a
 /// program that was connected under 1 and then upgraded finds its entry in the
 /// old place, where 2 does not look: move it, with its switch.
-fn opencode_update_shape(context: &Account, binary: &Path) -> Result<(), String> {
+fn opencode_update_shape(context: &Account, binary: &Path) -> Result<(), Why> {
     let name = context.name.as_str();
     if name == "servers" {
         return Ok(());
@@ -1218,7 +1323,7 @@ fn opencode_update_shape(context: &Account, binary: &Path) -> Result<(), String>
 }
 
 /// The first number of `opencode --version`.
-fn opencode_major(binary: &Path) -> Result<u32, String> {
+fn opencode_major(binary: &Path) -> Result<u32, Why> {
     let text = capture(binary, &["--version"])?;
     // "1.19.6", "v2.6.0" or "opencode v2.6.0".
     text.split_whitespace()
@@ -1227,26 +1332,42 @@ fn opencode_major(binary: &Path) -> Result<u32, String> {
         .and_then(|word| word.split('.').next())
         .and_then(|major| major.parse().ok())
         .ok_or_else(|| {
-            format!(
+            Why::Command(format!(
                 "could not tell the version of OpenCode from `{}`",
                 text.trim()
-            )
+            ))
         })
 }
 
 // ----------------------------------------------------- starting a program
 
 /// Run a program's own command; an error is its first line of complaint.
-fn run_program(binary: &Path, args: &[&str]) -> Result<(), String> {
+fn run_program(binary: &Path, args: &[&str]) -> Result<(), Why> {
     capture(binary, args).map(|_| ())
 }
 
-fn capture(binary: &Path, args: &[&str]) -> Result<String, String> {
+fn run_claude(binary: &Path, args: &[&str]) -> Result<(), Why> {
+    run(binary, args, &[CLAUDE_LOCK_WAIT], CLAUDE_PATIENCE)
+        .map(|_| ())
+        .map_err(Why::Command)
+}
+
+fn capture(binary: &Path, args: &[&str]) -> Result<String, Why> {
+    run(binary, args, &[], PATIENCE).map_err(Why::Command)
+}
+
+fn run(
+    binary: &Path,
+    args: &[&str],
+    variables: &[(&str, &str)],
+    patience: Duration,
+) -> Result<String, String> {
     let home = home().map_err(|error| error.to_string())?;
     let path = std::env::join_paths(search_dirs(&home)).map_err(|error| error.to_string())?;
     let mut child = Command::new(binary)
         .args(args)
         .env("PATH", path)
+        .envs(variables.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1264,7 +1385,7 @@ fn capture(binary: &Path, args: &[&str]) -> Result<String, String> {
         let _ = (&mut stderr).take(64 * 1024).read_to_string(&mut text);
         text
     });
-    let end = Instant::now() + PATIENCE;
+    let end = Instant::now() + patience;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -1276,7 +1397,7 @@ fn capture(binary: &Path, args: &[&str]) -> Result<String, String> {
                     "`{} {}` did not end in {} seconds",
                     binary.display(),
                     args.join(" "),
-                    PATIENCE.as_secs()
+                    patience.as_secs()
                 ));
             }
             Err(error) => return Err(format!("could not wait for {} ({error})", binary.display())),
