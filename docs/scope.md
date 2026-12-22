@@ -50,9 +50,8 @@ person this", and it is delivered the way the person set up.
   launcher sends it, over the same channel, so that a misled agent cannot leave
   it out.
 
-Open:
+The channels, in the order they are built (the owner, 2026-12-22): ntfy, a push
+message to the phone; then mail; then WhatsApp.
 
-- which channel comes first: a push service such as ntfy, mail, Telegram or
-  WhatsApp;
-- whether the person can answer. An answer that allows a step kept for a person,
-  such as erasing a disk, has to prove who sent it.
+Open: whether the person can answer. An answer that allows a step kept for a
+person, such as erasing a disk, has to prove who sent it.
