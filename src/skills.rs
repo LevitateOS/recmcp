@@ -64,6 +64,8 @@ fn all() -> &'static [Skill] {
         SOURCES
             .iter()
             .map(|(name, text)| {
+                // Kept for as long as the server runs, as what is packed in is.
+                let text: &'static str = fitted(text, crate::tools::has_rules()).leak();
                 let (frontmatter, body) = split(text);
                 Skill {
                     name,
@@ -74,6 +76,26 @@ fn all() -> &'static [Skill] {
             })
             .collect()
     })
+}
+
+/// A file as it is served. The lines between `<!-- rules -->` and
+/// `<!-- /rules -->` are about the tool `rules`, and left out where it is not
+/// offered. The two marks are left out everywhere.
+fn fitted(text: &str, rules: bool) -> String {
+    let mut inside = false;
+    text.split_inclusive('\n')
+        .filter(|line| match line.trim_end() {
+            "<!-- rules -->" => {
+                inside = true;
+                false
+            }
+            "<!-- /rules -->" => {
+                inside = false;
+                false
+            }
+            _ => rules || !inside,
+        })
+        .collect()
 }
 
 /// The frontmatter of a file, which holds `key: value` lines between two lines

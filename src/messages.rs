@@ -153,11 +153,6 @@ fn find(uid: u32) -> Result<Option<Channel>, String> {
     Ok(Some(channel))
 }
 
-/// Whether a message can reach the person of this account.
-pub(crate) fn set_up() -> bool {
-    matches!(find(account::euid()), Ok(Some(_)))
-}
-
 /// Send the agent's words to the person of this account.
 pub(crate) fn tell(text: &str, urgent: bool) -> Result<(), String> {
     let channel = find(account::euid())

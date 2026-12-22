@@ -151,14 +151,18 @@ them late unless that server is set up for it (`upstream-base-url` in ntfy's
 own settings).
 
 `rules` sets up agents that start by themselves when something happens, with no
-chat open. recagent keeps the rules, watches and starts the agents; recmcp keeps
+chat open. It is offered only where recagent is installed when the server starts;
+without it (AcornOS carries none) the tool, its line in `instructions` and the
+part about rules in the skill `react-to-events` are left out. recagent keeps the rules, watches and starts the agents; recmcp keeps
 nothing and passes its answers on. `what` is `add`, `show`, `try`, `remove`,
 `off` or `on`. It goes through no level and not through root's helper: `add`,
 `try` and `on` run `sudo -n recagent`, and where sudo refuses, the answer is the
-command for a terminal; the others run without root. The instructions go to
+command for a terminal (for an account that is no administrator, one with
+`--user NAME` for an administrator to run); the others run without root. The instructions go to
 recagent on standard input. Only a recagent that root alone can change is run.
-With `--dev`, `RECAGENT_BIN` and `RECMCP_SUDO` name stand-ins. recagent is in no
-release yet, and the tool was tried against a stand-in only.
+With `--dev`, `RECAGENT_BIN` and `RECMCP_SUDO` name stand-ins. The images of LevitateOS and
+EmberOS carry recagent. The tool was tried against a stand-in; that is no run
+against recagent on an installed system.
 
 `sudo recmcp allow` lists what is given, and `sudo recmcp allow none` takes it
 back. Each change of the running system asks the person in the chat, and so does

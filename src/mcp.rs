@@ -131,6 +131,8 @@ pub fn serve_with(surface: Surface, options: Options, host_asks: bool) -> anyhow
     // program here and not a page at its first opening.
     let pages = web::document(&surface)
         .map_err(|why| anyhow::anyhow!("The pages could not be made: {why}"))?;
+    // Also once: whether there is a recagent to offer `rules` for.
+    tools::has_rules();
     let (input, output) = own_streams()?;
     let server = Arc::new(Server {
         pages,
@@ -687,7 +689,7 @@ impl Server {
             }
             "tools/list" => self.kept(
                 modern,
-                json!({ "tools": TOOLS.iter().map(|tool| listed(tool, self.host_asks)).collect::<Vec<_>>() }),
+                json!({ "tools": tools::offered().map(|tool| listed(tool, self.host_asks)).collect::<Vec<_>>() }),
             ),
             "resources/list" => {
                 let mut resources = vec![json!({
@@ -813,8 +815,7 @@ impl Server {
         speaks: Speaks,
     ) -> Result<(), Wrong> {
         let name = params.get("name").and_then(Value::as_str);
-        let tool = TOOLS
-            .iter()
+        let tool = tools::offered()
             .find(|tool| Some(tool.name) == name)
             .ok_or_else(|| Wrong::new(BAD_PARAMETERS, "There is no tool of that name here."))?;
         let arguments = match params.remove("arguments") {

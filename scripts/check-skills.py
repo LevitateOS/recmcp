@@ -41,7 +41,9 @@ def ask(binary, home, methods):
         json.dumps({"jsonrpc": "2.0", "id": i, "method": m, "params": {**p, "_meta": META}})
         for i, (m, p) in enumerate(methods)
     ]
-    env = {"PATH": os.environ["PATH"], "HOME": home}
+    # `rules` is offered only where there is a recagent. Nothing is called here,
+    # so any file stands in, and what the skills say about it is checked too.
+    env = {"PATH": os.environ["PATH"], "HOME": home, "RECAGENT_BIN": binary}
     out = subprocess.run(
         [binary, "--dev"], input="\n".join(lines) + "\n", capture_output=True, text=True, env=env, timeout=60
     ).stdout

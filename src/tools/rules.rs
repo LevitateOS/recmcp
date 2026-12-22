@@ -13,7 +13,7 @@ use crate::ask::quoted;
 use crate::grant::root_alone;
 use crate::ops::{self, system::unit_name};
 use crate::run::utc;
-use crate::{clean, messages};
+use crate::{account, clean};
 use serde_json::{json, Map, Value};
 use std::ffi::OsString;
 use std::fs::File;
@@ -22,6 +22,7 @@ use std::os::fd::FromRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,10 @@ const LONGEST_INSTRUCTIONS: usize = 16 * 1024;
 /// A command for a terminal that is longer than this is not written out with
 /// its instructions: a refusal that is cut would give half a command.
 const LONGEST_COMMAND: usize = 6 * 1024;
+/// recagent's limits: the longest run and pause in minutes, and the starts in 24 hours.
+pub(super) const LONGEST_MINUTES: u64 = 240;
+pub(super) const PAUSE_MINUTES: u64 = 1440;
+pub(super) const PER_DAY: u64 = 24;
 /// How many rules one answer names.
 const MOST_RULES: usize = 20;
 
@@ -189,12 +194,12 @@ fn rule<'a>(given: &'a Args<'_>) -> Result<Rule<'a>, crate::ask::Stop> {
         }
         options.extend(["--may".to_string(), may.to_string()]);
     }
-    for (key, option) in [
-        ("longest_minutes", "--longest"),
-        ("pause_minutes", "--pause"),
-        ("per_day", "--per-day"),
+    for (key, option, most) in [
+        ("longest_minutes", "--longest", LONGEST_MINUTES),
+        ("pause_minutes", "--pause", PAUSE_MINUTES),
+        ("per_day", "--per-day", PER_DAY),
     ] {
-        if let Some(number) = given.number(key, 1, 1_000_000)? {
+        if let Some(number) = given.number(key, 1, most)? {
             options.extend([option.to_string(), number.to_string()]);
         }
     }
@@ -241,12 +246,19 @@ enum Trouble {
     Other(crate::ask::Stop),
 }
 
+/// Whether the tool is there to offer: there is a recagent it would run. Looked
+/// at once, when the server starts.
+pub(super) fn offered() -> bool {
+    static THERE: OnceLock<bool> = OnceLock::new();
+    *THERE.get_or_init(|| program().is_ok())
+}
+
 /// The recagent to call: only one that root alone decides about, because sudo
 /// runs it as root. With `--dev`, `RECAGENT_BIN` names a stand-in.
 fn program() -> Result<PathBuf, crate::ask::Stop> {
     let missing = || {
         refused(
-            "recagent is not installed on this computer, so no rules can be made, shown or run. It is the program that starts an agent by itself; install it, then call this again. Until then a chat program that takes MCP events can be told of them while it runs.",
+            "recagent is no longer on this computer, so no rules can be made, shown or run. It is the program that starts an agent by itself, and it was here when this server started. A chat program that takes MCP events can still be told of them while it runs.",
         )
     };
     if let Some(named) = crate::recagent_stand_in() {
@@ -398,11 +410,23 @@ fn run(argv: &[OsString], input: &str) -> io::Result<Option<(bool, String, Strin
 
 // ----------------------------------------------------------------- the answers
 
-/// The refusal where sudo said no: what the person types instead.
-fn for_a_terminal(why: &str, command: &str) -> crate::ask::Stop {
-    refused(format!(
-        "Nothing was done. A rule needs root here, and sudo did not give it without asking ({why}). Inside a mark it does. The person can do it in a terminal:\n\n{command}"
-    ))
+/// The refusal where sudo said no: what is typed instead, by the person, or for
+/// an account that is no administrator, by one who is.
+fn for_a_terminal(why: &str, command: &str, account: Option<&str>) -> crate::ask::Stop {
+    refused(match account {
+        None => format!(
+            "Nothing was done. This needs root, and sudo asks for a password here ({why}). In an AI started with `recagent run` it does not. The person can do it in a terminal:\n\n{command}"
+        ),
+        Some(name) => format!(
+            "Nothing was done. This needs root, and sudo did not give it ({why}). The account {} is no administrator, so an administrator runs this in a terminal:\n\n{command}",
+            word(name, 100)
+        ),
+    })
+}
+
+/// ` --user NAME`, for a command that an administrator runs for another account.
+fn for_user(account: Option<&str>) -> String {
+    account.map_or_else(String::new, |name| format!(" --user {}", quoted(name)))
 }
 
 fn plain_answer(caller: &Caller, what: &str, words: &[&str], as_root: bool) -> Out {
@@ -410,10 +434,10 @@ fn plain_answer(caller: &Caller, what: &str, words: &[&str], as_root: bool) -> O
         Ok(answer) => answer,
         Err(Trouble::Other(stop)) => return Err(stop),
         Err(Trouble::Sudo(why)) => {
-            return Err(for_a_terminal(
-                &why,
-                &format!("sudo recagent rules {}", words.join(" ")),
-            ))
+            let account = account::no_administrator();
+            let account = account.as_deref();
+            let command = format!("sudo recagent rules {}{}", words.join(" "), for_user(account));
+            return Err(for_a_terminal(&why, &command, account));
         }
     };
     let mut doc = Doc::new();
@@ -425,12 +449,14 @@ fn plain_answer(caller: &Caller, what: &str, words: &[&str], as_root: bool) -> O
 }
 
 /// The command for a terminal that adds a rule.
-fn add_command(name: &str, rule: &Rule) -> String {
+fn add_command(name: &str, rule: &Rule, account: Option<&str>) -> String {
     let mut line = format!("sudo recagent rules add {}", quoted(name));
     for each in &rule.options {
         line.push(' ');
         line.push_str(&quoted(each));
     }
+    // Before `--`: what follows that is the agent's command.
+    line.push_str(&for_user(account));
     if !rule.command.is_empty() {
         line.push_str(" --");
         for each in &rule.command {
@@ -458,27 +484,27 @@ fn add(caller: &Caller, name: &str, rule: Rule) -> Out {
     let answer = match call(caller, &words, &rule.command, rule.instructions, true) {
         Ok(answer) => answer,
         Err(Trouble::Other(stop)) => return Err(stop),
-        Err(Trouble::Sudo(why)) => return Err(for_a_terminal(&why, &add_command(name, &rule))),
+        Err(Trouble::Sudo(why)) => {
+            let account = account::no_administrator();
+            let account = account.as_deref();
+            return Err(for_a_terminal(&why, &add_command(name, &rule, account), account));
+        }
     };
     let mut doc = Doc::new();
     doc.quoted("recagent", answer.text(), 2_000);
+    // recagent's own words warn about `fix` and name the way to messages.
     if rule.fix {
-        doc.line("This rule may `fix`: its agent is root, and whoever can bring the event about can wake it and have it read text of theirs. A misled agent is then root.");
         match &rule.only {
-            Some(only) => doc.line(format!(
-                "It is for {only} only. That one filter keeps the risk small."
-            )),
-            None if matches!(rule.event, "service_failed" | "disk_nearly_full") => doc.line(
-                "It has no filter: every such event wakes it. Naming one `service` or `mount` keeps the risk small.",
-            ),
-            None => doc.line("This event takes no filter: every one of them wakes it."),
-        };
-    }
-    if !messages::set_up() {
-        doc.line(format!(
-            "No messages to the person are set up for this account, so \"started\" and \"ended\" are only in recagent's record. {}",
-            messages::WAY_ON
-        ));
+            Some(only) => {
+                doc.line(format!("It is for {only} only. That one filter keeps the risk small."));
+            }
+            None if matches!(rule.event, "service_failed" | "disk_nearly_full") => {
+                doc.line("It has no filter: every such event wakes it. Naming one `service` or `mount` keeps the risk small.");
+            }
+            None => {
+                doc.line("This event takes no filter: every one of them wakes it.");
+            }
+        }
     }
     reply(doc, json!({ "what": "add" }))
 }
@@ -501,12 +527,12 @@ fn show(caller: &Caller, name: Option<&str>) -> Out {
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice);
     let mut doc = Doc::new();
-    doc.quoted("recagent", answer.text(), 1_000);
+    // Its words are empty unless it has something to say, as that the AI is stopped.
+    if !answer.text().trim().is_empty() {
+        doc.quoted("recagent", answer.text(), 1_000);
+    }
     if on == Some(false) {
         doc.line("The rules are off: none starts an agent until they are turned on (`rules` with `what` `on`).");
-    }
-    if stopped == Some(true) {
-        doc.line("The kill switch is on: no rule starts an agent until it is turned back.");
     }
     if listed.is_empty() {
         doc.line("There are no rules.");
@@ -527,7 +553,7 @@ fn show(caller: &Caller, name: Option<&str>) -> Out {
             |agent| word(agent, 40),
         );
         doc.line(format!(
-            "{}: on {}{filter}, runs {program}, may {}. At most {} minutes a run, {} between starts, {} a day. {} starts in the last 24 hours; {}; added {}.",
+            "{}: on {}{filter}, runs {program}, may {}. At most {} minutes a run, {} between starts, {} starts in 24 hours. {} starts in the last 24 hours; {}; added {}.",
             text("name"),
             text("event"),
             text("may"),

@@ -729,7 +729,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "rules",
         title: "Start an agent when something happens",
-        description: "The rules of recagent: when a service fails, a disk fills, a release appears or a root falls back, start an agent program with your instructions, also with nobody signed in and no chat open. `what`: `add` (a `name` that exists is replaced), `show` (all, or one `name`), `try` (start it now), `remove`, `off` and `on` (all rules). A rule `may` `look` (changes nothing, the default) or `fix` (its agent is root). Without limits: 20 minutes a run, 10 between starts, 3 starts a day. recagent keeps the rules and decides what is allowed. `add`, `try` and `on` need root through sudo without a password, as inside a mark; where that fails the answer is the command for a terminal.",
+        description: "The rules of recagent: when a service fails, a disk fills, a release appears or a root falls back, start an agent program with your instructions, also with nobody signed in and no chat open. `what`: `add` (a `name` that exists is replaced), `show` (all, or one `name`), `try` (start it now), `remove`, `off` and `on` (all rules). A rule `may` `look` (changes nothing, the default) or `fix` (its agent is root). Without limits: 20 minutes a run, 10 between starts, 3 starts in 24 hours. recagent keeps the rules and decides what is allowed. `add`, `try` and `on` need root through sudo without a password, as in an AI started with `recagent run`; where that fails the answer is the command for a terminal.",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -749,9 +749,9 @@ pub static TOOLS: &[Tool] = &[
                     "command": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Another program and its arguments, which reads the instructions on standard input. This or `agent`."},
                     "instructions": text_schema("For `add`: the task, in the words of the person or yours, at most 16 KiB. The agent has nothing of this conversation: say what to read first and what to do."),
                     "may": {"type": "string", "enum": ["look", "fix"], "description": "Default `look`."},
-                    "longest_minutes": {"type": "integer", "minimum": 1, "description": "The longest run."},
-                    "pause_minutes": {"type": "integer", "minimum": 1, "description": "The shortest time between two starts."},
-                    "per_day": {"type": "integer", "minimum": 1, "description": "The most starts a day."}
+                    "longest_minutes": {"type": "integer", "minimum": 1, "maximum": rules::LONGEST_MINUTES, "description": "The longest run."},
+                    "pause_minutes": {"type": "integer", "minimum": 1, "maximum": rules::PAUSE_MINUTES, "description": "The shortest time between two starts."},
+                    "per_day": {"type": "integer", "minimum": 1, "maximum": rules::PER_DAY, "description": "The most starts in 24 hours."}
                 }),
                 &["what"],
             )
@@ -928,6 +928,24 @@ pub static TOOLS: &[Tool] = &[
     },
 ];
 
+/// The tools this server offers: all but `rules` on a computer without
+/// recagent.
+pub(crate) fn offered() -> impl Iterator<Item = &'static Tool> {
+    TOOLS.iter().filter(|tool| tool.name != "rules" || has_rules())
+}
+
+/// Whether recagent was here when the server started, and with it `rules`.
+pub(crate) fn has_rules() -> bool {
+    #[cfg(feature = "system")]
+    {
+        rules::offered()
+    }
+    #[cfg(not(feature = "system"))]
+    {
+        false
+    }
+}
+
 /// Call a tool by its name.
 pub fn call(
     name: &str,
@@ -936,7 +954,7 @@ pub fn call(
     options: &Options,
     host: &Host,
 ) -> Result<Reply, Stop> {
-    let tool = TOOLS.iter().find(|tool| tool.name == name).ok_or_else(|| {
+    let tool = offered().find(|tool| tool.name == name).ok_or_else(|| {
         Failure::new(
             FailureKind::BadRequest,
             format!("There is no tool called `{name}`."),

@@ -263,7 +263,8 @@ Neither needs root's helper or a grant: `events` only reads, and `tell` sends on
 where the person set it up.
 
 The tool `rules` is how an agent sets up recagent's rules (`what`: `add`, `show`,
-`try`, `remove`, `off`, `on`). recmcp keeps nothing of them: recagent decides and
+`try`, `remove`, `off`, `on`). It is offered only where recagent is there when the
+server starts. recmcp keeps nothing of them: recagent decides and
 refuses. A rule needs root through `sudo`, which a mark has, and nobody is asked;
 it does not go through root's helper or recmcp's levels. Where `sudo -n` refuses,
 the answer is the command the person types.

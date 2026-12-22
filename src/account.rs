@@ -122,6 +122,35 @@ fn groups_of(account: &Account) -> anyhow::Result<Vec<u32>> {
     }
 }
 
+/// The name of this process's account where it is not in `wheel`, and so no
+/// administrator. None where it is one, or where that cannot be told.
+#[cfg(feature = "system")]
+pub(crate) fn no_administrator() -> Option<String> {
+    let mut entry: libc::group = unsafe { std::mem::zeroed() };
+    let mut found = std::ptr::null_mut();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let error = unsafe {
+        libc::getgrnam_r(
+            c"wheel".as_ptr(),
+            &mut entry,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut found,
+        )
+    };
+    if error != 0 || found.is_null() {
+        return None;
+    }
+    // The kernel allows an account this many groups.
+    let mut groups = vec![0; 65536];
+    let count = unsafe { libc::getgroups(groups.len() as i32, groups.as_mut_ptr()) };
+    groups.truncate(usize::try_from(count).ok()?);
+    if unsafe { libc::getegid() } == entry.gr_gid || groups.contains(&entry.gr_gid) {
+        return None;
+    }
+    user_info(euid()).map(|info| info.name)
+}
+
 fn checked(result: i32) -> io::Result<()> {
     if result < 0 {
         Err(io::Error::last_os_error())
