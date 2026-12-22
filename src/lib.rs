@@ -21,6 +21,7 @@
 //! | [`clean`] | strangers' text |
 //! | [`account`] | whose rights this process has |
 //! | `grant`, `helper` | with the feature `system`: what a person allowed the agent to change in the system, and the part that runs as root and holds it to that; `limits` is what it leaves to the person at every level |
+//! | `messages`, `qr` | with the feature `system`: messages to the person away from the chat, and the code that sets them up on a phone |
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -41,8 +42,12 @@ mod instructions;
 #[cfg(feature = "system")]
 mod limits;
 pub mod mcp;
+#[cfg(feature = "system")]
+pub mod messages;
 pub mod ops;
 mod progress;
+#[cfg(feature = "system")]
+mod qr;
 pub mod run;
 mod skills;
 mod tasks;

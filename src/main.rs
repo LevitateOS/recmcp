@@ -7,7 +7,7 @@
 
 use clap::{Parser, Subcommand};
 #[cfg(feature = "system")]
-use recmcp::{connect, grant, helper};
+use recmcp::{connect, grant, helper, messages};
 use recmcp::{account, mcp, ops, run, web, Surface};
 
 /// The container's ordinary account: whose software this is, and who runs
@@ -78,6 +78,10 @@ enum Command {
     #[cfg(feature = "system")]
     Connect(connect::Asked),
 
+    /// Messages from your agent to you, away from the chat: set them up, or turn them off.
+    #[cfg(feature = "system")]
+    Messages(messages::Asked),
+
     /// One request with root's rights, within what `allow` gave. recmcp starts it itself, through sudo.
     #[cfg(feature = "system")]
     #[command(hide = true)]
@@ -107,6 +111,8 @@ fn main() -> anyhow::Result<()> {
         Some(Command::Allow(asked)) => grant::allow(asked),
         #[cfg(feature = "system")]
         Some(Command::Connect(asked)) => connect::main(asked),
+        #[cfg(feature = "system")]
+        Some(Command::Messages(asked)) => messages::main(asked),
         #[cfg(feature = "system")]
         Some(Command::RootHelper { account }) => helper::main(account),
         #[cfg(feature = "system")]

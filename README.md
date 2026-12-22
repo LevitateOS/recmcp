@@ -42,7 +42,8 @@ allow one. Nothing needs a yes to read, to stop a run, to fetch the list of a so
 the account's own again, or to delete downloads, build material and logs
 (also the system's, with `for` `everyone`). Everything else does, and so does
 `clean_up` with a `name`, because the cleanup of that recipe runs then, and so
-does `change_sources` for everyone, `refresh` included.
+does `change_sources` for everyone, `refresh` included. `tell_person`, on a full
+system, changes nothing here and asks nobody.
 
 - A question is made of checked facts (`recipe info --json`): every program with
   its version and its source, every other recipe that runs because it is needed,
@@ -129,6 +130,23 @@ With two roots, the settings in `/etc` are saved before the first lasting change
 of services or the firewall (again after an hour without one, or a restart).
 `sudo recab status` lists the save points, and `sudo recab settings restore NAME`
 brings one back.
+
+`tell_person` sends the person a short message on their phone, for when they are
+not at the chat. It asks nobody, and it is off until the person sets it up:
+
+| | |
+| --- | --- |
+| `sudo recmcp messages ntfy` | makes a topic, shows it (as a QR code too) for the [ntfy](https://ntfy.sh) app, and sends a test message; run again, it shows the same one. `--server https://HOST` for a server of your own, `--new` for a new topic |
+| `recmcp messages` | whether it is set up, without the topic |
+| `sudo recmcp messages off` | turns it off |
+
+The topic is like a password: whoever knows it can read the messages and send
+others. It is in `/var/lib/recmcp/messages/UID.json`, which root writes and the
+account reads. So a program of the account cannot turn the messages off or send
+them elsewhere, but it can read the topic; the tools never say it. The server
+the messages go through can read them. With a server of your own, an iPhone gets
+them late unless that server is set up for it (`upstream-base-url` in ntfy's
+own settings).
 
 `sudo recmcp allow` lists what is given, and `sudo recmcp allow none` takes it
 back. Each change of the running system asks the person in the chat, and so does

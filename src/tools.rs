@@ -699,6 +699,30 @@ pub static TOOLS: &[Tool] = &[
         output: changed,
         run: change::restart,
     },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "tell_person",
+        title: "Send the person a message",
+        description: "Sends the person a short message on their phone, for when they are not at the chat: what broke, what you did about it, or what you need from them. It works once the person set it up (`sudo recmcp messages ntfy`), and asks nobody. The computer's name is added. Plain words, no logs, no secrets and nothing private: it passes through a server that others run. It brings no answer back, so it is no way to ask for a yes. Do not send what you already say in the chat to a person who is there.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+        open_world: true,
+        input: || {
+            obj(
+                json!({
+                    "message": {"type": "string", "maxLength": crate::messages::LONGEST, "description": "What the person should know, in a few sentences."},
+                    "urgent": {"type": "boolean", "description": "It cannot wait: the phone may sound through its quiet hours. Default false."}
+                }),
+                &["message"],
+            )
+        },
+        output: || out(json!({"sent": {"type": "boolean"}}), &["sent"]),
+        run: tell_person,
+    },
     Tool {
         name: "change_sources",
         title: "Change where recipes come from",
@@ -933,6 +957,28 @@ fn refused(text: impl Into<String>) -> Stop {
 
 fn failed(text: impl Into<String>) -> Stop {
     Stop::Failed(Failure::new(FailureKind::Failed, text))
+}
+
+#[cfg(feature = "system")]
+fn tell_person(arguments: &Value, _: &Caller) -> Out {
+    let given = args(arguments, "tell_person", &["message", "urgent"])?;
+    let message = clean::plain(given.need("message")?);
+    let message = message.trim();
+    if message.is_empty() {
+        return Err(bad("`message` is empty."));
+    }
+    let length = message.chars().count();
+    if length > crate::messages::LONGEST {
+        return Err(bad(format!(
+            "`message` has {length} characters, and {} fit. Say it shorter; the rest can wait for the chat.",
+            crate::messages::LONGEST
+        )));
+    }
+    crate::messages::tell(message, given.flag("urgent")?).map_err(failed)?;
+    Ok(Reply {
+        text: "Sent. Whether the person has seen it cannot be known from here.".to_string(),
+        structured: json!({"sent": true}),
+    })
 }
 
 /// The arguments of a call, with no name that the tool does not take.

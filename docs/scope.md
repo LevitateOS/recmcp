@@ -35,23 +35,24 @@ LevitateOS's `docs/ai-accounts.md`; recmcp gives the knowledge.
   agent has. What they add today, the settings save point before the first
   lasting change, then needs another place.
 
-## Planned: a message to the person
+## A message to the person
 
-Not built. An agent knows how to send mail, but not which person, on which
-channel and with which account. recmcp would know: the agent says "tell my
+`tell_person`, set up with `sudo recmcp messages ntfy` (README). An agent knows how to send mail, but not which person, on which
+channel and with which account. recmcp does: the agent says "tell my
 person this", and it is delivered the way the person set up.
 
 - It informs; it does not ask for approval of ordinary work.
 - Off until the person sets up a channel.
 - Short: what happened and on which computer. No logs and no secrets, because a
   message usually passes through somebody else's server.
-- The channel's own password or key is not shown to the agent.
+- The channel's own password or key is not in anything recmcp tells the agent. An
+  agent with a shell can read it from the file all the same.
 - The message that an agent session started is not the agent's to send. The
-  launcher sends it, over the same channel, so that a misled agent cannot leave
-  it out.
+  launcher (`tools/recagent`) is to send it over the same channel, so that a
+  misled agent cannot leave it out. Not built.
 
 The channels, in the order they are built (the owner, 2026-12-22): ntfy, a push
-message to the phone; then mail; then WhatsApp.
+message to the phone (built); then mail; then WhatsApp.
 
 Open: whether the person can answer. An answer that allows a step kept for a
 person, such as erasing a disk, has to prove who sent it.

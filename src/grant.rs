@@ -541,7 +541,7 @@ pub fn allow(asked: Asked) -> anyhow::Result<()> {
 
 /// What this process got from whoever used sudo, and needs none of: the
 /// programs it starts find their own way.
-fn as_root() -> anyhow::Result<()> {
+pub(crate) fn as_root() -> anyhow::Result<()> {
     unsafe { libc::umask(0o022) };
     std::env::set_current_dir("/").context("could not go to /")?;
     close_from(3).context("could not close the files this program was given")
@@ -549,7 +549,7 @@ fn as_root() -> anyhow::Result<()> {
 
 /// The account a grant is for: the one that was named, else the one that used
 /// sudo.
-fn account_of(named: Option<&str>) -> anyhow::Result<(u32, String)> {
+pub(crate) fn account_of(named: Option<&str>) -> anyhow::Result<(u32, String)> {
     let (uid, name) = match named {
         Some(name) => {
             let account = account::named(name)?
@@ -571,7 +571,7 @@ fn account_of(named: Option<&str>) -> anyhow::Result<(u32, String)> {
     // Root and the system's own below 1000; the passing ones of systemd, and
     // `nobody`, at the top of the first 65536.
     if uid < 1000 || (61184..=65535).contains(&uid) || uid == u32::MAX {
-        bail!("`{name}` is an account of the system's own, not a person's. A grant is for a person's account: `--account NAME`.");
+        bail!("`{name}` is an account of the system's own, not a person's. Name a person's account: `--account NAME`.");
     }
     // These stand in sudo's rules as they are. One in capitals would be an
     // alias there, and others mean something else.
@@ -686,7 +686,7 @@ fn give(grant: &Grant) -> anyhow::Result<()> {
 /// A file that has its name only once it is whole, on the disk, and what
 /// `check` says it should be. Until then its name holds a dot, and sudo reads
 /// no rule from such a file.
-fn write_whole(
+pub(crate) fn write_whole(
     path: &Path,
     bytes: &[u8],
     mode: u32,

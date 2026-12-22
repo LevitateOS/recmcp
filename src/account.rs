@@ -82,7 +82,7 @@ fn cannot_become(name: &str, error: &io::Error) -> anyhow::Error {
 pub(crate) struct Account {
     name: CString,
     pub(crate) uid: u32,
-    gid: u32,
+    pub(crate) gid: u32,
     home: PathBuf,
 }
 
