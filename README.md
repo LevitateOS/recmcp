@@ -164,7 +164,7 @@ level (`src/limits.rs`). The design, and what a grant does not reach, is in
 ## How an agent program gets it
 
 On a full system nobody types a command for this. The person installs an agent
-program (Claude Code, Codex, OpenCode, pi or Muse), with Recipe or in the way
+program (Claude Code, Codex, OpenCode, pi, Muse, or one of the table below), with Recipe or in the way
 its maker says, and starts it: the server is there, named after the system
 (`levitate`, `ember`, `acorn`). Nothing is run as root, no model is called, and
 the person's own servers are not touched.
@@ -180,6 +180,29 @@ the person's own servers are not touched.
   own command would start the whole program, and OpenCode): whole or not at all, nothing else in it touched, comments,
   order and permissions kept, a link followed only to a file of the account, a
   file it cannot read left as it is with a line that says why.
+- **The others** keep their servers in one table of a JSON file, and get an entry
+  there in the same careful way:
+
+  | Program | File |
+  | --- | --- |
+  | Antigravity | `~/.gemini/config/mcp_config.json` |
+  | Gemini CLI | `~/.gemini/settings.json` |
+  | Cursor, Grok Build | `~/.cursor/mcp.json` |
+  | Copilot CLI, VS Code | `~/.copilot/mcp-config.json` |
+  | Zed | `~/.config/zed/settings.json` |
+  | Windsurf, Devin | `~/.config/devin/mcp_config.json` |
+  | Claude Desktop | `~/.config/Claude/claude_desktop_config.json` |
+  | Cline | `~/.cline/data/settings/cline_mcp_settings.json` |
+  | Kiro | `~/.kiro/settings/mcp.json` |
+  | Amp | `~/.config/amp/settings.json` |
+  | Droid | `~/.factory/mcp.json` |
+  | Qwen Code | `~/.qwen/settings.json` |
+  | Crush | `~/.config/crush/crush.json` |
+  | Kilo | `~/.config/kilo/kilo.json` |
+
+  The files are from the makers' documentation of December 2026; the programs
+  themselves were not run with it. Goose is not connected: its settings are YAML,
+  which this cannot change without losing the person's comments.
 - A user unit of systemd runs `recmcp connect --quiet` at every login and
   whenever something changes in a folder where agent programs appear
   (Recipe's `profile` folders first: `~/.local/share/recipe`, `/var/lib/recipe`,

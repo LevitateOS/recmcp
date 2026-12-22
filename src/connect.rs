@@ -65,15 +65,106 @@ enum Agent {
     Opencode,
     Pi,
     Muse,
+    Antigravity,
+    Gemini,
+    Cursor,
+    Copilot,
+    Zed,
+    Windsurf,
+    ClaudeDesktop,
+    Cline,
+    Kiro,
+    Amp,
+    Droid,
+    Qwen,
+    Crush,
+    Kilo,
 }
 
-const ALL: [Agent; 5] = [
+const ALL: [Agent; 19] = [
     Agent::Claude,
     Agent::Codex,
     Agent::Opencode,
     Agent::Pi,
     Agent::Muse,
+    Agent::Antigravity,
+    Agent::Gemini,
+    Agent::Cursor,
+    Agent::Copilot,
+    Agent::Zed,
+    Agent::Windsurf,
+    Agent::ClaudeDesktop,
+    Agent::Cline,
+    Agent::Kiro,
+    Agent::Amp,
+    Agent::Droid,
+    Agent::Qwen,
+    Agent::Crush,
+    Agent::Kilo,
 ];
+
+/// A program whose settings are JSON with one table of servers: all that this
+/// needs to know of it, from its maker's documentation (read 2026-12-22).
+struct Plain {
+    /// The programs that read the file. One of them is enough.
+    binaries: &'static [&'static str],
+    /// A variable that names the folder of the file instead.
+    variable: Option<&'static str>,
+    /// The folder, in the home, or in the settings folder after `CONFIG/`.
+    folder: &'static str,
+    /// The names the file may have. The first that is there, else the first.
+    files: &'static [&'static str],
+    /// The table of servers in it.
+    table: &'static str,
+    shape: Shape,
+}
+
+/// How an entry is written.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// `command` and `args`.
+    Bare,
+    /// And `"type": "stdio"`.
+    Stdio,
+    /// `"type": "local"`, and the tools the model may see: all.
+    Copilot,
+    /// `"type": "local"`, and the command as a list.
+    List,
+}
+
+impl Shape {
+    fn entry(self, server: &str) -> serde_json::Value {
+        match self {
+            Shape::Bare => serde_json::json!({ "command": server, "args": [] }),
+            Shape::Stdio => serde_json::json!({ "type": "stdio", "command": server, "args": [] }),
+            Shape::Copilot => {
+                serde_json::json!({ "type": "local", "command": server, "args": [], "tools": ["*"] })
+            }
+            Shape::List => {
+                serde_json::json!({ "type": "local", "command": [server], "enabled": true })
+            }
+        }
+    }
+}
+
+impl Plain {
+    fn path(&self, context: &Account) -> PathBuf {
+        let named = self
+            .variable
+            .and_then(std::env::var_os)
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute());
+        let dir = named.unwrap_or_else(|| match self.folder.strip_prefix("CONFIG/") {
+            Some(rest) => config_home(context).join(rest),
+            None => context.home.join(self.folder),
+        });
+        self.files
+            .iter()
+            .map(|file| dir.join(file))
+            .find(|path| path.symlink_metadata().is_ok())
+            .unwrap_or_else(|| dir.join(self.files[0]))
+    }
+}
 
 impl Agent {
     /// The name in the state file and on the command line.
@@ -84,18 +175,153 @@ impl Agent {
             Agent::Opencode => "opencode",
             Agent::Pi => "pi",
             Agent::Muse => "muse",
+            Agent::Antigravity => "antigravity",
+            Agent::Gemini => "gemini",
+            Agent::Cursor => "cursor",
+            Agent::Copilot => "copilot",
+            Agent::Zed => "zed",
+            Agent::Windsurf => "windsurf",
+            Agent::ClaudeDesktop => "claude-desktop",
+            Agent::Cline => "cline",
+            Agent::Kiro => "kiro",
+            Agent::Amp => "amp",
+            Agent::Droid => "droid",
+            Agent::Qwen => "qwen",
+            Agent::Crush => "crush",
+            Agent::Kilo => "kilo",
         }
     }
 
-    /// The program that is started.
-    fn binary(self) -> &'static str {
+    /// The programs that are looked for.
+    fn binaries(self) -> &'static [&'static str] {
         match self {
-            Agent::Claude => "claude",
-            Agent::Codex => "codex",
-            Agent::Opencode => "opencode",
-            Agent::Pi => "pi",
-            Agent::Muse => "muse",
+            Agent::Claude => &["claude"],
+            Agent::Codex => &["codex"],
+            Agent::Opencode => &["opencode"],
+            Agent::Pi => &["pi"],
+            Agent::Muse => &["muse"],
+            _ => self.plain().map_or(&[], |plain| plain.binaries),
         }
+    }
+
+    /// None for the programs that need more than an entry in a table.
+    fn plain(self) -> Option<Plain> {
+        let plain = |binaries, folder, files, table, shape| Plain {
+            binaries,
+            variable: None,
+            folder,
+            files,
+            table,
+            shape,
+        };
+        let servers = "mcpServers";
+        Some(match self {
+            Agent::Claude | Agent::Codex | Agent::Opencode | Agent::Pi | Agent::Muse => {
+                return None
+            }
+            // Not Gemini CLI's file, though the folder is the same.
+            Agent::Antigravity => plain(
+                &["antigravity", "antigravity-ide", "agy"],
+                ".gemini/config",
+                &["mcp_config.json"],
+                servers,
+                Shape::Bare,
+            ),
+            Agent::Gemini => plain(
+                &["gemini"],
+                ".gemini",
+                &["settings.json"],
+                servers,
+                Shape::Bare,
+            ),
+            // Grok Build, which Cursor is called now, reads the same file.
+            Agent::Cursor => plain(
+                &["cursor", "cursor-agent", "grok"],
+                ".cursor",
+                &["mcp.json"],
+                servers,
+                Shape::Stdio,
+            ),
+            // VS Code reads Copilot's file.
+            Agent::Copilot => Plain {
+                variable: Some("COPILOT_HOME"),
+                ..plain(
+                    &["copilot", "code"],
+                    ".copilot",
+                    &["mcp-config.json"],
+                    servers,
+                    Shape::Copilot,
+                )
+            },
+            Agent::Zed => plain(
+                &["zed", "zeditor"],
+                "CONFIG/zed",
+                &["settings.json"],
+                "context_servers",
+                Shape::Bare,
+            ),
+            Agent::Windsurf => plain(
+                &["windsurf", "devin"],
+                "CONFIG/devin",
+                &["mcp_config.json"],
+                servers,
+                Shape::Bare,
+            ),
+            Agent::ClaudeDesktop => plain(
+                &["claude-desktop"],
+                "CONFIG/Claude",
+                &["claude_desktop_config.json"],
+                servers,
+                Shape::Bare,
+            ),
+            Agent::Cline => plain(
+                &["cline"],
+                ".cline/data/settings",
+                &["cline_mcp_settings.json"],
+                servers,
+                Shape::Bare,
+            ),
+            Agent::Kiro => plain(
+                &["kiro", "kiro-cli"],
+                ".kiro/settings",
+                &["mcp.json"],
+                servers,
+                Shape::Bare,
+            ),
+            // One key with a dot in it.
+            Agent::Amp => plain(
+                &["amp"],
+                ".config/amp",
+                &["settings.json", "settings.jsonc"],
+                "amp.mcpServers",
+                Shape::Bare,
+            ),
+            Agent::Droid => plain(&["droid"], ".factory", &["mcp.json"], servers, Shape::Bare),
+            Agent::Qwen => Plain {
+                variable: Some("QWEN_HOME"),
+                ..plain(&["qwen"], ".qwen", &["settings.json"], servers, Shape::Bare)
+            },
+            Agent::Crush => Plain {
+                variable: Some("CRUSH_GLOBAL_CONFIG"),
+                ..plain(
+                    &["crush"],
+                    "CONFIG/crush",
+                    &["crush.json"],
+                    "mcp",
+                    Shape::Stdio,
+                )
+            },
+            Agent::Kilo => Plain {
+                variable: Some("KILO_CONFIG_DIR"),
+                ..plain(
+                    &["kilo"],
+                    "CONFIG/kilo",
+                    &["kilo.json", "kilo.jsonc"],
+                    "mcp",
+                    Shape::List,
+                )
+            },
+        })
     }
 }
 
@@ -521,7 +747,7 @@ fn list_one(context: &Account, state: &State, agent: Agent) -> Line {
 fn find_program(context: &Account, agent: Agent) -> Option<PathBuf> {
     search_dirs(&context.home)
         .into_iter()
-        .map(|dir| dir.join(agent.binary()))
+        .flat_map(|dir| agent.binaries().iter().map(move |name| dir.join(name)))
         .find(|path| {
             std::fs::metadata(path)
                 .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
@@ -776,6 +1002,20 @@ fn read(context: &Account, agent: Agent, _binary: &Path) -> Result<Entry, String
                 by_system: false,
             })
         }
+        _ => {
+            let plain = agent.plain().expect("the others are above");
+            let Some(document) = json_document(&plain.path(context))? else {
+                return Ok(Entry::NoFile);
+            };
+            if document.get(&[plain.table, name]).is_none() {
+                return Ok(Entry::Absent);
+            }
+            Ok(Entry::There {
+                off: document.scalar(&[plain.table, name, "enabled"]) == Some("false")
+                    || document.scalar(&[plain.table, name, "disabled"]) == Some("true"),
+                by_system: false,
+            })
+        }
     }
 }
 
@@ -826,6 +1066,16 @@ fn add(context: &Account, agent: Agent, binary: &Path) -> Result<(), String> {
             edit_file(&opencode_file(context), |old| {
                 let base = old.filter(|text| !text.trim().is_empty()).unwrap_or("{}\n");
                 Document::parse(base)?.with_member(&path, &entry).map(Some)
+            })
+        }
+        _ => {
+            let plain = agent.plain().expect("the others are above");
+            let entry = plain.shape.entry(server);
+            edit_file(&plain.path(context), |old| {
+                let base = old.filter(|text| !text.trim().is_empty()).unwrap_or("{}\n");
+                Document::parse(base)?
+                    .with_member(&[plain.table, name], &entry)
+                    .map(Some)
             })
         }
     }
@@ -901,6 +1151,13 @@ fn take_out(context: &Account, agent: Agent, binary: &Path, by_system: bool) -> 
                 })?;
             }
             Ok(())
+        }
+        _ => {
+            let plain = agent.plain().expect("the others are above");
+            edit_file(&plain.path(context), |old| match old {
+                Some(old) => Document::parse(old)?.without_member(&[plain.table, name]),
+                None => Ok(None),
+            })
         }
     }
 }
