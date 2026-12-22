@@ -538,7 +538,12 @@ fn lost(caller: &Caller, update: bool, args: &Value) -> String {
                     match root_read(caller, &standing, "recab.changes") {
                         Ok(answer) => {
                             let own = changes_in(&answer["changes"], &other);
-                            if own.is_empty() {
+                            if answer["by_hand_checked"].as_bool() != Some(true) {
+                                text.push_str(&format!("Root {other} could not be compared, so what it has of its own is not fully known.\n"));
+                                if !own.is_empty() {
+                                    text.push_str(&format!("Known to be only there:\n{}", listed(&own, NAMED)));
+                                }
+                            } else if own.is_empty() {
                                 text.push_str(&format!("recab reports no change of its own in root {other} now. What is there is overwritten all the same.\n"));
                             } else {
                                 text.push_str(&format!("Only in root {other}:\n{}", listed(&own, NAMED)));
@@ -718,8 +723,26 @@ pub(super) fn root_changes(arguments: &Value, caller: &Caller) -> Out {
     };
     let changes = read("recab.changes")?;
     let (booted, other) = (super::plain_word(&text_of(&changes, "booted"), 2), super::plain_word(&text_of(&changes, "other"), 2));
+    let unfinished = changes["unfinished"].as_str();
+    // Without it recab did not read the roots: an empty list says nothing.
+    let compared = changes["by_hand_checked"].as_bool() == Some(true);
+    let relation = match text_of(&changes, "relation") {
+        relation if !compared && relation == "same" => "unknown".to_string(),
+        relation => relation,
+    };
     let mut doc = Doc::new();
-    doc.line(format!("Root {booted} runs; root {other} is the spare one. {}", relation_words(&text_of(&changes, "relation"), &booted, &other)));
+    doc.line(format!("Root {booted} runs; root {other} is the spare one."));
+    match unfinished {
+        Some("copy") => { doc.line(format!("A copy or update into root {other} did not finish, so it is not whole. `prepare_root` with `what` `copy` copies the running system into it again.")); }
+        Some("combine") => { doc.line(format!("A combine did not finish: root {other} does not have all of its changes back yet, and recab keeps them. `prepare_root` with `what` `combine` and no `take` finishes it.")); }
+        Some("recipe") => { doc.line(format!("A change of a program into root {other} did not finish. The same change again finishes it.")); }
+        _ => {}
+    }
+    if compared {
+        doc.line(relation_words(&relation, &booted, &other));
+    } else {
+        doc.line("The two roots could not be compared. What is listed here is not all there may be, and nothing listed does not mean nothing changed.");
+    }
     for root in [&booted, &other] {
         let own = changes_in(&changes["changes"], root);
         if !own.is_empty() {
@@ -730,7 +753,9 @@ pub(super) fn root_changes(arguments: &Value, caller: &Caller) -> Out {
         doc.line(format!("recab says: {}", word(note, 300)));
     }
     let mut plan = Value::Null;
-    if with_plan {
+    if with_plan && (unfinished.is_some() || !compared) {
+        doc.line("No plan for a combine can be made now.");
+    } else if with_plan {
         plan = read("recab.combine-plan")?;
         let clashes = clash_lines(&plan);
         if clashes.is_empty() {
@@ -748,7 +773,7 @@ pub(super) fn root_changes(arguments: &Value, caller: &Caller) -> Out {
             }
         }
     }
-    reply(doc, json!({"relation": changes["relation"], "changes": changes["changes"], "plan": plan}))
+    reply(doc, json!({"relation": relation, "changes": changes["changes"], "plan": plan, "by_hand_checked": compared, "unfinished": unfinished}))
 }
 
 /// recab's word for how the two roots stand to each other, in a sentence.

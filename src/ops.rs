@@ -920,7 +920,8 @@ pub fn tool(name: &str) -> String {
 /// The limit of a read.
 pub const READ_LIMIT: Duration = Duration::from_secs(60);
 
-/// `recipe.upstream` goes to the network, and takes longer.
+/// `recipe.upstream` goes to the network, and recab's comparisons read both
+/// roots: they take longer.
 pub const UPSTREAM_LIMIT: Duration = Duration::from_secs(300);
 
 /// One command that ended.

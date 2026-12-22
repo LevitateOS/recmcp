@@ -6,7 +6,7 @@
 use super::system::Programs;
 use crate::ops::{
     bad_request, qualified_name, readable, Answer, Argument, Call, Context, Kind, Op, Prepared,
-    Read, Schema, Single, Who, READ_LIMIT,
+    Read, Schema, Single, Who, READ_LIMIT, UPSTREAM_LIMIT,
 };
 use crate::wire::{EventSink, Failure, RunTask};
 use serde_json::Value;
@@ -181,16 +181,8 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             words(&["status", "--json"]),
             Single::Json(Schema::Version(13)),
         ),
-        "recab.changes" => read(
-            &programs.recab,
-            words(&["changes", "--json"]),
-            Single::Json(Schema::Version(1)),
-        ),
-        "recab.combine-plan" => read(
-            &programs.recab,
-            words(&["combine", "--dry-run", "--json"]),
-            Single::Json(Schema::Version(1)),
-        ),
+        "recab.changes" => comparison(&programs.recab, words(&["changes", "--json"])),
+        "recab.combine-plan" => comparison(&programs.recab, words(&["combine", "--dry-run", "--json"])),
         "recab.combine" => {
             let mut arguments = vec!["combine".to_string()];
             let given = call.args();
@@ -317,6 +309,13 @@ fn read(program: &Path, arguments: Vec<String>, reading: Single) -> Prepared {
     let mut command = vec![program.display().to_string()];
     command.extend(arguments);
     Prepared::Read(Read::one(reading, command, READ_LIMIT))
+}
+
+/// A read of both roots in full, which a slow disk needs longer for.
+fn comparison(program: &Path, arguments: Vec<String>) -> Prepared {
+    let mut command = vec![program.display().to_string()];
+    command.extend(arguments);
+    Prepared::Read(Read::one(Single::Json(Schema::Version(1)), command, UPSTREAM_LIMIT))
 }
 
 fn run(

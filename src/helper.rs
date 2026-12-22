@@ -125,6 +125,10 @@ const TALKING: u32 = 10;
 /// how many the process that waits for it.
 const ANSWERING: u32 = 90;
 const WAITING: u32 = 100;
+/// The same two for the reads of both roots in full, which have
+/// [`ops::UPSTREAM_LIMIT`].
+const COMPARING: u32 = 330;
+const WAITING_FOR_COMPARING: u32 = 340;
 /// How long recab may take to save the settings before a change. With the
 /// change after it (`READ_LIMIT`), it has to fit in [`ANSWERING`].
 const SAVING: Duration = Duration::from_secs(25);
@@ -363,8 +367,8 @@ fn pass_on() -> Result<Vec<u8>, Failure> {
     let uid = who_asks(None)?;
     grant::systemd().map_err(|why| refused(format!("Nothing was changed: {why}.")))?;
     let mut request = hear()?;
+    at_most(if compares(&request) { WAITING_FOR_COMPARING } else { WAITING });
     request.push(b'\n');
-    at_most(WAITING);
     let command = [
         ops::tool("systemd-run"),
         "--quiet".to_string(),
@@ -420,11 +424,23 @@ fn pass_on() -> Result<Vec<u8>, Failure> {
     )))
 }
 
+/// Whether the request is one of the reads of both roots in full.
+fn compares(request: &[u8]) -> bool {
+    matches!(
+        serde_json::from_slice(request),
+        Ok(Request::Do(Do { op, .. })) if op == "recab.changes" || op == "recab.combine-plan"
+    )
+}
+
 /// What the unit does.
 fn answer(account: Option<u32>) -> Result<Done, Failure> {
     at_most(ANSWERING);
     let uid = who_asks(account)?;
-    let request = serde_json::from_slice(&hear()?).map_err(|_| {
+    let heard = hear()?;
+    if compares(&heard) {
+        at_most(COMPARING);
+    }
+    let request = serde_json::from_slice(&heard).map_err(|_| {
         bad_request(
             "The request is not one JSON line of the form {\"op\": NAME, \"args\": {…}, \"by\": \"agent\" or \"page\", \"confirmed_by\": \"person\" or \"host\"} or {\"stop\": RUN}.",
         )

@@ -387,7 +387,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "root_changes",
         title: "Compare the two roots' changes",
-        description: "What each root has that the other lacks since the last copy: programs installed, updated or removed, a release, and files changed by hand. `relation` is `same`, `ahead` (only the spare root has changes), `behind` (only the running one), `both` or `unknown`. With `plan` true it also says what `prepare_root` with `what` `combine` would do and what clashes. It reads both roots and changes neither. It needs the level `prepare` (`sudo recmcp allow prepare`) and a computer with two roots.",
+        description: "What each root has that the other lacks since the last copy: programs installed, updated or removed, a release, and files changed by hand. `relation` is `same`, `ahead` (only the spare root has changes), `behind` (only the running one), `both` or `unknown`. With `plan` true it also says what `prepare_root` with `what` `combine` would do and what clashes. It reads both roots and changes neither. `unfinished` names a copy, combine or program change into the spare root that was cut off, and `by_hand_checked` false means the roots could not be compared, so an empty list does not mean there are no changes. It needs the level `prepare` (`sudo recmcp allow prepare`) and a computer with two roots.",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -396,7 +396,7 @@ pub static TOOLS: &[Tool] = &[
         idempotent: true,
         open_world: false,
         input: || obj(json!({"plan": {"type": "boolean", "description": "Also what a combine would do, with its clashes. Default false."}}), &[]),
-        output: || out(json!({"relation": {"type": "string"}, "changes": {"type": "array", "items": {"type": "object"}}, "plan": {"type": ["object", "null"]}}), &["relation", "changes", "plan"]),
+        output: || out(json!({"relation": {"type": "string"}, "changes": {"type": "array", "items": {"type": "object"}}, "plan": {"type": ["object", "null"]}, "by_hand_checked": {"type": "boolean"}, "unfinished": {"type": ["string", "null"]}}), &["relation", "changes", "plan", "by_hand_checked", "unfinished"]),
         run: system::root_changes,
     },
     #[cfg(feature = "system")]
