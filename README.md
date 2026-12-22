@@ -10,6 +10,8 @@ Recipe does all the work on software, and recmcp decides nothing about it. What
 recmcp adds is the question to the person before something changes, the runs that
 outlive a connection, and the words for an agent.
 
+What belongs in recmcp and what does not: `docs/scope.md`.
+
 ## What an agent can do
 
 19 tools, in `src/tools.rs`. Each answers in words first and then as JSON, at
