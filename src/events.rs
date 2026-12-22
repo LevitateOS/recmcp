@@ -19,6 +19,10 @@
 //! full disk are. What held already when the stream was opened is not told, and
 //! what still holds is not told twice.
 //!
+//! `recmcp events` prints the same events from the same sources as JSON lines,
+//! without MCP and without a stream: for recagent, which runs it as a child.
+//! Unlike a stream, it first tells what holds already.
+//!
 //! An event is names, numbers and times from fixed fields, checked, and never a
 //! text out of the log: anybody may write there, and the agent that reads this
 //! may have no person beside it. It has no rights of its own either: whoever
@@ -27,15 +31,16 @@
 use crate::account::{euid, user_info};
 use crate::grant::{self, Roots};
 use crate::mcp::Wrong;
-use crate::ops::system::{unit_name, Programs, OPS};
+use crate::ops::system::{failed_units, unit_name, Programs, FAILED_SERVICES, OPS};
 use crate::ops::{self, Context, Ctx, Read};
 use crate::run::{unix_secs, utc};
 use crate::tools;
-use crate::wire::Failure;
+use crate::wire::{By, Failure};
+use crate::Surface;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -355,6 +360,23 @@ trait Source {
     fn look(&mut self) -> Result<Vec<Event>, String>;
     /// Where a later stream goes on when nothing more happens.
     fn cursor(&mut self) -> Option<String>;
+    /// What holds already, before the first look. A stream does not tell it;
+    /// `recmcp events` does.
+    fn holding(&mut self) -> Result<Vec<Event>, String>;
+}
+
+/// The source of what was asked for, and whether entries were lost since the
+/// cursor.
+fn source(asked: &Asked) -> Result<(Box<dyn Source>, bool), Wrong> {
+    Ok(match &asked.what {
+        What::Release => boxed(Releases::new(asked)?),
+        What::FellBack => boxed(Log::new(asked, Reading::Recab)?),
+        What::Service(service) => boxed(Log::new(
+            asked,
+            Reading::Services(Services::new(&asked.context, service.clone())),
+        )?),
+        What::Disk => boxed((Disks::new(), false)),
+    })
 }
 
 /// Tell the host everything, until it takes the stream back or `send` says that
@@ -365,15 +387,7 @@ pub(crate) fn run(
     open: &Open,
     send: &dyn Fn(&Value) -> bool,
 ) -> Result<(), Wrong> {
-    let (mut source, truncated): (Box<dyn Source>, bool) = match &asked.what {
-        What::Release => boxed(Releases::new(asked)?),
-        What::FellBack => boxed(Log::new(asked, Reading::Recab)?),
-        What::Service(service) => boxed(Log::new(
-            asked,
-            Reading::Services(Services::new(&asked.context, service.clone())),
-        )?),
-        What::Disk => boxed((Disks::new(), false)),
-    };
+    let (mut source, truncated) = source(asked)?;
     let say = |method: &str, mut params: Value| {
         if open.ended() {
             return false;
@@ -457,6 +471,140 @@ fn sleep(open: &Open, source: Option<RawFd>, until: Instant) -> bool {
     let millis = i32::try_from(millis).unwrap_or(i32::MAX);
     let ready = unsafe { libc::poll(waits.as_mut_ptr(), 2, millis) };
     ready > 0 && waits[1].revents != 0
+}
+
+// ------------------------------------------------------------- `recmcp events`
+
+/// One source that `recmcp events` follows.
+struct Followed {
+    name: &'static str,
+    source: Box<dyn Source>,
+    /// A fault was said, and it did not work again since.
+    fault: bool,
+}
+
+/// `recmcp events`: every event of this computer, one JSON line each, first
+/// what holds already (`held`) and then what happens, until standard input
+/// closes.
+pub fn print(surface: &Surface, dev: bool) -> anyhow::Result<()> {
+    let context = Context::new(surface, dev, By::Agent);
+    // The same events as `events/list` offers here, from the same sources.
+    let offered = list(&context);
+    let mut followed = Vec::new();
+    for offer in offered["events"].as_array().into_iter().flatten() {
+        let (name, what) = match offer["name"].as_str() {
+            Some(RELEASE) => (RELEASE, What::Release),
+            Some(FELL_BACK) => (FELL_BACK, What::FellBack),
+            Some(SERVICE) => (SERVICE, What::Service(None)),
+            _ => (DISK, What::Disk),
+        };
+        let asked = Asked {
+            name,
+            what,
+            cursor: None,
+            max_age: None,
+            heartbeat: Duration::from_millis(HEARTBEAT),
+            context: context.clone(),
+        };
+        // It fails here, before anything is printed, when the log is closed
+        // to this account.
+        let (source, _) = source(&asked).map_err(|wrong| anyhow::anyhow!("{}", wrong.text))?;
+        followed.push(Followed {
+            name,
+            source,
+            fault: false,
+        });
+    }
+    if !has_log(&context) {
+        eprintln!("recmcp: there is no systemd log here, so `{SERVICE}` and `{FELL_BACK}` are not watched.");
+    }
+
+    // What was told as held is not told again when the source reads it.
+    let mut held = HashSet::new();
+    for one in &mut followed {
+        match one.source.holding() {
+            Ok(events) => {
+                for event in events {
+                    if !line(one.name, &event, true) {
+                        return Ok(());
+                    }
+                    held.insert(event.id);
+                }
+            }
+            Err(why) => eprintln!("recmcp: {}: {why}", one.name),
+        }
+    }
+
+    loop {
+        // Standard input first, then what each source wakes by.
+        let mut waits: Vec<libc::pollfd> = std::iter::once(0)
+            .chain(followed.iter().map(|one| one.source.wakes().unwrap_or(-1)))
+            .map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        let millis = followed
+            .iter()
+            .filter_map(|one| one.source.due())
+            .min()
+            .map_or(-1, |due| {
+                let left = due.saturating_duration_since(Instant::now());
+                i32::try_from(left.as_millis().saturating_add(1)).unwrap_or(i32::MAX)
+            });
+        let ready = unsafe { libc::poll(waits.as_mut_ptr(), waits.len() as libc::nfds_t, millis) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(anyhow::anyhow!("could not wait for events: {error}"));
+        }
+        if waits[0].revents != 0 {
+            // Whatever is written there is thrown away; its end is ours.
+            let mut piece = [0u8; 4096];
+            match io::stdin().read(&mut piece) {
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return Ok(()),
+            }
+        }
+        for (one, wait) in followed.iter_mut().zip(&waits[1..]) {
+            if wait.revents == 0 && one.source.due().is_none_or(|due| due > Instant::now()) {
+                continue;
+            }
+            match one.source.look() {
+                Ok(events) => {
+                    one.fault = false;
+                    for event in events {
+                        if !held.contains(&event.id) && !line(one.name, &event, false) {
+                            return Ok(());
+                        }
+                    }
+                }
+                // Once, until it works again.
+                Err(_) if one.fault => {}
+                Err(why) => {
+                    one.fault = true;
+                    eprintln!("recmcp: {}: {why}", one.name);
+                }
+            }
+        }
+    }
+}
+
+/// One event on one line, at once. False when nobody reads any more.
+fn line(name: &str, event: &Event, held: bool) -> bool {
+    let mut said = json!({ "event": name, "at": event.at, "data": event.data });
+    if held {
+        said["held"] = json!(true);
+    }
+    let mut output = io::stdout().lock();
+    writeln!(output, "{said}")
+        .and_then(|()| output.flush())
+        .is_ok()
 }
 
 // ------------------------------------------------------------------- the log
@@ -790,6 +938,13 @@ impl Source for Log {
             Reading::Recab => self.from.to_string(),
         })
     }
+
+    fn holding(&mut self) -> Result<Vec<Event>, String> {
+        match &mut self.reading {
+            Reading::Services(services) => services.failed(self.from),
+            Reading::Recab => Ok(still_back(&self.program).into_iter().collect()),
+        }
+    }
 }
 
 /// The time of the first entry journalctl gives of systemd's own, if any.
@@ -999,23 +1154,78 @@ impl Services {
             if holds {
                 continue;
             }
-            if self.told.len() >= MOST_SERVICES {
-                self.told.clear();
-            }
-            self.told
-                .insert(unit.clone(), (entry.boot, entry.since_start));
-            events.push(Event {
-                id: entry.id,
-                at: entry.at / 1_000_000,
-                data: json!({
-                    "service": unit,
-                    "result": plain_result(&entry.result),
-                    "failed_at": utc(entry.at / 1_000_000),
-                }),
-                cursor: Some(self.place(from)),
-            });
+            events.push(self.tell(unit, entry, from));
         }
         events
+    }
+
+    /// The event of one failure, which is remembered as told.
+    fn tell(&mut self, unit: String, entry: Entry, from: u64) -> Event {
+        if self.told.len() >= MOST_SERVICES {
+            self.told.clear();
+        }
+        let at = entry.at / 1_000_000;
+        let data = json!({
+            "service": unit,
+            "result": plain_result(&entry.result),
+            "failed_at": utc(at),
+        });
+        self.told.insert(unit, (entry.boot, entry.since_start));
+        Event {
+            id: entry.id,
+            at,
+            data,
+            cursor: Some(self.place(from)),
+        }
+    }
+
+    /// The services that are failed now, as `system` lists them, as systemd
+    /// says when and how each ended.
+    fn failed(&mut self, from: u64) -> Result<Vec<Event>, String> {
+        let program = self.systemctl.display().to_string();
+        let mut words = vec![program.as_str()];
+        words.extend(FAILED_SERVICES);
+        let said = ask(&words).map_err(|_| "The failed services could not be listed.")?;
+        let mut events = Vec::new();
+        for unit in failed_units(&said) {
+            if !unit_name(&unit)
+                || !unit.ends_with(".service")
+                || self.only.as_ref().is_some_and(|only| *only != unit)
+            {
+                continue;
+            }
+            let Ok(said) = ask(&[
+                &program,
+                "show",
+                "--no-pager",
+                "--timestamp=unix",
+                "--property=Result,StateChangeTimestamp,StateChangeTimestampMonotonic",
+                "--",
+                &unit,
+            ]) else {
+                continue;
+            };
+            let value = |key: &str| value_of(&said, key);
+            // `@SECONDS`.
+            let at = value("StateChangeTimestamp")
+                .trim_start_matches('@')
+                .parse::<u64>()
+                .unwrap_or(0)
+                .saturating_mul(1_000_000);
+            let entry = Entry {
+                at,
+                since_start: value("StateChangeTimestampMonotonic").parse().unwrap_or(0),
+                boot: this_boot(),
+                id: short_hash(&format!("{SERVICE} {unit} {at}")),
+                message_id: UNIT_FAILED.to_string(),
+                unit: unit.clone(),
+                result: value("Result"),
+                message: String::new(),
+            };
+            events.push(self.tell(unit, entry, from));
+        }
+        events.sort_by_key(|event| event.at);
+        Ok(events)
     }
 
     /// Where to go on: at the oldest failure that still waits.
@@ -1038,18 +1248,29 @@ impl Services {
             unit,
         ])
         .ok()?;
-        let value = |key: &str| {
-            said.lines()
-                .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
-                .unwrap_or_default()
-                .to_string()
-        };
+        let value = |key: &str| value_of(&said, key);
         Some(UnitState {
             active: value("ActiveState"),
             sub: value("SubState"),
             worked_from: value("ActiveEnterTimestampMonotonic").parse().unwrap_or(0),
         })
     }
+}
+
+/// One property of what `systemctl show` says.
+fn value_of(said: &str, key: &str) -> String {
+    said.lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The start of the computer, as the log names it.
+fn this_boot() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap_or_default()
+        .trim()
+        .replace('-', "")
 }
 
 struct UnitState {
@@ -1120,6 +1341,10 @@ pub(crate) fn fell_back(context: &Context) -> Option<Value> {
     if !program.exists() {
         return None;
     }
+    newest_fallback(&program).map(|(_, facts)| facts)
+}
+
+fn newest_fallback(program: &Path) -> Option<(Entry, Value)> {
     let words = [
         program.display().to_string(),
         "--quiet".to_string(),
@@ -1135,7 +1360,38 @@ pub(crate) fn fell_back(context: &Context) -> Option<Value> {
     said.lines()
         .filter_map(|line| Entry::read(line.as_bytes()))
         .rev()
-        .find_map(|entry| went_back(&entry))
+        .find_map(|entry| went_back(&entry).map(|facts| (entry, facts)))
+}
+
+/// The fallback that still holds: one found since this start of the computer,
+/// or in the start before it, which is the one that restarted into this root.
+fn still_back(program: &Path) -> Option<Event> {
+    let (entry, data) = newest_fallback(program)?;
+    let before = || {
+        let said = ask(&[
+            &program.display().to_string(),
+            "--quiet",
+            "--no-pager",
+            "--output=json",
+            "--output-fields=MESSAGE_ID",
+            "--boot=-1",
+            "--lines=1",
+            "_PID=1",
+        ])
+        .ok()?;
+        said.lines()
+            .find_map(|line| Entry::read(line.as_bytes()))
+            .map(|entry| entry.boot)
+    };
+    if entry.boot != this_boot() && before().as_ref() != Some(&entry.boot) {
+        return None;
+    }
+    Some(Event {
+        id: entry.id,
+        at: entry.at / 1_000_000,
+        data,
+        cursor: None,
+    })
 }
 
 /// What the log says of `root` since the second `since`, or of the whole
@@ -1296,18 +1552,36 @@ impl Source for Releases {
             return Ok(Vec::new());
         };
         self.serial = serial;
-        Ok(vec![Event {
-            id: format!("release-{serial}"),
-            // When this computer says so: a release that is still the newest is
-            // news for whoever was away, however old the check is.
-            at: unix_secs(),
-            data,
-            cursor: Some(serial.to_string()),
-        }])
+        Ok(vec![release(serial, data)])
     }
 
     fn cursor(&mut self) -> Option<String> {
         Some(self.serial.to_string())
+    }
+
+    fn holding(&mut self) -> Result<Vec<Event>, String> {
+        let (serial, data) = self
+            .known()
+            .map_err(|_| "What the daily check wrote could not be read.".to_string())?;
+        Ok(data
+            .into_iter()
+            .map(|data| {
+                self.serial = self.serial.max(serial);
+                release(serial, data)
+            })
+            .collect())
+    }
+}
+
+/// The event of one newer release.
+fn release(serial: u64, data: Value) -> Event {
+    Event {
+        id: format!("release-{serial}"),
+        // When this computer says so: a release that is still the newest is
+        // news for whoever was away, however old the check is.
+        at: unix_secs(),
+        data,
+        cursor: Some(serial.to_string()),
     }
 }
 
@@ -1323,6 +1597,8 @@ struct Disks {
     /// The devices that were nearly full at the last look. None before the
     /// first: what is so then is not news.
     full: Option<HashSet<String>>,
+    /// The ones that were nearly full at the first look, for `holding`.
+    held: Vec<Event>,
     due: Instant,
 }
 
@@ -1336,6 +1612,7 @@ impl Disks {
     fn new() -> Disks {
         Disks {
             full: None,
+            held: Vec::new(),
             due: Instant::now(),
         }
     }
@@ -1433,9 +1710,14 @@ impl Source for Disks {
             if nearly.is_none() && !still {
                 continue;
             }
-            if let Some(percent) = nearly.filter(|_| !was && self.full.is_some()) {
+            if let Some(percent) = nearly.filter(|_| !was) {
                 let now = unix_secs();
-                events.push(Event {
+                // What is so at the first look is not news.
+                let list = match self.full {
+                    Some(_) => &mut events,
+                    None => &mut self.held,
+                };
+                list.push(Event {
                     id: short_hash(&format!("{DISK} {device} {now}")),
                     at: now,
                     data: json!({
@@ -1455,6 +1737,11 @@ impl Source for Disks {
 
     fn cursor(&mut self) -> Option<String> {
         None
+    }
+
+    fn holding(&mut self) -> Result<Vec<Event>, String> {
+        self.look()?;
+        Ok(std::mem::take(&mut self.held))
     }
 }
 

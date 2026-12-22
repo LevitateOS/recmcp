@@ -686,27 +686,32 @@ fn value<T: Serialize>(it: T) -> Result<Value, Failure> {
 
 // --------------------------------------------------------------- system.about
 
+/// What `systemctl` is told, to list the services that are failed now.
+pub(crate) const FAILED_SERVICES: [&str; 5] = [
+    "list-units",
+    "--type=service",
+    "--state=failed",
+    "--output=json",
+    "--no-pager",
+];
+
+/// The names in that list.
+pub(crate) fn failed_units(said: &str) -> Vec<String> {
+    let listed: Vec<Value> = serde_json::from_str(said.trim()).unwrap_or_default();
+    listed
+        .iter()
+        .filter_map(|unit| unit.get("unit").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect()
+}
+
 fn about(read: &Ctx, ab: bool) -> Result<Value, Failure> {
-    let failed_units = read
-        .run(&[
-            tool("systemctl").as_str(),
-            "list-units",
-            "--type=service",
-            "--state=failed",
-            "--output=json",
-            "--no-pager",
-        ])
-        .ok()
-        .and_then(|out| serde_json::from_str::<Value>(out.stdout.trim()).ok())
-        .and_then(|value| {
-            value.as_array().map(|units| {
-                units
-                    .iter()
-                    .filter_map(|unit| unit.get("unit").and_then(Value::as_str))
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-        })
+    let systemctl = tool("systemctl");
+    let mut listed = vec![systemctl.as_str()];
+    listed.extend(FAILED_SERVICES);
+    let failed = read
+        .run(&listed)
+        .map(|out| failed_units(&out.stdout))
         .unwrap_or_default();
     let memory = meminfo();
     let about = About {
@@ -763,7 +768,7 @@ fn about(read: &Ctx, ab: bool) -> Result<Value, Failure> {
                 .unwrap_or(0)
                 .saturating_mul(1024),
         },
-        failed: failed_units,
+        failed,
     };
     value(about)
 }

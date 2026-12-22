@@ -241,3 +241,21 @@ Accepted as designed:
 2. **`prepare` goes on without a question each time.** "Every install asks", of
    14 December, stays the rule for AcornOCI and for the person's own software.
 3. **A grant lasts 8 hours** unless the person says otherwise.
+
+## 9. What recagent runs
+
+recagent (the superproject's `docs/ai-accounts.md`, section 14) watches for
+events and starts agents with nobody signed in, while no recmcp server runs. It
+runs two commands of recmcp as children, so that the code exists once.
+
+- `recmcp events`, as root or an account that may read the system's log: one JSON
+  line per event (`event`, `at`, `data` as the MCP stream sends it), first what
+  holds already with `"held":true`, then what is new, until standard input
+  closes (status 0). Status 1 when the log is closed to the account.
+- `recmcp tell --user NAME`, as root: the message on standard input, at most 1000
+  characters, to the account's ntfy channel. recagent sends "started" and "ended"
+  with it, so a misled agent cannot leave them out. Status 0 sent, 3 no channel
+  set up, 1 failed. It takes 15 seconds at most.
+
+Neither needs root's helper or a grant: `events` only reads, and `tell` sends only
+where the person set it up.

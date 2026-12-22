@@ -7,7 +7,7 @@
 
 use clap::{Parser, Subcommand};
 #[cfg(feature = "system")]
-use recmcp::{connect, grant, helper, messages};
+use recmcp::{connect, events, grant, helper, messages};
 use recmcp::{account, mcp, ops, run, web, Surface};
 
 /// The container's ordinary account: whose software this is, and who runs
@@ -82,6 +82,18 @@ enum Command {
     #[cfg(feature = "system")]
     Messages(messages::Asked),
 
+    /// What happens on this computer, one JSON line each, until standard input closes. recagent runs it.
+    #[cfg(feature = "system")]
+    Events,
+
+    /// Send the message on standard input to the person of an account. recagent runs it, as root.
+    #[cfg(feature = "system")]
+    Tell {
+        /// The account, by name or number.
+        #[arg(long, value_name = "NAME")]
+        user: String,
+    },
+
     /// One request with root's rights, within what `allow` gave. recmcp starts it itself, through sudo.
     #[cfg(feature = "system")]
     #[command(hide = true)]
@@ -113,6 +125,20 @@ fn main() -> anyhow::Result<()> {
         Some(Command::Connect(asked)) => connect::main(asked),
         #[cfg(feature = "system")]
         Some(Command::Messages(asked)) => messages::main(asked),
+        #[cfg(feature = "system")]
+        Some(Command::Events) => events::print(&SURFACE, cli.dev),
+        #[cfg(feature = "system")]
+        Some(Command::Tell { user }) => match messages::tell_for(&user) {
+            Ok(()) => Ok(()),
+            Err(messages::Untold::NotSetUp(why)) => {
+                eprintln!("{why}");
+                std::process::exit(3);
+            }
+            Err(messages::Untold::Failed(why)) => {
+                eprintln!("{why}");
+                std::process::exit(1);
+            }
+        },
         #[cfg(feature = "system")]
         Some(Command::RootHelper { account }) => helper::main(account),
         #[cfg(feature = "system")]

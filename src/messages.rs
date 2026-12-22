@@ -7,6 +7,9 @@
 //! them off. It can read the topic, though, and the topic is all that anybody
 //! needs to read the messages or to send one. So no answer of a tool says it.
 //!
+//! `recmcp tell` sends a message the same way, for recagent: its "started" and
+//! "ended" do not go through the agent, which can so not leave them out.
+//!
 //! The one channel so far is ntfy. curl sends, and gets the topic and the text
 //! on its standard input, where no list of processes shows them.
 
@@ -21,11 +24,18 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const FOLDER: &str = "/var/lib/recmcp/messages";
 const SCHEMA: u32 = 1;
 /// What is set up is far shorter.
 const LONGEST_FILE: u64 = 4096;
+/// How long `tell_person` waits for the server.
+const PATIENCE: Duration = Duration::from_secs(20);
+/// How long all of `recmcp tell` may take, and how much of it is left to curl
+/// to give up by itself before it is killed.
+const TELL_WITHIN: Duration = Duration::from_secs(15);
 const PUBLIC: &str = "https://ntfy.sh";
 /// The longest message, in characters. ntfy makes a file of one over 4 KiB.
 pub(crate) const LONGEST: usize = 1000;
@@ -149,15 +159,102 @@ pub(crate) fn tell(text: &str, urgent: bool) -> Result<(), String> {
         .map_err(|why| format!("Messages to the person do not work here: {why}. {WAY_ON}"))?
         .ok_or_else(|| format!("Messages to the person are not set up on this computer. {WAY_ON} Until then, say it in the chat."))?;
     let title = format!("{}: your agent", mcp::system());
-    send(&channel, &title, text, urgent).map_err(|why| {
+    send(&channel, &title, text, urgent, Instant::now() + PATIENCE).map_err(|why| {
         format!(
             "The message was not sent: {why}. Say it in the chat instead, or try once more later."
         )
     })
 }
 
-/// One message through ntfy. An error says why, and never the topic.
-fn send(channel: &Channel, title: &str, text: &str, urgent: bool) -> Result<(), String> {
+/// Why `recmcp tell` sent nothing.
+pub enum Untold {
+    /// The account has no channel set up: exit status 3.
+    NotSetUp(String),
+    /// Anything else: exit status 1.
+    Failed(String),
+}
+
+/// `recmcp tell --user NAME`, which root runs: the message on standard input
+/// to the person of that account.
+pub fn tell_for(account: &str) -> Result<(), Untold> {
+    let until = Instant::now() + TELL_WITHIN;
+    let failed = |why: String| Untold::Failed(why);
+    if account::euid() != 0 {
+        return Err(failed(
+            "This needs root. Run `sudo recmcp tell --user NAME`, with the message on standard input."
+                .to_string(),
+        ));
+    }
+    as_root().map_err(|why| failed(format!("{why:#}")))?;
+    // By name, or by number where no account is named so.
+    let uid = match account::named(account).map_err(|why| failed(format!("{why:#}")))? {
+        Some(found) => Some(found.uid),
+        None => account
+            .parse()
+            .ok()
+            .filter(|uid| account::user_info(*uid).is_some()),
+    };
+    let uid = uid.ok_or_else(|| {
+        failed(format!(
+            "There is no account `{}` here. Name one of this computer, or its number.",
+            clean::clean(account, 64)
+        ))
+    })?;
+    let channel = find(uid)
+        .map_err(|why| failed(format!("Messages to the person do not work here: {why}. {WAY_ON}")))?
+        .ok_or_else(|| {
+            Untold::NotSetUp(format!(
+                "No messages are set up for this account. {WAY_ON}"
+            ))
+        })?;
+    let text = message(until).map_err(failed)?;
+    let title = format!("{}: your agent", mcp::system());
+    send(&channel, &title, &text, false, until)
+        .map_err(|why| failed(format!("The message was not sent: {why}. Try once more later.")))
+}
+
+/// The message on standard input, cut at [`LONGEST`] characters.
+fn message(until: Instant) -> Result<String, String> {
+    // No character is longer than four bytes.
+    let most = LONGEST * 4;
+    let mut input = io::stdin().lock();
+    let mut read = Vec::new();
+    let mut piece = [0u8; 4096];
+    while read.len() < most {
+        let mut wait = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let left = until.saturating_duration_since(Instant::now());
+        let millis = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+        if unsafe { libc::poll(&mut wait, 1, millis) } == 0 {
+            return Err("Nothing was sent: standard input did not end. Write the message and close it.".to_string());
+        }
+        match input.read(&mut piece) {
+            Ok(0) => break,
+            Ok(count) => read.extend_from_slice(&piece[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(format!("Standard input could not be read ({error}).")),
+        }
+    }
+    let text = clean::plain(&String::from_utf8_lossy(&read));
+    let text: String = text.trim().chars().take(LONGEST).collect();
+    if text.is_empty() {
+        return Err("The message is empty. Write it on standard input.".to_string());
+    }
+    Ok(text)
+}
+
+/// One message through ntfy, given up at `until`. An error says why, and never
+/// the topic.
+fn send(
+    channel: &Channel,
+    title: &str,
+    text: &str,
+    urgent: bool,
+    until: Instant,
+) -> Result<(), String> {
     let body = json!({
         "topic": channel.topic,
         "title": title,
@@ -173,10 +270,15 @@ fn send(channel: &Channel, title: &str, text: &str, urgent: bool) -> Result<(), 
         channel.server
     );
     let curl = ops::tool("curl");
+    let seconds = until
+        .saturating_duration_since(Instant::now())
+        .as_secs()
+        .max(1)
+        .to_string();
     let mut child = Command::new(&curl)
         // First, so that no file of the account's changes what it does.
         .args(["-q", "--silent", "--show-error", "--fail", "--globoff"])
-        .args(["--max-time", "20", "--output", "/dev/null", "--config", "-"])
+        .args(["--max-time", &seconds, "--output", "/dev/null", "--config", "-"])
         .current_dir("/")
         .env("LC_ALL", "C")
         .stdin(Stdio::piped())
@@ -189,6 +291,14 @@ fn send(channel: &Channel, title: &str, text: &str, urgent: bool) -> Result<(), 
         .take()
         .expect("standard input is piped")
         .write_all(asked.as_bytes());
+    // It says a line at most, so it never waits for this to be read.
+    while matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() >= until {
+            let _ = child.kill();
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
     let out = child
         .wait_with_output()
         .map_err(|error| format!("{curl} could not be followed ({error})"))?;
@@ -334,6 +444,7 @@ fn ntfy(server: Option<String>, new: bool, account: Option<&str>) -> anyhow::Res
         &title,
         "This is the test message of `recmcp messages`.",
         false,
+        Instant::now() + PATIENCE,
     ) {
         Ok(()) => println!("A test message was sent. It shows once you are subscribed."),
         Err(why) => bail!(

@@ -32,7 +32,7 @@ pub mod clean;
 #[cfg(feature = "system")]
 pub mod connect;
 #[cfg(feature = "system")]
-mod events;
+pub mod events;
 #[cfg(feature = "system")]
 pub mod grant;
 #[cfg(feature = "system")]

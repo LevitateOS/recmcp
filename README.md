@@ -336,6 +336,40 @@ does not say. There is no `events/poll` and no webhook. With `--dev`,
 `RECMCP_JOURNALCTL`, `RECMCP_SYSTEMCTL`, `RECMCP_RECUPDATE_STATE`
 and `RECMCP_RELEASE_FILE` name stand-ins.
 
+## For recagent
+
+recagent starts agents when something happens, with nobody signed in and no
+server running. It does not notice events or send messages itself: it runs
+recmcp as a child, so that this code exists once. Both commands are there only
+with the feature `system`, and neither speaks MCP or needs a session.
+
+`recmcp events` is run by root, or by an account that may read the system's log
+(the group `systemd-journal` or `wheel`). It prints one line of JSON for each
+event, at once:
+
+```
+{"at":1798000000,"data":{"failed_at":"...","result":"exit-code","service":"nginx.service"},"event":"service_failed"}
+```
+
+`event` is a name of the table above, `at` is in Unix seconds, and `data` is what
+the MCP stream sends for it. First comes every event that holds already, with
+`"held":true`: a newer release, the services that are failed, the disks that are
+nearly full, and a root fallback of this start of the computer or the one before
+it. Then only what is new, as in a stream. It ends with status 0 when its
+standard input closes, and with status 1 and the way on when it may not read the
+log.
+
+`recmcp tell --user NAME` is run by root (`sudo`). It reads a message on standard
+input, cuts it at 1000 characters, and sends it through what `sudo recmcp
+messages ntfy` set up for that account (a name or a number). It takes 15 seconds
+at most.
+
+| Status | |
+| --- | --- |
+| 0 | sent |
+| 3 | no messages are set up for that account |
+| 1 | it failed: not root, no such account, an empty message, a bad file, curl |
+
 ## Pages
 
 `web/` holds plain ES modules, without a framework. `src/web.rs` joins them into
