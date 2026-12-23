@@ -338,6 +338,8 @@ function drawRun(id, { record, several, group }) {
     state.stopAsked = true;
     state.stopProblem = "";
     refresh();
+    // Asked is enough for what waits on this run, also when it ended first.
+    window.dispatchEvent(new CustomEvent("run-stop", { detail: { id } }));
     try {
       await api.stop(id);
     } catch (failure) {
@@ -744,7 +746,7 @@ function drawRun(id, { record, several, group }) {
       );
     }
 
-    const own = ownResult({ code, op: record ? record.op : "", lines: state.lines, reason: state.failure.reason });
+    const own = ownResult({ code, op: record ? record.op : "", lines: state.lines, reason: state.failure.reason, failure: state.failure, record });
     if (own) return own;
 
     const failure = state.failure;
@@ -785,7 +787,9 @@ function drawRun(id, { record, several, group }) {
       row.append(toggle);
     }
     if (record && String(record.op).startsWith("recipe.") && record.args && typeof record.args === "object") {
-      row.append(button("Try again", { main: true, onPress: () => startRun(record.op, record.args) }));
+      // "Go on without the copy" was said for that run only: Recipe asks again.
+      const { without_copy: _, ...args } = record.args;
+      row.append(button("Try again", { main: true, onPress: () => startRun(record.op, args) }));
     }
     row.append(el("a", { class: "b", href: `#${backOf(record && record.op)}` }, "Back"), copyForAgent(() => agentText()));
     return row;
@@ -821,7 +825,8 @@ function drawRun(id, { record, several, group }) {
     refresh();
     result.replaceChildren(resultOf(end, asked));
     if (!several) setStatus(endStatus(end, ok));
-    afterRun(record, end);
+    const more = afterRun(record, end);
+    if (more) result.append(more);
     window.dispatchEvent(new CustomEvent("run-end", { detail: { id, end } }));
   }
 

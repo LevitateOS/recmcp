@@ -398,6 +398,11 @@ reach what is different through three modules each program brings itself, with
 the same exports: `api.js`, `kit/frame.js` and `kit/shell.js`. A program with
 runs it draws itself says so with `drawOwn` of `kit/run.js`.
 
+The rows `recipe.install`, `recipe.update` and `recipe.remove` take
+`without_copy` (Recipe's `--without-copy`) only for everyone and only from a
+person's browser session (`By::Browser`, recweb). The tools, this program's own
+page and root's helper refuse it: an agent must not skip Recipe's pause.
+
 ## What programs and modules share
 
 | Type | What it is |

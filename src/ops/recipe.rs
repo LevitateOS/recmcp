@@ -10,7 +10,7 @@ use super::{
     bad_request, failed, tool, Answer, Argument, Call, Context, Keep, Kind, Op, Place, Prepared,
     Read, Schema, Single, Who, READ_LIMIT, UPSTREAM_LIMIT,
 };
-use crate::wire::{EventSink, Failure, RunTask};
+use crate::wire::{By, EventSink, Failure, RunTask};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -31,6 +31,10 @@ const PLACE: Argument = Argument::new("place", Kind::Place);
 const NAME: Argument = Argument::new("name", Kind::Name);
 const NAMES: Argument = Argument::new("names", Kind::Names);
 const KEEP: Argument = Argument::new("keep", Kind::Bool).optional();
+/// The person's answer when Recipe paused because the other root holds the
+/// previous system (`other_root_behind`): go on without `recab copy`. Only a
+/// person in their own browser gives it ([`check_together`]).
+const WITHOUT_COPY: Argument = Argument::new("without_copy", Kind::Flag).optional();
 
 /// Reading the catalog and what is installed, and changing software.
 pub static OPS: &[Op] = &[
@@ -130,7 +134,7 @@ pub static OPS: &[Op] = &[
     },
     Op {
         name: "recipe.install",
-        arguments: &[PLACE, NAME, KEEP],
+        arguments: &[PLACE, NAME, KEEP, WITHOUT_COPY],
         who: Who::MeOrRoot,
         answer: Answer::Run {
             events: EventSink::Stderr,
@@ -177,7 +181,7 @@ pub static OPS: &[Op] = &[
     },
     Op {
         name: "recipe.update",
-        arguments: &[PLACE, NAMES, KEEP],
+        arguments: &[PLACE, NAMES, KEEP, WITHOUT_COPY],
         who: Who::MeOrRoot,
         answer: Answer::Run {
             events: EventSink::Stderr,
@@ -192,6 +196,7 @@ pub static OPS: &[Op] = &[
             PLACE,
             NAME,
             Argument::new("only_program", Kind::Flag).optional(),
+            WITHOUT_COPY,
         ],
         who: Who::MeOrRoot,
         answer: Answer::Run {
@@ -360,6 +365,21 @@ fn check_together(call: &Call) -> Result<(), Failure> {
             call.name()
         )));
     }
+    // Whether the other root loses what the running one got since is the
+    // person's choice. root's helper for agents has no such argument either.
+    if call.flag("without_copy") {
+        if call.by() != By::Browser {
+            return Err(bad_request(
+                "`without_copy` is the person's own choice, made in the web console or in a terminal; it is not taken from an agent or its page.",
+            ));
+        }
+        if call.place() != Place::Everyone {
+            return Err(bad_request(format!(
+                "`{}` takes `without_copy` only for everyone; your own software is in neither root.",
+                call.name()
+            )));
+        }
+    }
     // The recipe's own cleanup would run as root for everyone.
     if call.place() == Place::Everyone
         && call.name() == "recipe.cleanup"
@@ -396,6 +416,7 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
     let seen = seen(context);
     let everyone = call.place().everyone();
     let keep = keep_words(call.keep());
+    let without_copy = call.flag("without_copy").then(|| "--without-copy".to_string());
     let name = call.text("name").unwrap_or_default();
     let prepared = match call.name() {
         "recipe.list" => read(
@@ -506,6 +527,7 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             let mut arguments = system(everyone, &["install", name, "--machine-events"]);
             arguments.extend(keep);
             arguments.extend(seen);
+            arguments.extend(without_copy);
             arguments.push("--stop-on-stdin-close".to_string());
             run(
                 call,
@@ -562,6 +584,7 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             }
             arguments.extend(keep);
             arguments.extend(seen);
+            arguments.extend(without_copy);
             arguments.push("--stop-on-stdin-close".to_string());
             run(
                 call,
@@ -577,6 +600,7 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             if call.flag("only_program") {
                 arguments.push("--keep".to_string());
             }
+            arguments.extend(without_copy);
             arguments.push("--stop-on-stdin-close".to_string());
             run(
                 call,
