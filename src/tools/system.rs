@@ -354,13 +354,15 @@ pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
     let op = op_named(caller, name)?;
     let change = Value::Object(change);
     let checked = ops::check(op, &change, caller.side.by())?;
+    // What cannot be undone is the person's alone, with or without a grant.
+    if discard || fresh || no_unlock {
+        return Err(refused(lost(caller, name == "recab.update", &checked.args())));
+    }
     helper::may(op, &checked.args())?;
-    // What cannot be undone is always asked about, whatever the grant says.
-    let question = if discard || fresh || no_unlock { Some(lost(caller, name == "recab.update", &checked.args())?) } else { None };
     let plan = Plan {
         op,
         args: checked.args(),
-        question,
+        question: None,
         approvals: Vec::new(),
         programs: Vec::new(),
         nothing: None,
@@ -373,14 +375,7 @@ pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
     let ended = super::quick(caller, &id)?;
     let mut doc = Doc::new();
     doc.line(format!("{title} Run {id}."));
-    match started.confirmed {
-        ConfirmedBy::Nobody => {
-            doc.line(GRANTED);
-        }
-        other => {
-            doc.line(super::confirmed_words(other));
-        }
-    }
+    doc.line(GRANTED);
     doc.line(if name == "recab.copy" {
         "The spare root is a copy only when the run has finished. The running system stays as it is, and the spare root starts only if somebody chooses it."
     } else {
@@ -422,6 +417,13 @@ fn one_root(caller: &Caller, what: &str, discard: bool, fresh: bool, reinstall: 
     }
     let change = Value::Object(change);
     let checked = ops::check(op, &change, caller.side.by())?;
+    if no_unlock {
+        return Err(refused(format!(
+            "Nothing was changed. The person does this themselves, in a terminal: `{}`.\nIt installs a release into the running system of {}. This computer has one root, so there is no other one to go back to.\nThe release's initramfs may go in without the unlock step: on an encrypted installation the computer will not start after the restart unless the person replaces the initramfs before it. This is for a person who will do that.\nAfter the person has run it, read `system`.",
+            crate::ask::in_terminal("release.apply", &checked.args()),
+            crate::mcp::system()
+        )));
+    }
     helper::may(op, &checked.args())?;
     let question = super::question(release_question(caller, &checked.args()), "Install it", "Do not install it")?;
     let plan = Plan {
@@ -475,28 +477,24 @@ fn release_question(caller: &Caller, args: &Value) -> String {
         (false, None) => text.push_str("The daily check knows of no newer release, or has not run. recupdate asks the update channel itself, and refuses when there is nothing newer.\n"),
     }
     text.push_str("All the system's software moves to that release, in the running system. This computer has one root, so there is no other one to go back to.\nThe release's kernel becomes the default boot entry. It takes effect at the next start, which `restart` does after the person says yes.\n");
-    if args["allow_no_unlock"].as_bool() == Some(true) {
-        text.push_str("The release's initramfs may go in without the unlock step: on an encrypted installation the computer will not start after the restart unless the person replaces the initramfs before it. This is for a person who will do that.\n");
-    }
     text.push_str(&format!("Command: {command}"));
     text
 }
 
-/// What is lost by what cannot be undone in the spare root: throwing away what
+/// The refusal that says what is lost by what cannot be undone in the spare root: throwing away what
 /// was done by hand (`discard`), making its file system anew (`fresh`), and
 /// letting an encrypted system's initramfs in without its unlock step
-/// (`allow_no_unlock`), from what recab says about it. The same state gives the
-/// same words.
-fn lost(caller: &Caller, update: bool, args: &Value) -> Result<Question, Stop> {
+/// (`allow_no_unlock`), from what recab says about it, with the command for the
+/// person.
+fn lost(caller: &Caller, update: bool, args: &Value) -> String {
     let flag = |name: &str| args[name].as_bool() == Some(true);
     let (discard, fresh, no_unlock, reinstall) = (flag("discard"), flag("fresh"), flag("allow_no_unlock"), flag("reinstall"));
     let standing = grant::standing();
     let here = crate::mcp::system();
-    let mut text = if discard && !fresh && !no_unlock {
-        format!("Throw away what was changed by hand in the spare root of {here}:\n")
-    } else {
-        format!("Prepare the spare root of {here} in a way nobody can undo:\n")
-    };
+    let mut text = format!(
+        "Nothing was changed. The person does this themselves, in a terminal: `{}`.\nWhat it would do to the spare root of {here}, and nobody can undo:\n",
+        crate::ask::in_terminal(if update { "recab.update" } else { "recab.copy" }, args)
+    );
     let state = status(caller, &standing);
     let other = state.as_ref().map(|status| super::plain_word(&text_of(status, "other"), 20)).ok();
     if fresh {
@@ -543,9 +541,8 @@ fn lost(caller: &Caller, update: bool, args: &Value) -> Result<Question, Stop> {
             Err(why) => text.push_str(&format!("What is in the spare root is not known, because recab's state could not be read: {why}\nAll of it is lost.\n")),
         }
     }
-    text.push_str(&format!("Command: {}", crate::ask::in_terminal(if update { "recab.update" } else { "recab.copy" }, args)));
-    let (yes, no) = if discard && !fresh && !no_unlock { ("Discard the changes", "Do not discard them") } else { ("Go ahead", "Do not") };
-    super::question(text, yes, no)
+    text.push_str("After the person has run it, read `system`.");
+    text
 }
 
 // ----------------------------------------------------------------------- system

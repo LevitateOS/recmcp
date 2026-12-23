@@ -6,7 +6,7 @@
 //! standard input, gives one answer, a JSON line on standard output, and ends:
 //!
 //! ```text
-//! {"op":"recab.copy","args":{"discard":false},"by":"agent"}   {"ok":{"run":"r-1765843200-0a1b2c3d"}}
+//! {"op":"recab.copy","args":{},"by":"agent"}                  {"ok":{"run":"r-1765843200-0a1b2c3d"}}
 //! {"op":"recab.keep","args":{},"by":"agent"}                   {"ok":{"booted":"b", …}}
 //! {"stop":"r-1765843200-0a1b2c3d"}                            {"ok":{}}
 //!                                                             {"failure":{"kind":"needs-admin","text":"…"}}
@@ -64,12 +64,15 @@ use std::time::{Duration, Instant, SystemTime};
 /// `recab passphrase`, which takes the disks' secrets and shows a new recovery
 /// key (the owner decided that an agent never does it), and
 /// `recboot refresh`, which writes the EFI system partition and the firmware.
+/// Nor are the arguments in [`THEIRS`]: they lose what nobody can bring back or
+/// leave a computer that does not start, and the password in a terminal is the
+/// only yes the helper could trust.
 const TABLE: &[Row] = &[
     ("recab.status", PREPARE, None, &[]),
     ("recboot.status", PREPARE, CHANGE, &[]),
-    ("recab.copy", PREPARE, None, &["discard", "fresh"]),
-    ("recab.update", PREPARE, None, &["reinstall", "discard", "fresh", "allow_no_unlock"]),
-    ("release.apply", None, CHANGE, &["reinstall", "allow_no_unlock"]),
+    ("recab.copy", PREPARE, None, &[]),
+    ("recab.update", PREPARE, None, &["reinstall"]),
+    ("release.apply", None, CHANGE, &["reinstall"]),
     ("recab.boot-other", CHANGE, None, &["cancel"]),
     ("recab.keep", CHANGE, None, &[]),
     ("recab.settings-reset", CHANGE, None, &["path"]),
@@ -89,6 +92,9 @@ const TABLE: &[Row] = &[
     ("recipes.put", CHANGE, CHANGE, &["name", "text"]),
     ("system.restart", CHANGE, CHANGE, &[]),
 ];
+/// The arguments of operations of [`TABLE`] that only the person uses, with
+/// sudo in a terminal. No grant covers them.
+const THEIRS: &[&str] = &["discard", "fresh", "allow_no_unlock"];
 type Row = (
     &'static str,
     Option<Level>,
@@ -212,6 +218,13 @@ fn row(name: &str, args: &Value) -> Result<(&'static Op, Level), Failure> {
     };
     for key in given.keys() {
         if !arguments.contains(&key.as_str()) {
+            let known = op.arguments.iter().any(|argument| argument.name == key);
+            if known && THEIRS.contains(&key.as_str()) {
+                return Err(refused(format!(
+                    "Nothing was changed: no grant covers `{key}`. The person does this themselves, in a terminal: `{}`.",
+                    crate::ask::in_terminal(name, args)
+                )));
+            }
             return Err(bad_request(format!(
                 "`{name}` takes no argument `{}` here.",
                 shown(key)
@@ -444,6 +457,11 @@ fn covered(uid: u32, name: &str, args: &Value) -> Result<(&'static Op, Grant), F
         .inspect_err(|failure| {
             if failure.kind == FailureKind::NeedsAdmin {
                 refusal(uid, name, args);
+            } else if THEIRS.iter().any(|key| args.get(key).is_some()) {
+                note(
+                    uid,
+                    &format!("{} refused, with {args}: {}", shown(name), failure.text),
+                );
             }
         })
 }
@@ -534,7 +552,7 @@ fn carry_out(asked: Do, uid: u32) -> Result<Done, Failure> {
     let (_, grant) = covered(uid, &asked.op, &asked.args)?;
     let what = |how: &str| {
         format!(
-            "{} {how}, level {}, asked by {}, confirmed by {}, with {}",
+            "{} {how}, level {}, asked by {}, caller says confirmed by {}, with {}",
             op.name,
             grant.level,
             json!(asked.by).as_str().unwrap_or_default(),

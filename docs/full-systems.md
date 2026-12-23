@@ -175,7 +175,8 @@ and that `system` is the first call. The rest says:
 2. Change the spare root, not the running one. Nothing there is active until the
    computer starts into it.
 3. Copy first when the spare root is older than the running one. `prepare_root`
-   refuses to discard changes somebody made there by hand, unless told to.
+   refuses to discard changes somebody made there by hand; only the person can
+   discard them, with sudo in a terminal.
 4. `/etc` and `/home` are shared. Going back to the other root does not undo a
    setting or bring back a file.
 5. After a restart, read `system` again and compare.
@@ -197,10 +198,11 @@ that hangs very early still needs the power button.
 - **look**: as on AcornOCI. Each install, update or removal of the person's own
   software is a question.
 - **prepare**: no question for each change, because the grant was the yes and the
-  result can be thrown away. Three exceptions: discarding hand-made changes in
-  the spare root, making its file system anew (`fresh`) and accepting an
-  initramfs without the unlock step of an encrypted installation
-  (`allow_no_unlock`) ask, and are refused where nobody can be asked.
+  result can be thrown away. Three things no grant covers: discarding hand-made
+  changes in the spare root, making its file system anew (`fresh`) and accepting
+  an initramfs without the unlock step of an encrypted installation
+  (`allow_no_unlock`). The tools and root's helper refuse them and name the
+  command, and the person runs it with sudo in a terminal.
 - **change**: always a question, with the facts. Stopping SSH, closing its port or
   the connection in use says so in the question (recweb REQ-14).
 - **Nobody there**, as in a scheduled job: `prepare` works, on two roots. What needs a question is

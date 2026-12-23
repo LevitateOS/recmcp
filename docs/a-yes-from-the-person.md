@@ -1,11 +1,11 @@
 # A yes that root's helper can trust
 
-Design, 2026-12-24. Nothing is built; it waits for the owner. Found by reading the
-code, not by trying it on a system.
+Design, 2026-12-24. The owner chose A on 2026-12-24, and it is built. Found by
+reading the code, not by trying it on a system.
 
 ## What is wrong
 
-Four things are asked about even where a grant covers them, because they cannot
+Four things were asked about even where a grant covered them, because they cannot
 be undone:
 
 | Option | On | What is lost |
@@ -15,17 +15,17 @@ be undone:
 | `allow_no_unlock` | `recab.update` | An encrypted spare root does not start |
 | `allow_no_unlock` | `release.apply` (one root) | The encrypted computer does not start |
 
-**Only the server asks.** `need()` (`src/ask.rs`) shows the question. The helper
-(`src/helper.rs`) lists these options in `TABLE` as ordinary arguments, at the
-level `prepare` (`release.apply`: `change`), and `carry_out` runs them once the
-grant and its other checks hold. It never looks at whether anybody was asked. So
-a program of an account with that grant can send this, and nobody sees a question:
+**Only the server asked.** `need()` (`src/ask.rs`) showed the question. The helper
+(`src/helper.rs`) listed these options in `TABLE` as ordinary arguments, at the
+level `prepare` (`release.apply`: `change`), and `carry_out` ran them once the
+grant and its other checks held. It never looked at whether anybody was asked. So
+a program of an account with that grant could send this, and nobody saw a question:
 
     {"op":"recab.copy","args":{"discard":true},"by":"agent"}
 
-With `"confirmed_by":"person"` added, the log even says that the person confirmed
+With `"confirmed_by":"person"` added, the log even said that the person confirmed
 it. `docs/full-systems.md` says openly that a grant means "unasked". These four
-are the exceptions it makes, and they are exceptions in the chat only.
+were the exceptions it made, and they were exceptions in the chat only.
 
 ## Can the helper know?
 
@@ -77,7 +77,7 @@ if going to the terminal turns out to be a nuisance.
    add them to the list of what is not there on purpose.
 2. `src/ask.rs`, `src/tools/system.rs`: no question for them. The answer has the same
    facts as the question had, and the command.
-3. The log: `confirmed by person` becomes `caller says: person`.
+3. The log: `confirmed by person` becomes `caller says confirmed by person`.
 4. `README.md`, `docs/full-systems.md` and the skills say so.
 
 **`without_copy`, with A:** it stays out of recmcp, as now. When Recipe pauses, the
@@ -98,6 +98,5 @@ passes `--without-copy` to Recipe.
 
 ## For the owner
 
-1. A, or B on top of it?
-2. Should a copy that overwrites the previous system ask the person too? `AGENTS.md`
-   says that they choose the moment. Today the agent does.
+Should a copy that overwrites the previous system ask the person too? `AGENTS.md`
+says that they choose the moment. Today the agent does.

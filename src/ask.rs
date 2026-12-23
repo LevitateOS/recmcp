@@ -286,12 +286,7 @@ pub fn need(
         })
     };
 
-    // What somebody changed in the spare root by hand cannot be thrown away
-    // again, whatever the grant says. Nor can a file system that is made anew,
-    // or a start without the unlock step of an encrypted installation.
-    let set = |name: &str| binding.args.get(name).and_then(Value::as_bool) == Some(true);
-    let granted = prepares && !(set("discard") || set("fresh") || set("allow_no_unlock"));
-    if granted || unasked(&binding) {
+    if prepares || unasked(&binding) {
         return allowed(ConfirmedBy::Nobody, None);
     }
     let answers = host.answers();
@@ -319,23 +314,13 @@ pub fn need(
         return match caller.side {
             // The host need not have asked anybody before a page's call.
             Side::Page => Err(Failure::new(FailureKind::AskAgent, wish(&binding)).into()),
-            // A grant is not a yes to these: the running system, or a loss that
-            // nobody can undo. The host's own approval is not asked for, unless
-            // it says it is.
+            // A grant is not a yes to a change of the running system. The
+            // host's own approval is not asked for, unless it says it is.
             #[cfg(feature = "system")]
             Side::Agent if through_helper && !host_asks => Err(Failure::new(
                 FailureKind::Refused,
                 format!(
-                    "Nothing was changed. {} asks the person first, and this host cannot show them a question. The person can do it in a terminal: `{}`. Or they can start recmcp with `--host-asks`, so that the chat program asks them.",
-                    if prepares {
-                        match (set("discard"), set("fresh")) {
-                            (true, _) => "Throwing away what was changed by hand in the spare root",
-                            (_, true) => "Making the spare root's file system anew",
-                            _ => "Letting an encrypted system start without its unlock step",
-                        }
-                    } else {
-                        "Each change of the running system"
-                    },
+                    "Nothing was changed. Each change of the running system asks the person first, and this host cannot show them a question. The person can do it in a terminal: `{}`. Or they can start recmcp with `--host-asks`, so that the chat program asks them.",
                     in_terminal(op.name, &binding.args)
                 ),
             )

@@ -30,8 +30,9 @@ The one after it goes back to the old root by itself. `system` then lists `root_
 - Before the first lasting change of services (`enable`, `disable`) or of the firewall, the settings in `/etc` are saved by themselves. `sudo recab settings restore NAME` brings them back, all of `/etc` as it was; `sudo recab status` lists the names. The person runs it.
 - Before editing files in `/etc` by hand with `sudo`, run `sudo recab settings save`.
 - Software installed in the spare root may bring accounts and first-time files of its own into `/etc` and `/var`. They stay when the root is copied again.
-- `prepare_root(what="copy", discard=true)` throws away what somebody changed in the spare root by hand. The person is asked.
-- `prepare_root(what="copy", fresh=true)` makes the spare root's file system anew, when it is broken or not this installation's: everything on it is erased. The person is asked, whatever the grant.
-- `prepare_root(what="update", allow_no_unlock=true)` accepts a release initramfs without the unlock step. On an encrypted installation the spare root then does not start unless the person replaces its initramfs first, so use it only when the person says they will. The person is asked, whatever the grant.
+- No grant covers the next three. The call changes nothing and answers with what would be lost and the command. Give the person both; they run it with sudo in a terminal. Then read `system()`.
+- `prepare_root(what="copy", discard=true)`: throwing away what somebody changed in the spare root by hand.
+- `prepare_root(what="copy", fresh=true)`: making the spare root's file system anew, when it is broken or not this installation's. Everything on it is erased.
+- `prepare_root(what="update", allow_no_unlock=true)`: accepting a release initramfs without the unlock step. On an encrypted installation the spare root then does not start unless the person replaces its initramfs first.
 - `recab status` shows the roots from a shell; `recab compare` says how alike they are.
 - With one root there is no spare: `install` with `for` `everyone` changes the running system, after the person says yes.

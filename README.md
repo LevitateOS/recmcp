@@ -165,11 +165,12 @@ EmberOS carry recagent. The tool was tried against a stand-in; that is no run
 against recagent on an installed system.
 
 `sudo recmcp allow` lists what is given, and `sudo recmcp allow none` takes it
-back. Each change of the running system asks the person in the chat, and so does
-throwing away what was changed by hand in the spare root, making its file system
-anew (`fresh`) and letting an encrypted system's initramfs in without its unlock
-step (`allow_no_unlock`). Where nobody can be
-asked it is refused, and the answer names the command for a terminal.
+back. Each change of the running system asks the person in the chat. Where nobody
+can be asked it is refused, and the answer names the command for a terminal.
+No grant covers throwing away what was changed by hand in the spare root
+(`discard`), making its file system anew (`fresh`) or letting an encrypted
+system's initramfs in without its unlock step (`allow_no_unlock`): the answer
+says what would be lost, and the person runs the command with sudo in a terminal.
 
 The question is not the limit: every program of that account can use the grant
 without it. The limit is a helper that runs as root with a fixed list of
