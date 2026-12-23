@@ -16,7 +16,7 @@ recab keeps two roots, A and B. The running root is read-only. The other, the sp
    - a whole new release: see `update-the-system`.
 4. Start it once: `start_root(what="next")`, then `restart()`. The person is asked for both and told who is signed in.
 5. Check after the start: `system()` first lists what needs attention. `logs(time="boot", importance=3)` shows errors since the start. A root that starts well becomes the default by itself once startup finished with nothing new failing. `start_root(what="keep")` makes the running root the default at once.
-6. Go back: from the new root, `start_root(what="next")` and `restart()` start the other root, the old system. Before the restart, `start_root(what="cancel")` takes the choice back.
+6. Go back: from the new root, `start_root(what="next")` and `restart()` start the other root, the old system. That works until the next copy or update of the spare root. Before the restart, `start_root(what="cancel")` takes the choice back.
 
 ## When the start goes badly
 
@@ -24,6 +24,9 @@ The one after it goes back to the old root by itself. `system` then lists `root_
 
 ## Facts
 
+- After a change has started and become the default, the spare root holds the previous system: the way back. `prepare_root(what="copy")` and `prepare_root(what="update")` overwrite it, and the previous system is gone. When to do that is the person's choice: at once, after the new root has settled, or just before the next change.
+- `install`, `update` or `remove` with `for` `everyone` on a spare root that holds the previous system pauses and changes nothing (`other_root_behind`). `run_status` says what the spare root does not have. `prepare_root(what="copy")` first, then the same call. Going on without the copy is for the person, in a terminal: `sudo recipe --system install NAME --without-copy`.
+- Software for the person alone, `install` without `for` `everyone`, goes into their own store. It needs no spare root and no restart.
 - Both roots share `/etc` and `/home`. Going back undoes no setting and brings back no file. `undo_settings(path="/etc/chrony.conf")` sets one file back to what the system ships, at the next start. The changed file is moved aside, not deleted.
 - Before the first lasting change of services (`enable`, `disable`) or of the firewall, the settings in `/etc` are saved by themselves. `sudo recab settings restore NAME` brings them back, all of `/etc` as it was; `sudo recab status` lists the names. The person runs it.
 - Before editing files in `/etc` by hand with `sudo`, run `sudo recab settings save`.
