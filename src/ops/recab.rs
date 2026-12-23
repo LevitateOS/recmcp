@@ -128,8 +128,9 @@ pub static OPS: &[Op] = &[
     },
 ];
 
-/// The most ids of one root's `--take`.
-const MOST_CLASHES: usize = 64;
+/// The most ids of one root's `--take`. No real pair of roots has so many
+/// clashes. Only a browser session sends them: root's helper refuses both.
+const MOST_CLASHES: usize = 1000;
 /// The longest `days` recab takes.
 pub(crate) const MOST_DAYS: u64 = 365;
 
@@ -150,7 +151,7 @@ fn clash_ids(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failu
     });
     if !fine {
         return Err(bad_request(format!(
-            "`{}` takes as `{}` a list of at most {MOST_CLASHES} ids, each `package:NAME` or `file:/PATH`.",
+            "`{}` takes as `{}` a list of at most {MOST_CLASHES} ids, each `package:NAME` or `file:/PATH`. With more clashes than that, the person combines in a terminal: `sudo recab combine --dry-run` lists them, and `sudo recab combine` takes one `--take A ID` or `--take B ID` for each.",
             op.name, argument.name
         )));
     }
@@ -175,7 +176,7 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
     }
     let programs = &Programs::read(context);
     let prepared = match call.name() {
-        // recab's status is its own form: schema 12 (gui/recab/src/status.cpp).
+        // recab's status is its own form: schema 13 (gui/recab/src/status.cpp).
         "recab.status" => read(
             &programs.recab,
             words(&["status", "--json"]),
