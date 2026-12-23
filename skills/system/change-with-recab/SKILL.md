@@ -25,7 +25,6 @@ The one after it goes back to the old root by itself. `system` then lists `root_
 ## Facts
 
 - After a change has started and become the default, the spare root holds the previous system: the way back. `prepare_root(what="copy")` and `prepare_root(what="update")` overwrite it, and the previous system is gone. When to do that is the person's choice: at once, after the new root has settled, or just before the next change.
-- `install`, `update` or `remove` with `for` `everyone` on a spare root that holds the previous system pauses and changes nothing (`other_root_behind`). `run_status` says what the spare root does not have. `prepare_root(what="copy")` first, then the same call. Going on without the copy is for the person, in a terminal: `sudo recipe --system install NAME --without-copy`.
 - Software for the person alone, `install` without `for` `everyone`, goes into their own store. It needs no spare root and no restart.
 - Both roots share `/etc` and `/home`. Going back undoes no setting and brings back no file. `undo_settings(path="/etc/chrony.conf")` sets one file back to what the system ships, at the next start. The changed file is moved aside, not deleted.
 - Before the first lasting change of services (`enable`, `disable`) or of the firewall, the settings in `/etc` are saved by themselves. `sudo recab settings restore NAME` brings them back, all of `/etc` as it was; `sudo recab status` lists the names. The person runs it.
