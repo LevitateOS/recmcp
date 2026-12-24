@@ -155,7 +155,7 @@ fn main() -> anyhow::Result<()> {
             }
             #[cfg(feature = "system")]
             if account::euid() == 0 {
-                anyhow::bail!("recmcp does not serve an agent as root. Start it without sudo, as the account whose agent it is; `sudo recmcp allow {}` is how that agent may change the system.", grant::least());
+                anyhow::bail!("recmcp does not serve an agent as root. Start it without sudo, as the account whose agent it is; `sudo {} allow {}` is how that agent may change the system.", grant::typed(), grant::least());
             }
             #[cfg(feature = "system")]
             recmcp::remember_connection();

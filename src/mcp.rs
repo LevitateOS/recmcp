@@ -1215,7 +1215,7 @@ fn listed(tool: &Tool, host_asks: bool) -> Value {
     json!({
         "name": tool.name,
         "title": tool.title,
-        "description": tool.description,
+        "description": description(tool),
         "inputSchema": (tool.input)(),
         "outputSchema": answer_schema(tool),
         "annotations": {
@@ -1227,6 +1227,15 @@ fn listed(tool: &Tool, host_asks: bool) -> Value {
         },
         "_meta": meta,
     })
+}
+
+/// What a tool says of itself. On a full system its command for the person
+/// names this program, wherever it is.
+fn description(tool: &Tool) -> String {
+    #[cfg(feature = "system")]
+    return crate::grant::naming_this(tool.description);
+    #[cfg(not(feature = "system"))]
+    tool.description.to_string()
 }
 
 /// The one field of the answer after a no.

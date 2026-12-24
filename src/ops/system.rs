@@ -454,7 +454,10 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
                 )));
             }
             read(
-                Path::new(&tool("recmcp")),
+                // The running one: an older /usr/bin/recmcp may lack
+                // `put-recipe`. In root's helper it is the program of the sudo
+                // rule, which root alone can replace.
+                crate::program(),
                 words(&[
                     "put-recipe",
                     "--",

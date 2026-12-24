@@ -28,7 +28,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Everyone may read what is allowed: the server of the account's agent does.
@@ -71,12 +71,36 @@ impl fmt::Display for Level {
 
 impl Level {
     /// The one command of the person's that gives this level.
-    pub(crate) fn way_on(self) -> &'static str {
+    pub(crate) fn way_on(self) -> String {
         match self {
-            Level::Change => "The person can allow this account's agent to change this system, for 8 hours, in a terminal: `sudo recmcp allow change`.",
-            _ => "The person can allow this account's agent to prepare the spare root, for 8 hours, in a terminal: `sudo recmcp allow prepare`. With change in place of prepare, the agent may also start the spare root, undo settings, manage services and restart: then one command is enough.",
+            Level::Change => format!("The person can allow this account's agent to change this system, for 8 hours, in a terminal: `{}`.", allow_command("change")),
+            _ => format!("The person can allow this account's agent to prepare the spare root, for 8 hours, in a terminal: `{}`. With change in place of prepare, the agent may also start the spare root, undo settings, manage services and restart: then one command is enough.", allow_command("prepare")),
         }
     }
+}
+
+/// What a person types after `sudo` to start this program: `recmcp` where
+/// sudo, which looks in the system's folders only, would find this one by that
+/// name, else its whole path. The rule [`give`] writes names whichever ran.
+pub fn typed() -> String {
+    let program = crate::program();
+    match (
+        fs::canonicalize(ops::tool("recmcp")),
+        fs::canonicalize(program),
+    ) {
+        (Ok(found), Ok(this)) if found == this => "recmcp".to_string(),
+        _ => program.display().to_string(),
+    }
+}
+
+/// `recmcp allow WHAT` as the person types it.
+pub(crate) fn allow_command(what: &str) -> String {
+    format!("sudo {} allow {what}", typed())
+}
+
+/// A text that was written with `sudo recmcp`, naming this program.
+pub(crate) fn naming_this(text: &str) -> String {
+    text.replace("`sudo recmcp ", &format!("`sudo {} ", typed()))
 }
 
 /// `UID.json`. A field that is missing or that this program does not know
@@ -215,12 +239,22 @@ pub struct Standing {
     /// This account starts any program as root without a password, so nothing
     /// here holds it back.
     pub free_sudo: bool,
+    /// The person allowed another recmcp than this one, so the level is `look`.
+    #[serde(skip)]
+    pub other_program: bool,
 }
 
 /// What this process's account may do now.
 pub fn standing() -> Standing {
+    let mut other = false;
     let (level, until, why) = match find(euid()).valid(least()) {
-        Ok(grant) => (grant.level, grant.until, None),
+        Ok(grant) => match other_program(&grant) {
+            None => (grant.level, grant.until, None),
+            Some(why) => {
+                other = true;
+                (Level::Look, None, Some(why))
+            }
+        },
         Err(why) => (Level::Look, None, Some(why)),
     };
     Standing {
@@ -228,7 +262,76 @@ pub fn standing() -> Standing {
         until,
         why,
         free_sudo: free_sudo(),
+        other_program: other,
     }
+}
+
+/// Why sudo would not start the helper although there is this grant: its rule
+/// names another recmcp than the running one. None where it names this one, and
+/// where sudo does not say.
+pub(crate) fn other_program(grant: &Grant) -> Option<String> {
+    // Asked once per grant, as `recmcp allow` writes the rule with it: each
+    // time may be a line in sudo's log.
+    static ASKED: Mutex<Option<(u64, Vec<PathBuf>)>> = Mutex::new(None);
+    if free_sudo() {
+        return None;
+    }
+    let named = {
+        let mut asked = ASKED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &*asked {
+            Some((granted, named)) if *granted == grant.granted => named.clone(),
+            _ => {
+                let named = named_by_sudo();
+                *asked = Some((grant.granted, named.clone()));
+                named
+            }
+        }
+    };
+    let this = fs::canonicalize(crate::program()).ok()?;
+    let other = named.first()?;
+    if named
+        .iter()
+        .any(|path| fs::canonicalize(path).is_ok_and(|path| path == this))
+    {
+        return None;
+    }
+    Some(format!(
+        "The person allowed the agent of this account the level `{}` for `{}`, but this agent uses `{}`, and sudo does not start that one as root for it. To allow this one, in a terminal: `{}`.",
+        grant.level,
+        other.display(),
+        crate::program().display(),
+        allow_command(&grant.level.to_string())
+    ))
+}
+
+/// The programs that this account's sudo rules let it start as a root helper.
+/// The rules themselves only root can read, but `sudo -l` lists them, with no
+/// password for an account that has such a rule. (`sudo -l COMMAND` would not
+/// do: it also says yes to what takes a password.)
+fn named_by_sudo() -> Vec<PathBuf> {
+    let listed = Command::new(ops::tool("sudo"))
+        .args(["-k", "-n", "-l"])
+        .env("LC_ALL", "C")
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let Ok(listed) = listed else {
+        return Vec::new();
+    };
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    let words: Vec<&str> = listed
+        .split_whitespace()
+        .map(|word| word.trim_end_matches(','))
+        .collect();
+    words
+        .windows(2)
+        .filter(|pair| pair[1] == HELPER && pair[0].starts_with('/'))
+        .map(|pair| PathBuf::from(pair[0]))
+        .filter(|path| path.file_name().is_some_and(|name| name == "recmcp"))
+        .collect()
 }
 
 /// Whether sudo starts any program for this account without asking. `true` is
@@ -477,7 +580,10 @@ fn duration(text: &str) -> Result<u64, String> {
 pub fn allow(asked: Asked) -> anyhow::Result<()> {
     let Some(choice) = asked.level else {
         if asked.time.is_some() || asked.until_removed {
-            bail!("Say what to allow: `sudo recmcp allow {}`.", least());
+            bail!(
+                "Say what to allow: `{}`.",
+                allow_command(&least().to_string())
+            );
         }
         return list(asked.json);
     };
@@ -490,7 +596,7 @@ pub fn allow(asked: Asked) -> anyhow::Result<()> {
             Choice::Prepare => "prepare",
             Choice::Change => "change",
         };
-        bail!("This needs root. Run `sudo recmcp allow {word}`.");
+        bail!("This needs root. Run `{}`.", allow_command(word));
     }
     as_root()?;
     let (uid, name) = account_of(asked.account.as_deref())?;
@@ -600,7 +706,7 @@ fn give(grant: &Grant) -> anyhow::Result<()> {
     let wrong = |why: String| anyhow::anyhow!("Nothing was allowed: {why}.");
     let roots = roots().map_err(wrong)?;
     if roots == Roots::One && grant.level == Level::Prepare {
-        return Err(wrong("this installation has one root, so there is no spare one to prepare, and every change goes into the running system. `sudo recmcp allow change` is the level for that".to_string()));
+        return Err(wrong(naming_this("this installation has one root, so there is no spare one to prepare, and every change goes into the running system. `sudo recmcp allow change` is the level for that")));
     }
     systemd().map_err(wrong)?;
     root_alone(Path::new(GRANTS)).map_err(wrong)?;
@@ -821,10 +927,10 @@ fn list(as_json: bool) -> anyhow::Result<()> {
         return Ok(());
     }
     if found.is_empty() {
-        println!("{}", match least() {
+        println!("{}", naming_this(match least() {
             Level::Prepare => "No agent may change this system. `sudo recmcp allow prepare` lets the agent of your account fill the spare root, and `sudo recmcp allow change` change the running system too, each for 8 hours.",
             _ => "No agent may change this system. `sudo recmcp allow change` lets the agent of your account change it, for 8 hours.",
-        });
+        }));
     }
     for (uid, found) in found {
         match found {
@@ -898,7 +1004,10 @@ that runs as `NAME` can do all of this without a question, not only the agent."
         "Every program that runs as `NAME` can do the same, not only the agent."
     }
     .replace("NAME", name);
-    println!("{what}\n{same}\n\nTo take it back: sudo recmcp allow none --account {name}");
+    println!(
+        "{what}\n{same}\n\nTo take it back: sudo {} allow none --account {name}",
+        typed()
+    );
 }
 
 /// A time as a person here reads it.

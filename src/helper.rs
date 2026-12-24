@@ -331,8 +331,9 @@ fn who_asks(named: Option<u32>) -> Result<u32, Failure> {
     match uid {
         Some(uid) if read == 0 && [real, effective, saved] == [0; 3] => Ok(uid),
         _ => Err(refused(format!(
-            "This is the part of recmcp that runs as root for an agent. recmcp starts it itself, as `sudo -n {} {HELPER}`, for an account that has a grant: `sudo recmcp allow`.",
-            crate::program().display()
+            "This is the part of recmcp that runs as root for an agent. recmcp starts it itself, as `sudo -n {} {HELPER}`, for an account that has a grant: `sudo {} allow`.",
+            crate::program().display(),
+            grant::typed()
         ))),
     }
 }
@@ -1146,7 +1147,19 @@ pub fn put_recipe(name: &str, text: &str) -> anyhow::Result<()> {
 /// grant covers is said first: a new grant would not help.
 pub(crate) fn may(op: &Op, args: &Value) -> Result<Level, Failure> {
     let (_, needed) = row(op.name, args)?;
-    grant_of(euid(), needed).map(|_| needed)
+    reachable(&grant_of(euid(), needed)?)?;
+    Ok(needed)
+}
+
+/// That sudo starts this program for the grant there is.
+fn reachable(grant: &Grant) -> Result<(), Failure> {
+    match grant::other_program(grant) {
+        None => Ok(()),
+        Some(why) => Err(Failure::new(
+            FailureKind::NeedsAdmin,
+            format!("Nothing was changed. {why}"),
+        )),
+    }
 }
 
 /// Read with root's rights what this account may not read itself. Of the
@@ -1203,6 +1216,7 @@ fn ask(request: &Request) -> Result<Value, Failure> {
     // Without a grant sudo has no rule either, and would only write down that
     // somebody tried.
     let grant = grant_of(euid(), grant::least())?;
+    reachable(&grant)?;
     let program = crate::program().display().to_string();
     let command = [
         ops::tool("sudo"),
@@ -1239,9 +1253,9 @@ fn ask(request: &Request) -> Result<Value, Failure> {
         Err(_) if out.status.code() == Some(1) && out.stdout.is_empty() => Err(Failure {
             kind: FailureKind::NeedsAdmin,
             ..not(format!(
-                "Nothing was changed: sudo did not start the helper. It said: {}\nThe person can write its rule anew: `sudo recmcp allow {}`.",
+                "Nothing was changed: sudo did not start the helper. It said: {}\nThe person can write its rule anew: `{}`.",
                 ops::tail(&String::from_utf8_lossy(&out.stderr)).unwrap_or_else(|| "nothing".to_string()),
-                grant.level
+                grant::allow_command(&grant.level.to_string())
             ))
         }),
         Err(_) => Err(not("The helper ended without an answer. What was asked for may have started: look at the list of runs before you ask again.".to_string())),

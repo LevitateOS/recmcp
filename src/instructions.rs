@@ -55,6 +55,7 @@ pub(crate) fn text(here: &str) -> String {
     } else {
         ""
     };
+    let levels = grant::naming_this(levels);
     format!(
         "{first}\n{second}\n\
          What you may change depends on the level the person gave, for 8 hours unless they say otherwise. `system` says which one you have, and every refusal names the command for the next.\n\

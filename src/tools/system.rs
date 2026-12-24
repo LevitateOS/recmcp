@@ -716,10 +716,10 @@ fn standing_lines(standing: &Standing) -> Vec<String> {
         (_, Some(why)) => format!(
             "This agent (account {account}) may read the system, and change this account's own software after the person says yes. It may change nothing else. {why}{}",
             // With two roots the level named is the smaller of the two.
-            if grant::least() == Level::Prepare {
-                " To start that root, and for services, the firewall, settings and a restart: `sudo recmcp allow change`."
+            if grant::least() == Level::Prepare && !standing.other_program {
+                grant::naming_this(" To start that root, and for services, the firewall, settings and a restart: `sudo recmcp allow change`.")
             } else {
-                ""
+                String::new()
             }
         ),
         (_, None) => format!("This agent (account {account}) may read the system and change nothing else."),
@@ -989,7 +989,17 @@ fn release_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Fou
 /// Secure Boot is on and whether the system's key is enrolled. Where this
 /// account may not read the partition and has a grant, root's helper reads it.
 fn boot_status(caller: &Caller, standing: &Standing) -> Result<Value, String> {
-    match read(caller, "recboot.status", json!({})) {
+    // recboot up to 0.3.0 ends with 1, and not 13, when it may not read the
+    // partition.
+    let own = read(caller, "recboot.status", json!({})).map_err(|mut stop| {
+        if let Stop::Failed(failure) = &mut stop {
+            if failure.code == Some(1) && failure.text.ends_with("Permission denied (os error 13)") {
+                failure.kind = FailureKind::NeedsAdmin;
+            }
+        }
+        stop
+    });
+    match own {
         Ok(answer) => Ok(answer),
         Err(Stop::Failed(failure)) if failure.kind == FailureKind::NeedsAdmin && standing.level >= Level::Prepare => {
             helper::read("recboot.status").map_err(|failure| super::sentence(&failure.text, 300))
@@ -1251,9 +1261,9 @@ fn network_part(caller: &Caller, standing: &Standing, full: bool) -> Found {
             format!(
                 "Firewall: {why} {}",
                 if standing.level >= Level::Change {
-                    "Root's helper could not read them either."
+                    "Root's helper could not read them either.".to_string()
                 } else {
-                    "With the level `change` (`sudo recmcp allow change`) root's helper reads them for this account; so does an active session at this computer."
+                    grant::naming_this("With the level `change` (`sudo recmcp allow change`) root's helper reads them for this account; so does an active session at this computer.")
                 }
             )
         } else {
