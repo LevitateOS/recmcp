@@ -451,9 +451,11 @@ pub fn main(asked: Asked) -> anyhow::Result<()> {
             if fingerprint(&context) != before {
                 continue;
             }
-            // Only debounce-sleep when a watched directory changed within the
-            // last 2 seconds (burst package install); logins skip the 300 ms stall.
-            if !asked.list && !asked.remove && recently_modified(&dirs) {
+            // A burst of changes (2,000 files written to /usr/bin) starts this
+            // once and not once each: when a folder changed just now, wait a
+            // moment after the work, not before it, and go over the programs
+            // again when something came meanwhile. A login does not wait.
+            if !asked.list && !asked.remove && recently_modified(&before) {
                 std::thread::sleep(Duration::from_millis(300));
                 if fingerprint(&context) != before {
                     continue;
@@ -867,14 +869,17 @@ fn find_program_in(dirs: &[PathBuf], agent: Agent) -> Option<PathBuf> {
         })
 }
 
-fn recently_modified(dirs: &[PathBuf]) -> bool {
+/// Whether one of the folders of a [`fingerprint`] changed within the last two
+/// seconds (or says it changes later than now: the clock was set back).
+fn recently_modified(
+    folders: &[(PathBuf, Option<std::time::SystemTime>, Option<PathBuf>)],
+) -> bool {
     let now = std::time::SystemTime::now();
-    dirs.iter().any(|dir| {
-        std::fs::metadata(dir)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|mtime| now.duration_since(mtime).ok())
-            .is_some_and(|age| age < Duration::from_secs(2))
+    folders.iter().any(|(_, time, _)| {
+        time.is_some_and(|time| {
+            now.duration_since(time)
+                .map_or(true, |age| age < Duration::from_secs(2))
+        })
     })
 }
 
