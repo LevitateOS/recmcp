@@ -46,6 +46,13 @@ the comment above `TABLE` say why they stay with the person.
 - The sender of a log line is not verified there: any account can write a line
   that looks like a service's. recmcp takes no alert from the log for that
   reason.
+- A service whose start by hand failed is not marked by OpenRC, so there is no
+  `service_failed` for it: whoever started it gets the error.
+- With one root, `stopped-or-failed` does not say whether a service failed to
+  start or somebody stopped it.
+- The log has no word for an earlier start of the computer, and BusyBox cuts a
+  line at 255 bytes.
+- A second restart within a day of a fallback can tell `root_fell_back` again.
 - A service script somebody wrote by hand stays with the person:
   `doas rc-service NAME start`.
 - A root that fails before recab runs, in the initramfs, leaves no

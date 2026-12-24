@@ -1576,6 +1576,11 @@ pub(super) fn logs(arguments: &Value, caller: &Caller) -> Out {
     }
     let lines = answer["lines"].as_array().cloned().unwrap_or_default();
     let partial = answer["partial"].as_bool() == Some(true);
+    // What recmcp itself says of this log, outside the strangers' text.
+    let note = answer["note"].as_str();
+    if let Some(note) = note {
+        doc.line(super::sentence(note, 600));
+    }
     if lines.is_empty() {
         doc.line("No log line matches. Widen `time`, lower `importance` or leave `service` or `text` out.");
         return reply(doc, json!({"lines": 0, "partial": partial}));
@@ -1603,7 +1608,8 @@ pub(super) fn logs(arguments: &Value, caller: &Caller) -> Out {
         lines.len(),
         if lines.len() == 1 { "" } else { "s" },
         if shown < lines.len() { format!("; the newest {shown} are shown") } else { String::new() },
-        if partial { " This account sees less than root sees: some lines may be missing." } else { "" }
+        // With a note, `partial` is not about this account: the note says what.
+        if partial && note.is_none() { " This account sees less than root sees: some lines may be missing." } else { "" }
     ));
     doc.quoted("the logs of this system", &block, ROOM);
     if shown < lines.len() || lines.len() >= 200 {

@@ -349,15 +349,22 @@ An event holds names, numbers and times, and never a text from the log: whoever
 wants the reason asks `logs`. What held already when the stream was opened is
 not told, and a service that keeps failing is told once. The first three have a
 cursor, so a host that was away hears what it missed, as far back as the system
-keeps its log. On the systemd systems `service_failed` and `root_fell_back` need
-an account that may read that log (the group `systemd-journal` or `wheel`).
-`root_fell_back` is there only on a system with two roots, and `system`,
-`start_root`, `restart` and `prepare_root` read the same log for what became of
-the spare root. Where the log does not reach back that far, they say that it
-does not say. On AcornOS neither event is taken from the log: `service_failed`
-comes from OpenRC's state, at once for a failed start and within a minute for a
-crash, and `root_fell_back` from recab's file
-`/var/lib/recab/fell-back.json` ([docs/acornos.md](docs/acornos.md)). There is no `events/poll` and no webhook. With `--dev`,
+keeps its log. On the systemd systems `service_failed` needs an account that may
+read that log (the group `systemd-journal` or `wheel`). `root_fell_back` comes
+from recab's file `/var/lib/recab/fell-back.json`, on systemd also from the
+journal for an older recab, and is there only on a system with two roots.
+`system`, `start_root`, `restart` and `prepare_root` read the log for what became
+of the spare root. Where the log does not reach back that far, they say that it
+does not say.
+
+On AcornOS `service_failed` comes from OpenRC's state: at once for a service that
+did not start when the computer (or a runlevel) started, and within about a
+minute for one whose program is gone. A start by hand that fails is not marked by
+OpenRC and gives no alert: whoever started it gets the error. `failed_at` is when
+it was seen, and there is no cursor: after a broken connection the failures that
+hold now are told. A fallback counts as news for a day there, because no list of
+starts is kept, so a second restart on that day can tell it again
+([docs/acornos.md](docs/acornos.md)). There is no `events/poll` and no webhook. With `--dev`,
 `RECMCP_JOURNALCTL`, `RECMCP_SYSTEMCTL`, `RECMCP_RECUPDATE_STATE`
 and `RECMCP_RELEASE_FILE` name stand-ins.
 

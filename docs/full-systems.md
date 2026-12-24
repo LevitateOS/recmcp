@@ -56,7 +56,8 @@ logs, disks and the firewall.
   it detaches itself) and reads the grant there right before each operation. It knows the fixed list of operations,
   checks every argument itself, and takes no command lines.
 - Each grant, run, stop and refusal without a grant is a line in the system log,
-  and on AcornOS also in `/var/log/recmcp.log`.
+  and on AcornOS also in `/var/log/recmcp.log` (`root:wheel` 0640, renamed to
+  `recmcp.log.1` at 1 MB).
 - `prepare` installs only from the system's own recipe sources, because
   `recipe --system` reads no others. A recipe the agent wrote can be installed
   for the person, not for the system. Adding a system source stays with the
