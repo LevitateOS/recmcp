@@ -3,7 +3,8 @@
 //!
 //! recmcp is one program for all systems and finds this out when it runs.
 //! Every command in a text for a person is made here: [`as_admin`] for one that
-//! needs root, [`service_command`] for one about a service.
+//! needs root, [`service_command`] for one about a service. What recmcp starts
+//! its own root helper with is [`starter`].
 
 use crate::ops::tool;
 use std::path::Path;
@@ -43,14 +44,49 @@ impl Admin {
     }
 }
 
-/// Which of the two this system goes by: doas where OpenRC runs it and doas is
-/// there. Only one of them counts, whatever else somebody installed: the one
-/// that is not asked would let a variable of the other one through as it is.
+/// Which of the two this system goes by, and a person types: doas where OpenRC
+/// runs it and doas is there, else sudo.
 pub fn admin() -> Admin {
     if init() == Init::Openrc && Path::new(&tool("doas")).exists() {
         Admin::Doas
     } else {
         Admin::Sudo
+    }
+}
+
+/// Whether this process is in a mark of recagent's: the control group
+/// `/agent.slice/agent-UID-N.service` itself, not one below it. It only chooses
+/// which program is tried ([`starter`]), so it grants nothing. No check of the
+/// cgroup namespace goes with it: an ordinary account cannot read the
+/// namespaces of process 1.
+pub fn in_mark() -> bool {
+    let Ok(groups) = std::fs::read_to_string("/proc/self/cgroup") else {
+        return false;
+    };
+    let mut paths = groups
+        .split('\n')
+        .filter_map(|line| line.strip_prefix("0::"));
+    let (Some(path), None) = (paths.next(), paths.next()) else {
+        return false;
+    };
+    let number = |text: &str| {
+        !text.is_empty()
+            && text.bytes().all(|byte| byte.is_ascii_digit())
+            && (text == "0" || !text.starts_with('0'))
+    };
+    path.strip_prefix("/agent.slice/agent-")
+        .and_then(|unit| unit.strip_suffix(".service")?.split_once('-'))
+        .is_some_and(|(uid, n)| {
+            number(uid) && number(n) && uid.parse::<u32>().is_ok_and(|uid| uid != 0)
+        })
+}
+
+/// What starts the root helper: [`admin`], but sudo in a mark on a system with
+/// doas where sudo is there too, so that recagent notices it.
+pub fn starter() -> Admin {
+    match admin() {
+        Admin::Doas if in_mark() && Path::new(&tool("sudo")).exists() => Admin::Sudo,
+        admin => admin,
     }
 }
 

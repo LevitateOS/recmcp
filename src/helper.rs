@@ -2,8 +2,9 @@
 //! what holds it to its grant. Behind the feature `system`.
 //!
 //! `recmcp root-helper` ([`main`]) is started by `sudo -n`, or `doas -n` where
-//! OpenRC runs the system, for an account that has a grant ([`crate::grant`]). It takes one request, a JSON line on
-//! standard input, gives one answer, a JSON line on standard output, and ends:
+//! OpenRC runs the system (there `sudo -n` too, for an agent in a mark of
+//! recagent's: [`host::starter`]), for an account that has a grant
+//! ([`crate::grant`]). It takes one request, a JSON line on standard input, gives one answer, a JSON line on standard output, and ends:
 //!
 //! ```text
 //! {"op":"recab.copy","args":{},"by":"agent"}                  {"ok":{"run":"r-1765843200-0a1b2c3d"}}
@@ -414,15 +415,17 @@ fn at_most(seconds: u32) {
     }
 }
 
-/// The account that asks. Sudo says it in a variable that it sets itself,
-/// whatever the caller had in it, and doas in another one; to what they start
-/// for it, it is `named`.
+/// The account that asks. Sudo or doas says it in a variable
+/// ([`grant::who_used`]); to what they start for it, it is `named`.
 fn who_asks(named: Option<u32>) -> Result<u32, Failure> {
     let (mut real, mut effective, mut saved) = (1, 1, 1);
     let read = unsafe { libc::getresuid(&mut real, &mut effective, &mut saved) };
     let uid = named
         .or_else(|| match host::admin() {
-            Admin::Sudo => std::env::var("SUDO_UID").ok()?.parse().ok(),
+            Admin::Sudo => match grant::who_used()? {
+                grant::User::Number(uid) => Some(uid),
+                grant::User::Name(_) => None,
+            },
             Admin::Doas => grant::account_of(None).ok().map(|(uid, _)| uid),
         })
         .filter(|uid| *uid != 0);
@@ -1424,7 +1427,8 @@ fn ask(request: &Request) -> Result<Value, Failure> {
     // somebody tried.
     let grant = grant_of(euid(), grant::least())?;
     reachable(&grant)?;
-    let with = host::admin().name();
+    let starter = host::starter();
+    let with = starter.name();
     let program = crate::program().display().to_string();
     let command = [
         ops::tool(with),
@@ -1464,7 +1468,7 @@ fn ask(request: &Request) -> Result<Value, Failure> {
                 "Nothing was changed: {with} did not start the helper. It said: {}\nThe person can write its rule anew: `{}`.{}",
                 ops::tail(&String::from_utf8_lossy(&out.stderr)).unwrap_or_else(|| "nothing".to_string()),
                 grant::allow_command(&grant.level.to_string()),
-                if host::admin() == Admin::Doas {
+                if starter == Admin::Doas {
                     " If that changes nothing, a rule that comes after it asks for the password: in doas the last one that fits decides, and the files in /etc/doas.d come in the order of their names."
                 } else {
                     ""

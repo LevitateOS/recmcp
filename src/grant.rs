@@ -2,12 +2,12 @@
 //! one grant per account, given and taken back with `recmcp allow`. Behind the
 //! feature `system`.
 //!
-//! A grant is two files of root's. `/var/lib/recmcp/grants/UID.json` ([`Grant`])
+//! A grant is files of root's. `/var/lib/recmcp/grants/UID.json` ([`Grant`])
 //! says what is allowed and until when. A rule of sudo's, or of doas's where
 //! OpenRC runs the system, lets the account start `recmcp root-helper`, and
-//! nothing else; what that does is the helper's to
-//! decide ([`crate::helper`]), and it reads the grant each time. So a rule
-//! without its grant gives nothing.
+//! nothing else; where doas counts and sudo is there too, each has its rule.
+//! What the helper does is its own to decide ([`crate::helper`]), and it reads
+//! the grant each time. So a rule without its grant gives nothing.
 //!
 //! Both roots of a system share `/etc` and `/var`, and with them every grant.
 //! recab saves `/etc` and can bring it back; so the rule may return after it
@@ -168,16 +168,33 @@ fn grant_file(uid: u32) -> PathBuf {
 
 /// The folder of the rules, and what comes after the number in a rule's name.
 /// doas reads no file there without that ending, and sudo none with a dot.
-fn rules() -> (&'static str, &'static str) {
-    match host::admin() {
+fn rules(admin: Admin) -> (&'static str, &'static str) {
+    match admin {
         Admin::Sudo => ("/etc/sudoers.d", ""),
         Admin::Doas => ("/etc/doas.d", ".conf"),
     }
 }
 
-fn rule_file(uid: u32) -> PathBuf {
-    let (folder, ending) = rules();
+fn rule_file(admin: Admin, uid: u32) -> PathBuf {
+    let (folder, ending) = rules(admin);
     Path::new(folder).join(format!("recmcp-{uid}{ending}"))
+}
+
+/// The tools that count here, each with a rule for a grant: the one this system
+/// goes by, and beside doas also sudo where it is there.
+fn counting() -> Vec<Admin> {
+    match host::admin() {
+        Admin::Doas if Path::new(&ops::tool("sudo")).exists() => vec![Admin::Doas, Admin::Sudo],
+        admin => vec![admin],
+    }
+}
+
+/// Where a rule may be. Beside doas also sudo's, when sudo is gone since.
+fn kept() -> &'static [Admin] {
+    match host::admin() {
+        Admin::Sudo => &[Admin::Sudo],
+        Admin::Doas => &[Admin::Doas, Admin::Sudo],
+    }
 }
 
 /// The grant of an account, as it counts now.
@@ -294,7 +311,8 @@ pub(crate) fn other_program(grant: &Grant) -> Option<String> {
     // Asked once per grant, as `recmcp allow` writes the rule with it: each
     // time may be a line in the log.
     static ASKED: Mutex<Option<(u64, Option<String>)>> = Mutex::new(None);
-    if free_sudo() {
+    let starter = host::starter();
+    if free_with(starter) {
         return None;
     }
     let mut asked = ASKED
@@ -305,7 +323,7 @@ pub(crate) fn other_program(grant: &Grant) -> Option<String> {
             return why.clone();
         }
     }
-    let why = match host::admin() {
+    let why = match starter {
         Admin::Sudo => named_elsewhere(grant),
         Admin::Doas => doas_refuses(grant),
     };
@@ -405,19 +423,30 @@ fn named_by_sudo() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Whether sudo or doas starts any program for this account without asking. `true` is
-/// the program nobody writes a rule for, so a yes to it is a yes to all.
+/// Whether sudo or doas, whichever counts here, starts any program for this
+/// account without asking.
+fn free_sudo() -> bool {
+    counting().into_iter().any(free_with)
+}
+
+/// Whether this one does. `true` is the program nobody writes a rule for, so a
+/// yes to it is a yes to all.
 ///
 /// `-n` asks nobody and tries no password. `-k` before a command looks away
 /// from a password given a moment ago and leaves what sudo remembers as it is.
 /// What stays is the line in sudo's log, so it is asked once per process.
 /// doas has no such option. It remembers a password for one terminal and its
 /// session, so it is asked from a session without one.
-fn free_sudo() -> bool {
-    static FREE: OnceLock<bool> = OnceLock::new();
-    *FREE.get_or_init(|| {
-        let mut command = Command::new(ops::tool(host::admin().name()));
-        match host::admin() {
+fn free_with(admin: Admin) -> bool {
+    static SUDO: OnceLock<bool> = OnceLock::new();
+    static DOAS: OnceLock<bool> = OnceLock::new();
+    let free = match admin {
+        Admin::Sudo => &SUDO,
+        Admin::Doas => &DOAS,
+    };
+    *free.get_or_init(|| {
+        let mut command = Command::new(ops::tool(admin.name()));
+        match admin {
             Admin::Sudo => command.args(["-k", "-n"]),
             Admin::Doas => unsafe {
                 command.arg("-n").pre_exec(|| match libc::setsid() {
@@ -790,31 +819,48 @@ pub(crate) fn as_root() -> anyhow::Result<()> {
     close_from(3).context("could not close the files this program was given")
 }
 
+/// Who used sudo or doas, as it says it: sudo by number, doas by name.
+pub(crate) enum User {
+    Number(u32),
+    Name(String),
+}
+
+/// Each of them sets its own variable itself, whatever the caller had in it,
+/// but may let the other one's through as the caller set it. On a system with
+/// sudo only sudo's counts. On one with doas either may have started this
+/// program, so a single one is from the tool that ran, and two leave it open:
+/// then, as with none, or with a number that is none, there is no answer.
+pub(crate) fn who_used() -> Option<User> {
+    let number = |uid: OsString| uid.to_str()?.parse().ok().map(User::Number);
+    let sudo = std::env::var_os("SUDO_UID");
+    match host::admin() {
+        Admin::Sudo => number(sudo?),
+        Admin::Doas => match (sudo, std::env::var_os("DOAS_USER")) {
+            (Some(uid), None) => number(uid),
+            (None, Some(name)) => name.into_string().ok().map(User::Name),
+            _ => None,
+        },
+    }
+}
+
 /// The account a grant is for: the one that was named, else the one that used
-/// sudo or doas. Each of them sets its own variable itself, whatever the caller
-/// had in it, and lets the other one's through as it is: so only the one counts
-/// that this system goes by. doas says no number, only the name.
+/// sudo or doas ([`who_used`]).
 pub(crate) fn account_of(named: Option<&str>) -> anyhow::Result<(u32, String)> {
-    let doas = host::admin() == Admin::Doas;
     let with = host::admin().name();
     let whose = || {
         format!("Whose agent is it? Run this with {with} from that account, or name it with `--account NAME`.")
     };
     let user = match named {
-        None if doas => Some(std::env::var("DOAS_USER").ok().with_context(whose)?),
-        _ => named.map(str::to_string),
+        Some(name) => User::Name(name.to_string()),
+        None => who_used().with_context(whose)?,
     };
-    let (uid, name) = match user.as_deref() {
-        Some(name) => {
-            let account = account::named(name)?
+    let (uid, name) = match user {
+        User::Name(name) => {
+            let account = account::named(&name)?
                 .ok_or_else(|| anyhow::anyhow!("There is no account `{name}` here."))?;
-            (account.uid, name.to_string())
+            (account.uid, name)
         }
-        None => {
-            let uid: u32 = std::env::var("SUDO_UID")
-                .ok()
-                .and_then(|uid| uid.parse().ok())
-                .with_context(whose)?;
+        User::Number(uid) => {
             let info = user_info(uid).with_context(|| format!("{uid} is no account here."))?;
             (uid, info.name)
         }
@@ -879,73 +925,88 @@ fn give(grant: &Grant) -> anyhow::Result<()> {
                 path.display()
             ))
         })?;
-    // What reads the rules, and what says whether it understands one.
-    let doas = host::admin() == Admin::Doas;
-    let with = host::admin().name();
-    let reader = ops::tool(with);
-    let checker = if doas {
-        reader.clone()
-    } else {
-        ops::tool("visudo")
-    };
-    for needed in [&checker, &reader] {
-        if !Path::new(needed).exists() {
-            return Err(wrong(format!(
-                "{needed} is not here, and without it the rule for the helper could not be checked"
-            )));
+    // For each rule: what reads it, what says whether it understands it, and
+    // its folder. All are looked at before anything is written.
+    let mut checked = Vec::new();
+    for admin in counting() {
+        let doas = admin == Admin::Doas;
+        let reader = ops::tool(admin.name());
+        let checker = if doas {
+            reader.clone()
+        } else {
+            ops::tool("visudo")
+        };
+        for needed in [&checker, &reader] {
+            if !Path::new(needed).exists() {
+                return Err(wrong(format!(
+                    "{needed} is not here, and without it the rule for the helper could not be checked"
+                )));
+            }
         }
+        let (rules, _) = rules(admin);
+        let folder = root_alone(Path::new(rules)).map_err(wrong)?;
+        // That of doas is made where it is not there yet.
+        if !folder.is_dir() && (!doas || folder.exists()) {
+            return Err(wrong(format!("there is no {rules} for the rule")));
+        }
+        checked.push((admin, checker, folder));
     }
-    let (rules, _) = rules();
-    let folder = root_alone(Path::new(rules)).map_err(wrong)?;
-    if doas && !folder.exists() {
-        DirBuilder::new()
-            .mode(0o750)
-            .create(&folder)
-            .with_context(|| format!("could not make {rules}"))?;
-    }
-    if !folder.is_dir() {
-        return Err(wrong(format!("there is no {rules} for the rule")));
+    for (admin, _, folder) in &checked {
+        if *admin == Admin::Doas && !folder.exists() {
+            DirBuilder::new()
+                .mode(0o750)
+                .create(folder)
+                .with_context(|| format!("could not make {}", rules(*admin).0))?;
+        }
     }
 
     let Grant { uid, name, .. } = grant;
-    let rule = if doas {
-        // The last rule that fits decides. Without `keepenv` and `setenv` the
-        // account names no variable for this one, and doas has nothing to do
-        // with another command or another argument.
-        format!("permit nopass {name} as root cmd {path} args {HELPER}\n")
-    } else {
-        // NOSETENV: whatever the other rules say, the account names no variable
-        // for this one.
-        format!("{name} ALL=(root) NOPASSWD: NOSETENV: {path} {HELPER}\n")
+    let write_rule = |admin: Admin, checker: &str| {
+        let doas = admin == Admin::Doas;
+        let with = admin.name();
+        let rule = if doas {
+            // The last rule that fits decides. Without `keepenv` and `setenv`
+            // the account names no variable for this one, and doas has nothing
+            // to do with another command or another argument.
+            format!("permit nopass {name} as root cmd {path} args {HELPER}\n")
+        } else {
+            // NOSETENV: whatever the other rules say, the account names no
+            // variable for this one.
+            format!("{name} ALL=(root) NOPASSWD: NOSETENV: {path} {HELPER}\n")
+        };
+        let rule = format!(
+            "# Written by `recmcp allow`, and removed by `recmcp allow none`.\n\
+             # What the helper does for {name} is in {}.\n\
+             {rule}",
+            grant_file(*uid).display()
+        );
+        // One rule that doas does not understand, and it does nothing for
+        // anybody.
+        write_whole(&rule_file(admin, *uid), rule.as_bytes(), 0o440, |new| {
+            let checked = Command::new(checker)
+                .args(if doas { &["-C"][..] } else { &["-c", "-f"] })
+                .arg(new)
+                .env_clear()
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null())
+                .output()
+                .with_context(|| format!("{checker} could not check the {with} rule"))?;
+            if !checked.status.success() {
+                bail!(
+                    "{checker} does not accept the {with} rule: {}",
+                    String::from_utf8_lossy(&checked.stderr).trim()
+                );
+            }
+            Ok(())
+        })
     };
-    let rule = format!(
-        "# Written by `recmcp allow`, and removed by `recmcp allow none`.\n\
-         # What the helper does for {name} is in {}.\n\
-         {rule}",
-        grant_file(*uid).display()
-    );
-    // One rule that doas does not understand, and it does nothing for anybody.
-    let done = write_whole(&rule_file(*uid), rule.as_bytes(), 0o440, |new| {
-        let checked = Command::new(&checker)
-            .args(if doas { &["-C"][..] } else { &["-c", "-f"] })
-            .arg(new)
-            .env_clear()
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .with_context(|| format!("{checker} could not check the {with} rule"))?;
-        if !checked.status.success() {
-            bail!(
-                "{checker} does not accept the {with} rule: {}",
-                String::from_utf8_lossy(&checked.stderr).trim()
-            );
-        }
-        Ok(())
-    })
-    .and_then(|()| {
-        let text = serde_json::to_string_pretty(grant)? + "\n";
-        write_whole(&grant_file(*uid), text.as_bytes(), 0o644, |_| Ok(()))
-    });
+    let done = checked
+        .iter()
+        .try_for_each(|(admin, checker, _)| write_rule(*admin, checker))
+        .and_then(|()| {
+            let text = serde_json::to_string_pretty(grant)? + "\n";
+            write_whole(&grant_file(*uid), text.as_bytes(), 0o644, |_| Ok(()))
+        });
     if let Err(error) = done {
         // Neither the half of this one nor an older one that nobody asked for.
         let _ = remove(*uid, "taken back, because a new one could not be written");
@@ -1002,8 +1063,8 @@ fn sync_folder(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Take a grant back: the grant first, which ends it, then the rule, whatever
-/// came of the first. It counts at once; [`on_disk`] is for after a power cut.
+/// Take a grant back: the grant first, which ends it, then each rule, whatever
+/// came of the ones before. It counts at once; [`on_disk`] is for after a power cut.
 /// Whether there was anything.
 fn remove(uid: u32, why: &str) -> anyhow::Result<bool> {
     let gone = |path: &Path| match fs::remove_file(path) {
@@ -1011,42 +1072,59 @@ fn remove(uid: u32, why: &str) -> anyhow::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).with_context(|| format!("could not remove {}", path.display())),
     };
-    let (grant, rule) = (gone(&grant_file(uid)), gone(&rule_file(uid)));
+    let grant = gone(&grant_file(uid));
+    let rules: Vec<_> = kept()
+        .iter()
+        .map(|&admin| gone(&rule_file(admin, uid)))
+        .collect();
     let grant = grant?;
     if grant {
         note(uid, &format!("grant {why}"));
     }
-    Ok(rule? || grant)
+    rules
+        .into_iter()
+        .try_fold(grant, |any, rule| Ok(rule? || any))
 }
 
 /// Wait until what was removed is gone from the disk too, which can take a
 /// minute on a busy one.
 fn on_disk() -> anyhow::Result<()> {
-    for folder in [GRANTS, rules().0] {
+    let sync = |folder: &str| -> anyhow::Result<()> {
         match File::open(folder) {
             Ok(folder) => folder.sync_all()?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).with_context(|| format!("could not open {folder}")),
         }
-    }
-    Ok(())
+        Ok(())
+    };
+    // Each one is tried, whatever came of the others.
+    let synced: Vec<_> = std::iter::once(GRANTS)
+        .chain(kept().iter().map(|&admin| rules(admin).0))
+        .map(sync)
+        .collect();
+    synced.into_iter().collect()
 }
 
 /// The account numbers that have a grant or a rule. Only root sees the rules.
 fn numbers() -> BTreeSet<u32> {
-    let numbers = |folder: &str, number: fn(&str) -> Option<&str>| -> Vec<u32> {
-        fs::read_dir(folder)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| number(entry.file_name().to_str()?)?.parse().ok())
-            .collect()
-    };
-    let mut all = BTreeSet::from_iter(numbers(GRANTS, |name| name.strip_suffix(".json")));
-    let (folder, _) = rules();
-    all.extend(numbers(folder, |name| {
-        name.strip_prefix("recmcp-")?.strip_suffix(rules().1)
-    }));
+    let mut all: BTreeSet<u32> = fs::read_dir(GRANTS)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            name.to_str()?.strip_suffix(".json")?.parse().ok()
+        })
+        .collect();
+    for &admin in kept() {
+        let (folder, ending) = rules(admin);
+        let named = fs::read_dir(folder).into_iter().flatten().flatten();
+        all.extend(named.filter_map(|entry| {
+            let name = entry.file_name();
+            let number = name.to_str()?.strip_prefix("recmcp-")?;
+            number.strip_suffix(ending)?.parse::<u32>().ok()
+        }));
+    }
     all
 }
 

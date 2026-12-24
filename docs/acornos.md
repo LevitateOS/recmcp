@@ -19,9 +19,15 @@ treatment when they are handed out.
 - The grant file is the same as elsewhere. The rule is in
   `/etc/doas.d/recmcp-UID.conf`:
   `permit nopass NAME as root cmd /usr/bin/recmcp args root-helper`.
+  Where sudo is there too, `allow` also writes sudo's rule,
+  `/etc/sudoers.d/recmcp-UID`, and `allow none` takes back both.
+- recmcp starts the helper with `doas -n`. Only in a mark of recagent's (the
+  control group of an AI it runs) it uses `sudo -n`, if sudo is there, so that
+  recagent notices it.
 - This rule wins over the password rule in `/etc/doas.conf`. Other arguments, no
-  arguments and another account are refused. The caller cannot change
-  `DOAS_USER`, from which the helper learns who asks.
+  arguments and another account are refused.
+- The helper learns who asks from `DOAS_USER` or `SUDO_UID`. Each tool sets its
+  own, but may pass on the other one, so exactly one of them must be set.
 - One faulty file in `/etc/doas.d` stops doas for everybody. So the rule is
   checked with `doas -C` under a name doas does not read, and renamed after that.
 
