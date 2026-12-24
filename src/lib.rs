@@ -22,7 +22,7 @@
 //! | [`account`] | whose rights this process has |
 //! | `grant`, `helper` | with the feature `system`: what a person allowed the agent to change in the system, and the part that runs as root and holds it to that; `limits` is what it leaves to the person at every level |
 //! | `host` | with the feature `system`: systemd or OpenRC, sudo or doas, and the commands a person types for them |
-//! | `openrc`, `apart` | with the feature `system`: what OpenRC says of its services; how the helper gets free of its caller where systemd does not do it |
+//! | `openrc`, `syslog`, `apart` | with the feature `system`: what OpenRC says of its services; the log that BusyBox keeps there; how the helper gets free of its caller where systemd does not do it |
 //! | `messages`, `qr` | with the feature `system`: messages to the person away from the chat, and the code that sets them up on a phone |
 
 use std::path::{Path, PathBuf};
@@ -58,6 +58,8 @@ mod progress;
 mod qr;
 pub mod run;
 mod skills;
+#[cfg(feature = "system")]
+mod syslog;
 mod tasks;
 pub mod tools;
 pub mod web;

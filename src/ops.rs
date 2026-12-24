@@ -29,10 +29,12 @@
 use crate::wire::{By, EventSink, Failure, FailureKind, RunTask};
 use crate::Surface;
 use serde_json::{Map, Value};
-use std::os::fd::AsRawFd;
+use std::fs::File;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::FileExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 pub mod container;
@@ -613,6 +615,8 @@ enum Work {
     },
     /// The program's own answer, from commands and files.
     Own(Box<dyn Own>),
+    /// A change that is only waited for, and never cut off.
+    Lasting(Vec<String>),
 }
 
 /// An answer the program makes itself, where no one command gives it: the
@@ -691,6 +695,17 @@ impl Read {
         }
     }
 
+    /// A change of one command that goes on when the time is up, and whose own
+    /// programs are left alone when it ends: OpenRC's `rc-service` is itself what
+    /// stops a service, where `systemctl` only has it done. The answer is `{}`.
+    pub fn lasting(command: Vec<String>, limit: Duration) -> Read {
+        Read {
+            seconds: limit.as_secs(),
+            changes: false,
+            work: Work::Lasting(command),
+        }
+    }
+
     /// The answer. The helper calls this and nothing else: every command of
     /// the read starts here, in `/`, under `LC_ALL=C`, with no standard input,
     /// in a process group of its own, and the limit covers them all, so that
@@ -718,6 +733,32 @@ impl Read {
         self.run_it()
     }
 
+    /// The same for whoever has to know when a [`Read::lasting`] has really
+    /// ended: beside the answer, the command where it still goes on.
+    pub fn carry_out_and_keep(&self) -> (Result<Value, Failure>, Option<Going>) {
+        let Work::Lasting(command) = &self.work else {
+            return (self.run_it(), None);
+        };
+        let limit = Duration::from_secs(self.seconds.max(1));
+        let mut going = match Going::start(command) {
+            Ok(going) => going,
+            Err(failure) => return (Err(failure), None),
+        };
+        let until = Instant::now() + limit;
+        while Instant::now() < until {
+            if let Some(answer) = going.ended() {
+                return (answer, None);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let failure = failed(format!(
+            "`{}` has not ended after {} seconds. It was not cut off and goes on by itself. The list of services (`system` with `part` `services`) says how it stands.",
+            describe(command),
+            limit.as_secs()
+        ));
+        (Err(failure.with_command(command)), Some(going))
+    }
+
     /// The programs its commands start, for who has to look at them first; none
     /// where the answer is the program's own.
     pub fn programs(&self) -> Vec<&str> {
@@ -727,6 +768,7 @@ impl Read {
                 .filter_map(|command| command.first())
                 .map(String::as_str)
                 .collect(),
+            Work::Lasting(command) => command.first().map(String::as_str).into_iter().collect(),
             Work::Own(_) => Vec::new(),
         }
     }
@@ -755,6 +797,14 @@ impl Read {
                 answer(*reading, &out.argv, &out.stdout)
             }
             Work::Own(own) => own.compose(&ctx),
+            Work::Lasting(_) => {
+                let (answer, going) = self.carry_out_and_keep();
+                if let Some(mut going) = going {
+                    // Nobody else takes note of its end.
+                    std::thread::spawn(move || going.wait());
+                }
+                answer
+            }
         }
     }
 }
@@ -766,6 +816,11 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    /// Whether the time of the whole answer is over.
+    pub fn late(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
     /// Run one command; a command that ends with a failure is an `Err` with
     /// its own words.
     pub fn run(&self, argv: &[&str]) -> Result<Out, Failure> {
@@ -1092,6 +1147,120 @@ fn exec(argv: &[String], ctx: &Ctx) -> Result<Out, Trouble> {
         stdout: String::from_utf8_lossy(&output).into_owned(),
         stderr: String::from_utf8_lossy(&errors).into_owned(),
     })
+}
+
+/// A command of [`Read::lasting`] that has started.
+///
+/// What it says goes into memory and not into a pipe: a program that it leaves
+/// behind has the same output, and would end at the first word that nobody
+/// reads. The memory has a size of its own that nobody can go beyond.
+pub struct Going {
+    command: Vec<String>,
+    child: Child,
+    said: File,
+}
+
+impl Going {
+    fn start(command: &[String]) -> Result<Going, Failure> {
+        let not = |error: std::io::Error| {
+            failed(format!(
+                "`{}` could not be started: {error}",
+                describe(command)
+            ))
+            .with_command(command)
+        };
+        let (program, arguments) = command
+            .split_first()
+            .ok_or_else(|| failed("there is no command to run"))?;
+        let said = unsafe {
+            let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+            match libc::memfd_create(c"said".as_ptr(), flags) {
+                -1 => Err(std::io::Error::last_os_error()),
+                fd => Ok(File::from_raw_fd(fd)),
+            }
+        }
+        .map_err(not)?;
+        said.set_len(STDERR_CAP as u64).map_err(not)?;
+        let sealed = unsafe {
+            libc::fcntl(
+                said.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL,
+            )
+        };
+        if sealed != 0 {
+            return Err(not(std::io::Error::last_os_error()));
+        }
+        let child = Command::new(program)
+            .args(arguments)
+            .current_dir("/")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(said.try_clone().map_err(not)?)
+            .stderr(said.try_clone().map_err(not)?)
+            .process_group(0)
+            .spawn()
+            .map_err(not)?;
+        Ok(Going {
+            command: command.to_vec(),
+            child,
+            said,
+        })
+    }
+
+    /// The command, for showing.
+    pub fn command(&self) -> String {
+        describe(&self.command)
+    }
+
+    /// How it ended, once it has.
+    fn ended(&mut self) -> Option<Result<Value, Failure>> {
+        match self.child.try_wait() {
+            Ok(None) => None,
+            Ok(Some(status)) => Some(self.answer(status)),
+            Err(error) => Some(Err(self.lost(error))),
+        }
+    }
+
+    /// Wait for its end, however long that takes.
+    pub fn wait(&mut self) -> Result<Value, Failure> {
+        match self.child.wait() {
+            Ok(status) => self.answer(status),
+            Err(error) => Err(self.lost(error)),
+        }
+    }
+
+    fn lost(&self, error: std::io::Error) -> Failure {
+        failed(format!(
+            "`{}` could not be waited for: {error}",
+            self.command()
+        ))
+        .with_command(&self.command)
+    }
+
+    fn answer(&self, status: ExitStatus) -> Result<Value, Failure> {
+        let mut said = vec![0u8; STDERR_CAP];
+        let read = self.said.read_at(&mut said, 0).unwrap_or(0);
+        said.truncate(read);
+        // What was not written is zero.
+        said.truncate(
+            said.iter()
+                .rposition(|byte| *byte != 0)
+                .map_or(0, |at| at + 1),
+        );
+        let out = Out {
+            argv: self.command.clone(),
+            code: status.code().unwrap_or(-1),
+            signal: status.signal(),
+            stdout: String::new(),
+            stderr: String::from_utf8_lossy(&said).into_owned(),
+        };
+        if out.success() {
+            Ok(Value::Object(Map::new()))
+        } else {
+            Err(what_it_said(&out))
+        }
+    }
 }
 
 /// Standard output is read up to this much and no more: a command that writes

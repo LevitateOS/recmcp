@@ -31,7 +31,9 @@
 //! A change is a run, which goes on by itself, or a command that has ended when
 //! the answer comes ([`Prepared::Read`] that changes something). Both take the
 //! same way: the grant, the one lock, the checks, the grant again, the line in
-//! the log. What an operation may be asked for beyond its arguments, such as
+//! the log. One of OpenRC's own commands may go on after the answer
+//! ([`ops::Read::lasting`]): then this process stays until it has ended, and
+//! keeps the lock. What an operation may be asked for beyond its arguments, such as
 //! which services, is in [`limits`].
 //!
 //! [`read`], [`may`], `start`, `change` and `stop` are the other side: what the
@@ -89,7 +91,12 @@ const TABLE: &[Row] = &[
     ("recipe.update", PREPARE, CHANGE, &["place", "names"]),
     ("recipe.remove", PREPARE, CHANGE, &["place", "name"]),
     ("recipe.recover", PREPARE, CHANGE, &[]),
-    ("recipe.source-add", CHANGE, CHANGE, &["place", "address", "branch", "folder"]),
+    (
+        "recipe.source-add",
+        CHANGE,
+        CHANGE,
+        &["place", "address", "branch", "folder"],
+    ),
     ("recipe.source-remove", CHANGE, CHANGE, &["place", "name"]),
     ("recipe.refresh", CHANGE, CHANGE, &["place", "source"]),
     ("recipe.cleanup", PREPARE, CHANGE, &["place", "what"]),
@@ -270,18 +277,27 @@ pub fn main(account: Option<u32>) -> anyhow::Result<()> {
     let mut after = None;
     let line = match account {
         None => pass_on(),
-        Some(_) => apart().and_then(|()| answer(account)).map(|done| {
+        Some(_) => apart().and_then(|()| answer(account)).and_then(|done| {
             after = done.after;
-            Answer::Ok(done.value).line()
+            Ok(Answer::Ok(done.value?).line())
         }),
     }
     .unwrap_or_else(|failure| Answer::Failure(failure).line());
+    let tell = || {
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&line)?;
+        stdout.flush()
+    };
+    // Whoever asked may be gone: the lock is held all the same.
+    if let Some(After::Wait(wait)) = after {
+        unsafe { libc::alarm(0) };
+        let _ = tell();
+        wait.finish();
+        return Ok(());
+    }
     at_most(TALKING);
-    let mut stdout = io::stdout().lock();
-    stdout.write_all(&line)?;
-    stdout.flush()?;
-    drop(stdout);
-    if let Some(restart) = after {
+    tell()?;
+    if let Some(After::Restart(restart)) = after {
         at_most(ANSWERING);
         restart.go();
     }
@@ -300,13 +316,21 @@ fn apart() -> Result<(), Failure> {
 
 /// What came of a request: the answer, and what is done once it is out.
 struct Done {
-    value: Value,
-    after: Option<Restart>,
+    value: Result<Value, Failure>,
+    after: Option<After>,
+}
+
+enum After {
+    Restart(Restart),
+    Wait(Wait),
 }
 
 impl From<Value> for Done {
     fn from(value: Value) -> Self {
-        Done { value, after: None }
+        Done {
+            value: Ok(value),
+            after: None,
+        }
     }
 }
 
@@ -317,6 +341,38 @@ struct Restart {
     asked: Do,
     uid: u32,
     _locks: (File, (Option<File>, File)),
+}
+
+/// A command that goes on although its answer was due. Until it has ended
+/// nobody begins another change.
+struct Wait {
+    going: ops::Going,
+    uid: u32,
+    name: &'static str,
+    lock: File,
+}
+
+impl Wait {
+    /// Say in the file of the lock what holds it, for whoever finds it taken.
+    fn say(&mut self) {
+        let since = grant::moment(run::unix_secs());
+        let _ = write!(
+            self.lock,
+            "`{}`, not ended yet on {since}",
+            self.going.command()
+        );
+    }
+
+    fn finish(mut self) {
+        match self.going.wait() {
+            Ok(_) => note(
+                self.uid,
+                &format!("{} ended well: `{}`", self.name, self.going.command()),
+            ),
+            Err(failure) => went_wrong(self.uid, self.name, &failure),
+        }
+        let _ = self.lock.set_len(0);
+    }
 }
 
 impl Restart {
@@ -393,7 +449,11 @@ fn pass_on() -> Result<Vec<u8>, Failure> {
     let uid = who_asks(None)?;
     grant::can_work().map_err(|why| refused(format!("Nothing was changed: {why}.")))?;
     let mut request = hear()?;
-    at_most(if compares(&request) { WAITING_FOR_COMPARING } else { WAITING });
+    at_most(if compares(&request) {
+        WAITING_FOR_COMPARING
+    } else {
+        WAITING
+    });
     request.push(b'\n');
     if openrc {
         return pass_on_apart(uid, &request);
@@ -665,13 +725,13 @@ fn carry_out(asked: Do, uid: u32) -> Result<Done, Failure> {
                     limits::all_rests().inspect_err(|failure| went_wrong(uid, op.name, failure))?;
                 note(uid, &what("begins"));
                 return Ok(Done {
-                    value: json!({"restarts_in_secs": limits::BEFORE_RESTART.as_secs()}),
-                    after: Some(Restart {
+                    value: Ok(json!({"restarts_in_secs": limits::BEFORE_RESTART.as_secs()})),
+                    after: Some(After::Restart(Restart {
                         read,
                         uid,
                         asked,
                         _locks: (lock, others),
-                    }),
+                    })),
                 });
             }
             if changes_settings(op.name, &asked.args) && grant::roots() == Ok(Roots::Two) {
@@ -688,10 +748,29 @@ fn carry_out(asked: Do, uid: u32) -> Result<Done, Failure> {
             }
             // Before it begins: it may take this unit or the log along.
             note(uid, &what("begins"));
-            return read
-                .carry_out_unasked()
-                .map(Done::from)
-                .inspect_err(|failure| went_wrong(uid, op.name, failure));
+            let (value, going) = read.carry_out_and_keep();
+            let Some(going) = going else {
+                return value
+                    .map(Done::from)
+                    .inspect_err(|failure| went_wrong(uid, op.name, failure));
+            };
+            note(uid, &format!("{} goes on: `{}`", op.name, going.command()));
+            let mut wait = Wait {
+                going,
+                uid,
+                name: op.name,
+                lock,
+            };
+            wait.say();
+            return Ok(Done {
+                value: value.map_err(|mut failure| {
+                    failure.text.push_str(
+                        " Until it has ended, no other change of the system can begin here.",
+                    );
+                    failure
+                }),
+                after: Some(After::Wait(wait)),
+            });
         }
     };
     task.confirmed_by = asked.confirmed_by.clone();
@@ -762,13 +841,9 @@ fn save_settings(uid: u32, context: &Context) -> Result<bool, Failure> {
         "save".to_string(),
         "--json".to_string(),
     ];
-    let saved = ops::Read::one(
-        ops::Single::Json(ops::Schema::Version(1)),
-        command,
-        SAVING,
-    )
-    .carry_out_unasked()
-    .map_err(|failure| not(&failure.text))?;
+    let saved = ops::Read::one(ops::Single::Json(ops::Schema::Version(1)), command, SAVING)
+        .carry_out_unasked()
+        .map_err(|failure| not(&failure.text))?;
     // recab saves nothing where there is nothing to protect. Then the next
     // change asks again.
     if let Some(name) = saved["name"].as_str() {
@@ -807,9 +882,10 @@ fn fits(op: &Op, args: &Value, prepared: &Prepared, uid: u32) -> Result<File, Fa
     let roots = grant::roots().map_err(no)?;
     // Only what writes into a root needs the spare one to be there.
     if matches!(
-            op.name,
-            "recipe.install" | "recipe.update" | "recipe.remove" | "recipe.recover"
-        ) && roots == Roots::Two {
+        op.name,
+        "recipe.install" | "recipe.update" | "recipe.remove" | "recipe.recover"
+    ) && roots == Roots::Two
+    {
         spare_root()?;
     }
     match op.name {
@@ -821,10 +897,8 @@ fn fits(op: &Op, args: &Value, prepared: &Prepared, uid: u32) -> Result<File, Fa
         "recipe.source-add" => everyone_source(args).map_err(no)?,
         "recipe.update" => only_roots_recipes(roots, &texts(&args["names"]))?,
         // Recover may run the root's effects recipe, as an install does.
-        "recipe.install" | "recipe.remove" | "recab.update" | "recab.combine" | "recipe.recover"
-        | "release.apply" => {
-            only_roots_recipes(roots, &[])?
-        }
+        "recipe.install" | "recipe.remove" | "recab.update" | "recab.combine"
+        | "recipe.recover" | "release.apply" => only_roots_recipes(roots, &[])?,
         _ => limits::check(op.name, args, uid)?,
     }
     Ok(lock)
@@ -888,8 +962,12 @@ fn one_change() -> Result<File, Failure> {
         ))
     })?;
     if let Some(lock) = free {
+        // What a helper left there that did not come to its end.
+        let _ = lock.set_len(0);
         return Ok(lock);
     }
+    // Of a run that goes on there is the run itself to look at.
+    let held = fs::read_to_string(ONE_CHANGE).unwrap_or_default();
     let going = run::list()
         .into_iter()
         .find(|run| run.running && run.record.by_helper());
@@ -898,6 +976,7 @@ fn one_change() -> Result<File, Failure> {
             "Nothing was changed: one change of the system goes on at a time, and run {} ({}, for `{}`) has not ended. Follow it to its end and then ask again, or stop it.",
             run.record.id, run.record.title, run.record.user
         ),
+        None if !held.is_empty() => format!("Nothing was changed: one change of the system goes on at a time, and one has not ended: {held}. It goes on by itself, and the list of services (`system` with `part` `services`) says how it stands. Ask again when it has ended."),
         None => "Nothing was changed: one change of the system goes on at a time, and another one is just starting or ending. Ask again in a moment.".to_string(),
     }))
 }
@@ -965,7 +1044,10 @@ fn only_roots_recipes(roots: Roots, updated: &[&str]) -> Result<(), Failure> {
     let with = host::admin().name();
     for path in sources.values() {
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
-        let way = format!("The person can remove that source with `{}`, or do this themselves with {with}.", as_admin(&format!("recipe source remove {name}")));
+        let way = format!(
+            "The person can remove that source with `{}`, or do this themselves with {with}.",
+            as_admin(&format!("recipe source remove {name}"))
+        );
         let file = root_alone(path).map_err(|why| no(format!("{why}. {way}")))?;
         match source(&file)
             .map_err(|why| no(format!("the recipe source {} {why}. {way}", path.display())))?

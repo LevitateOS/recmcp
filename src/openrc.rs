@@ -13,7 +13,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-const STATE: &str = "/run/openrc";
+pub(crate) const STATE: &str = "/run/openrc";
 const RUNLEVELS: &str = "/etc/runlevels";
 /// Where OpenRC looks for `init.d`, `conf.d` and `rc.conf`, in this order
 /// (`RC_PATH` of a script). The first script of a name counts, and every
@@ -44,7 +44,7 @@ pub(crate) fn name_of(unit: &str) -> Option<&str> {
 }
 
 /// The names in a folder; none where it is not there.
-fn names_in(folder: &Path) -> BTreeSet<String> {
+pub(crate) fn names_in(folder: &Path) -> BTreeSet<String> {
     fs::read_dir(folder)
         .into_iter()
         .flatten()
@@ -149,6 +149,89 @@ pub(crate) fn description(name: &str) -> String {
     said.replace(char::is_control, " ")
 }
 
+/// Programs that run others: what they are called says nothing of a service.
+const ANYBODYS: &[&str] = &["sh", "bash", "ash", "env", "busybox", "perl", "openrc-run"];
+
+/// What the programs of a service are called, as far as its script and its
+/// settings say so in a way that can be read without running them.
+pub(crate) fn programs(name: &str) -> BTreeSet<String> {
+    let mut variables = BTreeMap::from([
+        ("RC_SVCNAME".to_string(), name.to_string()),
+        ("SVCNAME".to_string(), name.to_string()),
+    ]);
+    let mut named = Vec::new();
+    for file in settings(name).into_iter().chain(script(name)) {
+        let text = ops::read_regular(&file).unwrap_or_default();
+        for line in String::from_utf8_lossy(&text).lines().map(str::trim) {
+            if line.starts_with('#') {
+                continue;
+            }
+            let line = line.replace(['"', '\''], "");
+            if let Some((variable, value)) = line.split_once('=') {
+                if !variable.is_empty()
+                    && variable
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                {
+                    // The settings come first, and a script keeps to them.
+                    variables
+                        .entry(variable.to_string())
+                        .or_insert_with(|| value.to_string());
+                }
+            }
+            let words: Vec<&str> = line.split_whitespace().collect();
+            named.extend(
+                words
+                    .windows(2)
+                    .filter(|pair| matches!(pair[0], "--exec" | "-x" | "--startas" | "-a"))
+                    .map(|pair| pair[1].to_string()),
+            );
+        }
+    }
+    named.extend(variables.get("command").cloned());
+    named
+        .iter()
+        .filter_map(|word| spelled_out(word, &variables, 4))
+        .filter_map(|word| {
+            let program = word.split_whitespace().next()?.rsplit('/').next()?;
+            (!program.is_empty() && !ANYBODYS.contains(&program) && !program.starts_with("python"))
+                .then(|| program.to_string())
+        })
+        .collect()
+}
+
+/// A word of a script with its variables filled in; None where that takes more
+/// than their plain values. At most `deep` in one another.
+fn spelled_out(word: &str, variables: &BTreeMap<String, String>, deep: u8) -> Option<String> {
+    let Some((before, rest)) = word.split_once('$') else {
+        return (!word.contains('`')).then(|| word.to_string());
+    };
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let braced = rest.strip_prefix('{');
+    let from = braced.unwrap_or(rest);
+    let (variable, after) = from.split_at(from.find(|c| !part(c)).unwrap_or(from.len()));
+    let (usual, after) = match braced {
+        Some(_) => {
+            let (usual, after) = after.split_once('}')?;
+            (usual.strip_prefix(":-").or(usual.strip_prefix(":=")), after)
+        }
+        None => (None, after),
+    };
+    if variable.is_empty() {
+        return None;
+    }
+    let value = variables
+        .get(variable)
+        .filter(|_| deep > 0)
+        .and_then(|value| spelled_out(value, variables, deep - 1))
+        .filter(|value| !value.is_empty())
+        .or_else(|| spelled_out(usual?, variables, deep.checked_sub(1)?))?;
+    Some(format!(
+        "{before}{value}{}",
+        spelled_out(after, variables, deep)?
+    ))
+}
+
 /// The runlevels a service is in, also through one that another holds.
 pub(crate) fn runlevels(name: &str) -> BTreeSet<String> {
     names_in(Path::new(RUNLEVELS))
@@ -174,7 +257,7 @@ pub(crate) fn enabled(name: &str) -> &'static str {
     }
 }
 
-fn is(name: &str, state: &str) -> bool {
+pub(crate) fn is(name: &str, state: &str) -> bool {
     fs::symlink_metadata(Path::new(STATE).join(state).join(name)).is_ok()
 }
 
@@ -189,19 +272,59 @@ pub(crate) fn up(name: &str) -> bool {
 /// gone. With none it says nothing and ends with 1.
 pub(crate) const CRASHED: &str = "--crashed";
 
-/// The state of a service in the two words that systemd has for it. `crashed`
-/// are the names from `rc-status`.
+/// What recab found once the start of the computer had ended, on a system with
+/// two roots.
+const AT_START: &str = "/run/recab/started.json";
+
+/// What says that a service failed, beside its own state.
+#[derive(Default)]
+pub(crate) struct Failures {
+    /// The names from `rc-status`.
+    crashed: BTreeSet<String>,
+    /// The services that were not up when this start of the computer had ended.
+    /// None where nobody looked.
+    at_start: Option<BTreeSet<String>>,
+}
+
+impl Failures {
+    pub(crate) fn read(crashed: BTreeSet<String>) -> Failures {
+        #[derive(serde::Deserialize)]
+        struct Started {
+            boot_id: String,
+            verdict: String,
+            #[serde(default)]
+            failed: BTreeSet<String>,
+            #[serde(default)]
+            failed_unlisted: Option<String>,
+        }
+        let this = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+        let at_start = ops::read_regular(Path::new(AT_START))
+            .ok()
+            .and_then(|text| serde_json::from_slice::<Started>(&text).ok())
+            // While the computer starts, and where recab could not look, the
+            // list is empty and says nothing.
+            .filter(|found| {
+                found.boot_id.trim() == this.trim()
+                    && found.verdict != "starting"
+                    && found.failed_unlisted.is_none()
+            })
+            .map(|found| found.failed);
+        Failures { crashed, at_start }
+    }
+}
+
+/// The state of a service in the two words that systemd has for it.
 ///
 /// OpenRC forgets that a service did not start once the runlevel is reached.
-/// What stays is that it should be there and is not, and recab judges a start of
-/// the computer in the same way. So one that somebody stopped, and that starts
-/// with the computer, is `failed` too: nothing tells the two apart.
-pub(crate) fn state(name: &str, crashed: &BTreeSet<String>) -> (&'static str, &'static str) {
+/// Then recab's record of this start tells it, and without one nobody can: a
+/// service that starts with the computer and is not up was stopped or did not
+/// start, and that is what the second word says.
+pub(crate) fn state(name: &str, failures: &Failures) -> (&'static str, &'static str) {
     if is(name, "starting") {
         ("activating", "starting")
     } else if is(name, "stopping") {
         ("deactivating", "stopping")
-    } else if crashed.contains(name) {
+    } else if failures.crashed.contains(name) {
         ("failed", "crashed")
     } else if is(name, "started") {
         // One with a program that stays has a folder for it.
@@ -223,10 +346,14 @@ pub(crate) fn state(name: &str, crashed: &BTreeSet<String>) -> (&'static str, &'
                 "exited"
             },
         )
-    } else if is(name, "failed") || (reached() && missing(name)) {
+    } else if is(name, "failed") {
         ("failed", "start-failed")
     } else {
-        ("inactive", "dead")
+        match &failures.at_start {
+            Some(failed) if failed.contains(name) => ("failed", "start-failed"),
+            None if reached() && missing(name) => ("inactive", "stopped-or-failed"),
+            _ => ("inactive", "dead"),
+        }
     }
 }
 

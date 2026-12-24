@@ -435,18 +435,62 @@ pub(crate) fn lock(path: &str, patience: Duration) -> io::Result<Option<File>> {
 /// folders of runs keep the newest only, and this keeps all.
 pub(crate) fn note(uid: u32, what: &str) {
     let name = user_info(uid).map_or("nobody".to_string(), |info| info.name);
-    let line = format!(
-        "<{}>recmcp[{}]: {name} ({uid}): {what}",
-        libc::LOG_AUTHPRIV | libc::LOG_NOTICE,
-        std::process::id()
-    );
+    let line = format!("recmcp[{}]: {name} ({uid}): {what}", std::process::id());
     // What an agent sent stays one line.
-    let line = line.replace(char::is_control, " ");
+    let line = line.replace(
+        |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+        " ",
+    );
+    if let Err(error) = record(&line) {
+        // `eprintln` would end the program where nobody reads it.
+        let _ = writeln!(io::stderr(), "recmcp: {RECORD} was not written: {error:#}");
+    }
     // Not with the C library's `syslog`, which cuts a line off at 1 KiB.
+    let line = format!("<{}>{line}", libc::LOG_AUTHPRIV | libc::LOG_NOTICE);
     let _ = UnixDatagram::unbound().and_then(|log| {
         log.set_write_timeout(Some(Duration::from_secs(2)))?;
         log.send_to(line.as_bytes(), "/dev/log")
     });
+}
+
+/// The same lines in a file that root alone writes, where OpenRC runs the
+/// system: any account can write into the log there under any name, and that log
+/// cuts a line off at 255 bytes. Who may read the log may read this.
+const RECORD: &str = "/var/log/recmcp.log";
+/// Held while a full one gets its other name.
+const RECORDING: &str = "/run/recmcp-record.lock";
+/// Longer than this, it becomes `recmcp.log.1`, in place of the one before.
+const FULL: u64 = 1024 * 1024;
+
+fn record(line: &str) -> anyhow::Result<()> {
+    if euid() != 0 || host::init() != Init::Openrc {
+        return Ok(());
+    }
+    // In a folder where others could write, the name could lead anywhere.
+    let folder = root_alone(Path::new("/var/log")).map_err(anyhow::Error::msg)?;
+    let path = folder.join("recmcp.log");
+    // Without the lock the line is written all the same, and the size waits.
+    let one = lock(RECORDING, Duration::from_secs(1)).ok().flatten();
+    if one.is_some() && fs::symlink_metadata(&path).is_ok_and(|about| about.len() >= FULL) {
+        fs::rename(&path, folder.join("recmcp.log.1"))?;
+    }
+    let mut file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(&path)?;
+    anyhow::ensure!(file.metadata()?.is_file(), "it is no file");
+    let wheel = fs::read_to_string("/etc/group")?.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        (fields.next()? == "wheel").then(|| fields.nth(1)?.parse().ok())?
+    });
+    if let Some(wheel) = wheel {
+        std::os::unix::fs::fchown(&file, Some(0), Some(wheel))?;
+        file.set_permissions(Permissions::from_mode(0o640))?;
+    }
+    file.write_all(format!("{} {line}\n", with_zone(unix_secs())).as_bytes())?;
+    Ok(())
 }
 
 // ------------------------------------------------------------- `recmcp allow`
@@ -985,18 +1029,22 @@ that runs as `NAME` can do all of this without a question, not only the agent."
 
 /// A time as a person here reads it.
 pub(crate) fn moment(seconds: u64) -> String {
+    clock(seconds, c"%Y-%m-%d at %H:%M %Z")
+}
+
+/// `2026-12-24 02:42:23 +0100`.
+fn with_zone(seconds: u64) -> String {
+    clock(seconds, c"%Y-%m-%d %H:%M:%S %z")
+}
+
+fn clock(seconds: u64, form: &std::ffi::CStr) -> String {
     let mut text = [0u8; 64];
     let length = unsafe {
         let mut parts: libc::tm = std::mem::zeroed();
         if libc::localtime_r(&(seconds as _), &mut parts).is_null() {
             return format!("second {seconds}");
         }
-        libc::strftime(
-            text.as_mut_ptr().cast(),
-            text.len(),
-            c"%Y-%m-%d at %H:%M %Z".as_ptr(),
-            &parts,
-        )
+        libc::strftime(text.as_mut_ptr().cast(), text.len(), form.as_ptr(), &parts)
     };
     String::from_utf8_lossy(&text[..length]).into_owned()
 }

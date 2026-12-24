@@ -799,7 +799,7 @@ fn service_on_openrc(action: &str, unit: &str) -> Result<Service, Failure> {
     if let Some(ties) = ties {
         along_on_openrc(action, name, &ties, &recorded).map_err(no)?;
     }
-    let (active, _) = openrc::state(name, &BTreeSet::new());
+    let (active, _) = openrc::state(name, &openrc::Failures::default());
     Ok(Service {
         unit: name.to_string(),
         description: openrc::description(name),
@@ -865,12 +865,8 @@ fn renew_ties(recorded: &Digests) -> Result<(), String> {
     }
     let program = ops::tool("rc-update");
     root_alone(Path::new(&program))?;
-    let done = ops::Read::one(
-        ops::Single::Nothing,
-        vec![program, "-u".to_string()],
-        Duration::from_secs(20),
-    )
-    .carry_out_unasked();
+    let done = ops::Read::lasting(vec![program, "-u".to_string()], Duration::from_secs(20))
+        .carry_out_unasked();
     done.map(|_| ()).map_err(|failure| {
         format!(
             "that went wrong: {}",

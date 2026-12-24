@@ -6,13 +6,19 @@
 //! | --- | --- | --- |
 //! | `release_available` | the file the daily check writes | the release's serial |
 //! | `service_failed` | systemd's own entries in the system log | the time in the log |
-//! | `root_fell_back` | recab's entries in the system log | the time in the log |
+//! | the same on OpenRC | its state in `/run/openrc`, and `rc-status` | none |
+//! | `root_fell_back` | the file recab writes then, and with systemd also recab's entries in the system log, for an older recab | the time |
 //! | `disk_nearly_full` | the file systems | none |
 //!
 //! Each stream has a thread that sleeps until its source changes: the log and
-//! the file wake it. Only the disks have nothing that says they fill up, so
-//! they are looked at once a minute, with one system call for each. Without a
-//! stream there is no thread, no file open and no program running.
+//! the files wake it. Only the disks have nothing that says they fill up, so
+//! they are looked at once a minute, with one system call for each, and
+//! nothing on OpenRC says that a service's program is gone, so `rc-status` looks
+//! once a minute. Without a stream there is no thread, no file open and no
+//! program running.
+//!
+//! The log of an OpenRC system is no source of any event: anybody can write
+//! there under any name.
 //!
 //! The tool `system` says what is so now, and this says when it began. Both
 //! ask the same functions what a newer release, a failed service and a nearly
@@ -30,16 +36,21 @@
 
 use crate::account::{euid, user_info};
 use crate::grant::{self, Roots};
+use crate::host::{self, as_admin, Init};
 use crate::mcp::Wrong;
-use crate::ops::system::{failed_units, unit_name, Programs, FAILED_SERVICES, OPS};
+use crate::openrc;
+use crate::ops::system::{
+    crashed, failed_on_openrc, failed_units, unit_name, Programs, FAILED_SERVICES, OPS,
+};
 use crate::ops::{self, Context, Ctx, Read};
 use crate::run::{unix_secs, utc};
+use crate::syslog::started_at;
 use crate::tools;
 use crate::wire::{By, Failure};
 use crate::Surface;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -155,8 +166,8 @@ const FELL_BACK: &str = "root_fell_back";
 const SERVICE: &str = "service_failed";
 const DISK: &str = "disk_nearly_full";
 
-/// `events/list`: what this computer can tell. Without systemd there is no log
-/// to follow, and a system with one root has none to go back to.
+/// `events/list`: what this computer can tell. Without systemd and OpenRC nothing
+/// says that a service failed, and a system with one root has none to go back to.
 ///
 /// The schemas are kept plain: OpenCode drops an event without a word to the
 /// agent when a schema has a `pattern` it cannot check.
@@ -175,11 +186,16 @@ pub(crate) fn list(context: &Context) -> Value {
             "checked_at": { "type": "string", "description": "When the check was made." },
         }), &["version", "serial", "installed_serial"]),
     })];
-    if has_log(context) {
+    let openrc = host::init() == Init::Openrc;
+    if openrc || has_log(context) {
         events.push(json!({
             "name": SERVICE,
             "title": "A service failed",
-            "description": "A service of the system ended in failure and systemd does not start it again by itself. `logs` with `service` says why. A service that keeps failing is told once, and again only after it ran for a minute or ended well.",
+            "description": if openrc {
+                "A service of the system did not start with the computer, or its program is gone though nobody stopped it. `logs` with `service` may say why. A failure is told once, and again only after the service was up in between."
+            } else {
+                "A service of the system ended in failure and systemd does not start it again by itself. `logs` with `service` says why. A service that keeps failing is told once, and again only after it ran for a minute or ended well."
+            },
             "delivery": ["push"],
             "inputSchema": {
                 "type": "object",
@@ -190,8 +206,16 @@ pub(crate) fn list(context: &Context) -> Value {
             },
             "payloadSchema": payload(json!({
                 "service": { "type": "string", "description": "The service, as `logs` and `system` name it." },
-                "result": { "type": "string", "description": "How it ended, in systemd's word: `exit-code`, `signal`, `timeout`, `oom-kill` and others." },
-                "failed_at": { "type": "string" },
+                "result": { "type": "string", "description": if openrc {
+                    "`start-failed`: it did not start. `crashed`: its program is gone though nobody stopped it."
+                } else {
+                    "How it ended, in systemd's word: `exit-code`, `signal`, `timeout`, `oom-kill` and others."
+                } },
+                "failed_at": if openrc {
+                    json!({ "type": "string", "description": "When it was seen. A program that is gone is seen within about a minute." })
+                } else {
+                    json!({ "type": "string" })
+                },
             }), &["service", "result", "failed_at"]),
         }));
         if grant::roots() == Ok(Roots::Two) {
@@ -301,7 +325,11 @@ impl Asked {
                 .filter(|named| unit_name(named))
                 .ok_or_else(|| bad("`service` must be the name of a service, such as `sshd`."))?;
             // As systemctl reads a name without its kind.
-            service = Some(if named.ends_with(".service") {
+            service = Some(if host::init() == Init::Openrc {
+                openrc::name_of(named)
+                    .ok_or_else(|| bad("`service` must be the name of a service, such as `sshd`."))?
+                    .to_string()
+            } else if named.ends_with(".service") {
                 named.to_string()
             } else {
                 format!("{named}.service")
@@ -370,7 +398,10 @@ trait Source {
 fn source(asked: &Asked) -> Result<(Box<dyn Source>, bool), Wrong> {
     Ok(match &asked.what {
         What::Release => boxed(Releases::new(asked)?),
-        What::FellBack => boxed(Log::new(asked, Reading::Recab)?),
+        What::FellBack => boxed(Fallen::new(asked)?),
+        What::Service(service) if host::init() == Init::Openrc => {
+            boxed((Openrc::new(service.clone())?, asked.cursor.is_some()))
+        }
         What::Service(service) => boxed(Log::new(
             asked,
             Reading::Services(Services::new(&asked.context, service.clone())),
@@ -515,8 +546,8 @@ pub fn print(surface: &Surface, dev: bool) -> anyhow::Result<()> {
             fault: false,
         });
     }
-    if !has_log(&context) {
-        eprintln!("recmcp: there is no systemd log here, so `{SERVICE}` and `{FELL_BACK}` are not watched.");
+    if host::init() != Init::Openrc && !has_log(&context) {
+        eprintln!("recmcp: there is neither systemd's log nor OpenRC here, so `{SERVICE}` and `{FELL_BACK}` are not watched.");
     }
 
     // What was told as held is not told again when the source reads it.
@@ -671,7 +702,7 @@ impl Log {
             let account = user_info(euid()).map_or_else(|| "NAME".to_string(), |info| info.name);
             return Err(Wrong {
                 code: FORBIDDEN,
-                text: format!("This account may not read the system's log, where this event comes from. The person can allow it with `sudo usermod -aG systemd-journal {account}`; it holds from the next sign-in."),
+                text: format!("This account may not read the system's log, where this event comes from. The person can allow it with `{}`; it holds from the next sign-in.", as_admin(&format!("usermod -aG systemd-journal {account}"))),
                 data: Some(json!({ "reason": "the system's log is not readable" })),
             });
         }
@@ -848,12 +879,9 @@ impl Log {
             self.from = self.from.max(entry.at + 1);
             match &mut self.reading {
                 Reading::Services(services) => services.hear(entry),
-                Reading::Recab => events.extend(went_back(&entry).map(|data| Event {
-                    id: entry.id.clone(),
-                    at: entry.at / 1_000_000,
-                    data,
-                    cursor: Some((entry.at + 1).to_string()),
-                })),
+                Reading::Recab => events.extend(
+                    went_back(&entry).map(|data| fallen(&entry.boot, entry.at / 1_000_000, data)),
+                ),
             }
         }
         if let Reading::Services(services) = &mut self.reading {
@@ -942,7 +970,8 @@ impl Source for Log {
     fn holding(&mut self) -> Result<Vec<Event>, String> {
         match &mut self.reading {
             Reading::Services(services) => services.failed(self.from),
-            Reading::Recab => Ok(still_back(&self.program).into_iter().collect()),
+            // `Fallen` asks for it.
+            Reading::Recab => Ok(Vec::new()),
         }
     }
 }
@@ -1333,10 +1362,14 @@ pub(crate) enum Tried {
     Unknown,
 }
 
-/// The newest recab fallback in the system log, with the same facts as
-/// `root_fell_back`. `system` uses it when the account may read the journal
-/// but cannot read the private ESP's `loader.conf` through `recab status`.
+/// The newest recab fallback, with the same facts as `root_fell_back`: from
+/// recab's file while it still holds, or without one from the system log.
+/// `system` uses it when the account cannot read the private ESP's
+/// `loader.conf` through `recab status`.
 pub(crate) fn fell_back(context: &Context) -> Option<Value> {
+    if let Some(recorded) = Recorded::read() {
+        return recorded.holds(context).then_some(recorded.data);
+    }
     let program = journalctl(context);
     if !program.exists() {
         return None;
@@ -1367,38 +1400,246 @@ fn newest_fallback(program: &Path) -> Option<(Entry, Value)> {
 /// or in the start before it, which is the one that restarted into this root.
 fn still_back(program: &Path) -> Option<Event> {
     let (entry, data) = newest_fallback(program)?;
-    let before = || {
-        let said = ask(&[
-            &program.display().to_string(),
-            "--quiet",
-            "--no-pager",
-            "--output=json",
-            "--output-fields=MESSAGE_ID",
-            "--boot=-1",
-            "--lines=1",
-            "_PID=1",
-        ])
-        .ok()?;
-        said.lines()
-            .find_map(|line| Entry::read(line.as_bytes()))
-            .map(|entry| entry.boot)
-    };
-    if entry.boot != this_boot() && before().as_ref() != Some(&entry.boot) {
+    if entry.boot != this_boot() && boot_before(program).as_ref() != Some(&entry.boot) {
         return None;
     }
-    Some(Event {
-        id: entry.id,
-        at: entry.at / 1_000_000,
+    Some(fallen(&entry.boot, entry.at / 1_000_000, data))
+}
+
+/// The start of the computer before this one, as the journal names it.
+fn boot_before(program: &Path) -> Option<String> {
+    let said = ask(&[
+        &program.display().to_string(),
+        "--quiet",
+        "--no-pager",
+        "--output=json",
+        "--output-fields=MESSAGE_ID",
+        "--boot=-1",
+        "--lines=1",
+        "_PID=1",
+    ])
+    .ok()?;
+    said.lines()
+        .find_map(|line| Entry::read(line.as_bytes()))
+        .map(|entry| entry.boot)
+}
+
+/// Where recab says that a root did not start well: the last one that did not.
+/// Without one nothing of the kind happened, or an older recab said it in the
+/// log only.
+const FALLEN: &str = "/var/lib/recab/fell-back.json";
+/// How long after a fallback the computer has to have started for it to be news
+/// yet, where no journal says which start came before this one.
+const A_DAY: u64 = 24 * 60 * 60;
+/// recab says it in the log and writes its file in the same moment, and a start
+/// of the computer has only one such moment. So the place to go on from after
+/// it is so many seconds later, behind both.
+const BOTH_SAID: u64 = 30;
+
+/// What that file says.
+struct Recorded {
+    boot: String,
+    at: u64,
+    data: Value,
+}
+
+impl Recorded {
+    fn read() -> Option<Recorded> {
+        let text = ops::read_regular(Path::new(FALLEN)).ok()?;
+        let said: Value = serde_json::from_slice(&text).ok()?;
+        let one_of = |key: &str, known: [&'static str; 2]| {
+            let word = said[key].as_str()?;
+            known.into_iter().find(|each| *each == word)
+        };
+        if said["schema_version"] != 1 {
+            return None;
+        }
+        let at = said["found_at"].as_str().and_then(tools::rfc3339)?;
+        let mut data = json!({
+            "root": one_of("root", ["A", "B"])?,
+            "how": one_of("how", ["next_start", "restarted"])?,
+            "found_at": utc(at),
+        });
+        if let Some(back_to) = one_of("back_to", ["A", "B"]) {
+            data["back_to"] = json!(back_to);
+        }
+        Some(Recorded {
+            boot: said["boot_id"].as_str()?.replace('-', ""),
+            at,
+            data,
+        })
+    }
+
+    /// Whether it was found since this start of the computer or in the start
+    /// before it. OpenRC keeps no list of the starts: there this start has to
+    /// have come within [`A_DAY`].
+    fn holds(&self, context: &Context) -> bool {
+        if self.boot == this_boot() {
+            return true;
+        }
+        let journal = journalctl(context);
+        if journal.exists() {
+            if let Some(before) = boot_before(&journal) {
+                return before == self.boot;
+            }
+        }
+        started_at().is_some_and(|at| at.saturating_sub(self.at) < A_DAY)
+    }
+
+    fn event(self) -> Event {
+        fallen(&self.boot, self.at, self.data)
+    }
+}
+
+/// The event of one fallback, the same whichever source tells it.
+fn fallen(boot: &str, at: u64, data: Value) -> Event {
+    Event {
+        id: short_hash(&format!("{FELL_BACK} {boot}")),
+        at,
         data,
-        cursor: None,
-    })
+        cursor: Some(((at + BOTH_SAID) * 1_000_000).to_string()),
+    }
+}
+
+/// The source of `root_fell_back`: recab's file, watched by the kernel, and
+/// where systemd keeps a log also that, for a recab that writes no file. What
+/// both say is told once.
+struct Fallen {
+    context: Context,
+    watch: OwnedFd,
+    /// Ready when the file or the log has news.
+    either: OwnedFd,
+    log: Option<Log>,
+    /// What was found before this moment is not told, in microseconds.
+    from: u64,
+    told: HashSet<String>,
+    due: Option<Instant>,
+}
+
+impl Fallen {
+    fn new(asked: &Asked) -> Result<(Fallen, bool), Wrong> {
+        let now = micros_now();
+        let (log, from, truncated) = if has_log(&asked.context) {
+            let (log, truncated) = Log::new(asked, Reading::Recab)?;
+            let from = log.from;
+            (Some(log), from, truncated)
+        } else {
+            let place = asked
+                .cursor
+                .as_ref()
+                .map(|cursor| cursor.parse::<u64>().ok());
+            let floor = asked
+                .max_age
+                .and_then(|age| u64::try_from(age.as_micros()).ok())
+                .map_or(0, |age| now.saturating_sub(age));
+            let from = place
+                .flatten()
+                .map_or(now, |place| place.min(now).max(floor));
+            (None, from, matches!(place, Some(None)))
+        };
+        let watch = notices()?;
+        let either = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if either < 0 {
+            return Err(Wrong::new(INTERNAL, "The stream could not start."));
+        }
+        let fallen = Fallen {
+            context: asked.context.clone(),
+            watch,
+            either: unsafe { OwnedFd::from_raw_fd(either) },
+            log,
+            from,
+            told: HashSet::new(),
+            due: Some(Instant::now()),
+        };
+        fallen.wake_by(fallen.watch.as_raw_fd());
+        Ok((fallen, truncated))
+    }
+
+    /// The kernel forgets one that was closed by itself, and one that is there
+    /// already stays.
+    fn wake_by(&self, fd: RawFd) {
+        let mut wants = libc::epoll_event {
+            events: libc::EPOLLIN as u32,
+            u64: 0,
+        };
+        unsafe { libc::epoll_ctl(self.either.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut wants) };
+    }
+}
+
+impl Source for Fallen {
+    fn wakes(&self) -> Option<RawFd> {
+        Some(self.either.as_raw_fd())
+    }
+
+    fn due(&self) -> Option<Instant> {
+        let log = self.log.as_ref().and_then(Source::due);
+        [self.due, log].into_iter().flatten().min()
+    }
+
+    fn look(&mut self) -> Result<Vec<Event>, String> {
+        self.due = None;
+        noticed(&self.watch);
+        if let Some(folder) = Path::new(FALLEN).parent() {
+            watch_folder(&self.watch, folder);
+        }
+        let from = self.from;
+        let mut found: Vec<Event> = Recorded::read()
+            .filter(|recorded| (recorded.at + 1) * 1_000_000 > from)
+            .map(Recorded::event)
+            .into_iter()
+            .collect();
+        let mut fault = None;
+        if let Some(log) = &mut self.log {
+            match log.look() {
+                Ok(events) => found.extend(events),
+                Err(why) => fault = Some(why),
+            }
+            if let Some(fd) = self.log.as_ref().and_then(Source::wakes) {
+                self.wake_by(fd);
+            }
+        }
+        found.retain(|event| self.told.insert(event.id.clone()));
+        found.sort_by_key(|event| event.at);
+        if let Some(last) = found.last() {
+            self.from = self.from.max((last.at + BOTH_SAID) * 1_000_000);
+        }
+        match fault {
+            Some(why) if found.is_empty() => Err(why),
+            _ => Ok(found),
+        }
+    }
+
+    fn cursor(&mut self) -> Option<String> {
+        let log = self
+            .log
+            .as_mut()
+            .and_then(Source::cursor)
+            .and_then(|cursor| cursor.parse().ok());
+        Some(self.from.max(log.unwrap_or(0)).to_string())
+    }
+
+    fn holding(&mut self) -> Result<Vec<Event>, String> {
+        let held = match (Recorded::read(), &self.log) {
+            (Some(recorded), _) => recorded.holds(&self.context).then(|| recorded.event()),
+            (None, Some(log)) => still_back(&log.program),
+            (None, None) => None,
+        };
+        self.told.extend(held.iter().map(|event| event.id.clone()));
+        Ok(held.into_iter().collect())
+    }
 }
 
 /// What the log says of `root` since the second `since`, or of the whole
 /// log when no record names a time. recab's own state forgets it at the next
-/// start (and a fresh installation has no `other.json` yet), so the log is
-/// the only one that knows.
+/// start (and a fresh installation has no `other.json` yet). Its file of the
+/// last fallback comes first; whether a root was started otherwise only the
+/// journal knows, and on OpenRC nothing does.
 pub(crate) fn tried(context: &Context, root: &str, since: Option<u64>) -> Tried {
+    if let Some(recorded) = Recorded::read() {
+        if recorded.data["root"] == root && since.is_none_or(|since| recorded.at >= since) {
+            return Tried::WentBack(recorded.data);
+        }
+    }
     let program = journalctl(context);
     if !program.exists() {
         return Tried::Unknown;
@@ -1440,6 +1681,232 @@ pub(crate) fn tried(context: &Context, root: &str, since: Option<u64>) -> Tried 
     }
 }
 
+// ------------------------------------------------------ files that are watched
+
+/// What the kernel tells of folders.
+fn notices() -> Result<OwnedFd, Wrong> {
+    match unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) } {
+        -1 => Err(Wrong::new(INTERNAL, "The stream could not start.")),
+        watch => Ok(unsafe { OwnedFd::from_raw_fd(watch) }),
+    }
+}
+
+/// Have it tell what is made in this folder. The number of the watch, which
+/// stays the same for the same folder.
+fn watch_one(watch: &OwnedFd, folder: &Path) -> Option<i32> {
+    const NEWS: u32 = libc::IN_CLOSE_WRITE
+        | libc::IN_MOVED_TO
+        | libc::IN_CREATE
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF;
+    let path = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
+    let number = unsafe { libc::inotify_add_watch(watch.as_raw_fd(), path.as_ptr(), NEWS) };
+    (number >= 0).then_some(number)
+}
+
+/// Watch the folder, or the nearest one above it until it is made.
+fn watch_folder(watch: &OwnedFd, folder: &Path) {
+    let _ = folder
+        .ancestors()
+        .find_map(|folder| watch_one(watch, folder));
+}
+
+/// What it told since the last time: in which watch, and the name.
+fn noticed(watch: &OwnedFd) -> Vec<(i32, String)> {
+    const HEAD: usize = std::mem::size_of::<libc::inotify_event>();
+    let mut told = Vec::new();
+    let mut piece = [0u8; 4096];
+    loop {
+        let read = unsafe { libc::read(watch.as_raw_fd(), piece.as_mut_ptr().cast(), piece.len()) };
+        let Some(mut rest) = usize::try_from(read)
+            .ok()
+            .filter(|read| *read > 0)
+            .map(|read| &piece[..read])
+        else {
+            return told;
+        };
+        // The watch, what happened, a cookie, the length of the name, the name.
+        while rest.len() >= HEAD {
+            let number = |at: usize| {
+                i32::from_ne_bytes([rest[at], rest[at + 1], rest[at + 2], rest[at + 3]])
+            };
+            let length = usize::try_from(number(12))
+                .unwrap_or(0)
+                .min(rest.len() - HEAD);
+            let name = rest[HEAD..HEAD + length].split(|byte| *byte == 0).next();
+            told.push((
+                number(0),
+                String::from_utf8_lossy(name.unwrap_or_default()).into_owned(),
+            ));
+            rest = &rest[HEAD + length..];
+        }
+    }
+}
+
+// ------------------------------------------------------ the services of OpenRC
+
+/// How often `rc-status` looks whose program is gone, and how soon again after it
+/// found one: a service that restarts just then has none for a moment.
+const CRASHES_EVERY: Duration = Duration::from_secs(60);
+const SURE_AFTER: Duration = Duration::from_secs(3);
+
+/// The source of `service_failed` where OpenRC runs the system. It marks a
+/// service that did not start in `failed`, and empties that folder once the
+/// computer has started, so what the kernel told of it counts and not only what
+/// is there.
+struct Openrc {
+    only: Option<String>,
+    watch: OwnedFd,
+    /// The numbers of the watches of `failed` and of `started`. A folder that is
+    /// made anew gets another one.
+    failed: HashSet<i32>,
+    started: HashSet<i32>,
+    /// The failures that were told, or held already when this began. One is
+    /// forgotten when its service is up again.
+    told: HashSet<String>,
+    held: Vec<Event>,
+    /// What `rc-status` named the last time and was not told.
+    unsure: BTreeSet<String>,
+    due: Instant,
+}
+
+impl Openrc {
+    fn new(only: Option<String>) -> Result<Openrc, Wrong> {
+        let mut services = Openrc {
+            only,
+            watch: notices()?,
+            failed: HashSet::new(),
+            started: HashSet::new(),
+            told: HashSet::new(),
+            held: Vec::new(),
+            unsure: BTreeSet::new(),
+            due: Instant::now() + CRASHES_EVERY,
+        };
+        // First the watch, then the look: nothing is missed between them.
+        services.folders();
+        let failed = failed_on_openrc(crashed_now().unwrap_or_default());
+        services.held = failed
+            .into_iter()
+            .filter_map(|(name, how)| services.tell(name, how))
+            .collect();
+        Ok(services)
+    }
+
+    /// Watch the folders of the services that failed and that are up, and the one
+    /// above them for when those are made.
+    fn folders(&mut self) {
+        let state = Path::new(openrc::STATE);
+        watch_folder(&self.watch, state);
+        self.failed
+            .extend(watch_one(&self.watch, &state.join("failed")));
+        self.started
+            .extend(watch_one(&self.watch, &state.join("started")));
+    }
+
+    /// The event of a failure that was not told yet.
+    fn tell(&mut self, name: String, how: &str) -> Option<Event> {
+        if openrc::name_of(&name) != Some(&name)
+            || self.only.as_ref().is_some_and(|only| *only != name)
+            || !self.told.insert(name.clone())
+        {
+            return None;
+        }
+        // When OpenRC took note of it: that this one is up, or that it failed.
+        let noted = ["failed", "started"].iter().find_map(|state| {
+            let link = Path::new(openrc::STATE).join(state).join(&name);
+            std::fs::symlink_metadata(link).ok()?.modified().ok()
+        });
+        let now = unix_secs();
+        Some(Event {
+            id: short_hash(&format!("{SERVICE} {} {name} {how} {noted:?}", this_boot())),
+            at: now,
+            data: json!({ "service": name, "result": how, "failed_at": utc(now) }),
+            cursor: None,
+        })
+    }
+}
+
+/// The services whose program is gone.
+fn crashed_now() -> Result<BTreeSet<String>, Failure> {
+    #[derive(Debug)]
+    struct Crashed;
+    impl ops::Own for Crashed {
+        fn compose(&self, ctx: &Ctx) -> Result<Value, Failure> {
+            Ok(json!(crashed(ctx)?))
+        }
+    }
+    let names = Read::own(Crashed).read()?;
+    Ok(serde_json::from_value(names).unwrap_or_default())
+}
+
+impl Source for Openrc {
+    fn wakes(&self) -> Option<RawFd> {
+        Some(self.watch.as_raw_fd())
+    }
+
+    fn due(&self) -> Option<Instant> {
+        Some(self.due)
+    }
+
+    fn look(&mut self) -> Result<Vec<Event>, String> {
+        self.folders();
+        let mut events = Vec::new();
+        for (folder, name) in noticed(&self.watch) {
+            if self.started.contains(&folder) {
+                self.told.remove(&name);
+            } else if self.failed.contains(&folder) {
+                events.extend(self.tell(name, "start-failed"));
+            }
+        }
+        for name in openrc::names_in(&Path::new(openrc::STATE).join("failed")) {
+            if !openrc::is(&name, "started") {
+                events.extend(self.tell(name, "start-failed"));
+            }
+        }
+        if self.due > Instant::now() {
+            return Ok(events);
+        }
+        self.due = Instant::now() + CRASHES_EVERY;
+        let crashed = match crashed_now() {
+            Ok(crashed) => crashed,
+            Err(_) if events.is_empty() => {
+                return Err(
+                    "OpenRC did not say whose program is gone. It is asked again in a minute."
+                        .to_string(),
+                )
+            }
+            Err(_) => return Ok(events),
+        };
+        // Up again without a new start: something brought its program back.
+        self.told
+            .retain(|name| crashed.contains(name) || !openrc::is(name, "started"));
+        for name in &crashed {
+            if self.unsure.contains(name) {
+                events.extend(self.tell(name.clone(), "crashed"));
+            }
+        }
+        self.unsure = crashed
+            .into_iter()
+            .filter(|name| !self.told.contains(name))
+            .filter(|name| self.only.as_ref().is_none_or(|only| only == name))
+            .collect();
+        if !self.unsure.is_empty() {
+            self.due = Instant::now() + SURE_AFTER;
+        }
+        Ok(events)
+    }
+
+    /// OpenRC does not say when a service failed, so there is no place to go on
+    /// from: `system` says what is failed now.
+    fn cursor(&mut self) -> Option<String> {
+        None
+    }
+
+    fn holding(&mut self) -> Result<Vec<Event>, String> {
+        Ok(std::mem::take(&mut self.held))
+    }
+}
+
 // ----------------------------------------------------------------- the release
 
 /// What the daily check of `recupdate` writes, watched by the kernel.
@@ -1454,19 +1921,15 @@ struct Releases {
 
 impl Releases {
     fn new(asked: &Asked) -> Result<(Releases, bool), Wrong> {
-        let watch = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-        if watch < 0 {
-            return Err(Wrong::new(INTERNAL, "The stream could not start."));
-        }
         let mut releases = Releases {
             context: asked.context.clone(),
             folder: Programs::read(&asked.context).recupdate_state,
-            watch: unsafe { OwnedFd::from_raw_fd(watch) },
+            watch: notices()?,
             serial: 0,
             due: Some(Instant::now()),
         };
         // First the watch, then the look: nothing is missed between them.
-        releases.watch();
+        watch_folder(&releases.watch, &releases.folder);
         let place = asked.cursor.as_ref().map(|cursor| cursor.parse::<u64>());
         let truncated = matches!(place, Some(Err(_)));
         releases.serial = match place {
@@ -1474,24 +1937,6 @@ impl Releases {
             _ => releases.known().ok().map_or(0, |(newest, _)| newest),
         };
         Ok((releases, truncated))
-    }
-
-    /// Watch the folder, or the nearest one above it until it is made.
-    fn watch(&self) {
-        const NEWS: u32 = libc::IN_CLOSE_WRITE
-            | libc::IN_MOVED_TO
-            | libc::IN_CREATE
-            | libc::IN_DELETE_SELF
-            | libc::IN_MOVE_SELF;
-        for folder in self.folder.ancestors() {
-            let Ok(path) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
-                return;
-            };
-            if unsafe { libc::inotify_add_watch(self.watch.as_raw_fd(), path.as_ptr(), NEWS) } >= 0
-            {
-                return;
-            }
-        }
     }
 
     /// The newest release this computer knows, and the event for it when it is
@@ -1535,16 +1980,8 @@ impl Source for Releases {
 
     fn look(&mut self) -> Result<Vec<Event>, String> {
         self.due = None;
-        let mut piece = [0u8; 4096];
-        while unsafe {
-            libc::read(
-                self.watch.as_raw_fd(),
-                piece.as_mut_ptr().cast(),
-                piece.len(),
-            )
-        } > 0
-        {}
-        self.watch();
+        noticed(&self.watch);
+        watch_folder(&self.watch, &self.folder);
         let (serial, data) = self
             .known()
             .map_err(|_| "What the daily check wrote could not be read.".to_string())?;
