@@ -407,6 +407,7 @@ pub fn main(asked: Asked) -> anyhow::Result<()> {
         let mut failures: Vec<(Agent, String)> = Vec::new();
         let mut quiet_lines: Vec<String> = Vec::new();
         for _ in 0..passes {
+            let dirs = search_dirs(&context.home);
             let before = fingerprint(&context);
             quiet_lines.clear();
             for &agent in &chosen {
@@ -426,7 +427,7 @@ pub fn main(asked: Asked) -> anyhow::Result<()> {
                 };
                 match line {
                     Line::Quiet(text) => {
-                        if pending.contains(&agent) && find_program(&context, agent).is_some() {
+                        if pending.contains(&agent) && find_program_in(&dirs, agent).is_some() {
                             println!("{}: {text}", agent.id());
                             pending.retain(|other| *other != agent);
                         }
@@ -450,10 +451,9 @@ pub fn main(asked: Asked) -> anyhow::Result<()> {
             if fingerprint(&context) != before {
                 continue;
             }
-            // A burst of changes (2,000 files written to /usr/bin) starts this
-            // once and not once each: wait a moment after the work, not before it,
-            // and go over the programs again when something came meanwhile.
-            if !asked.list && !asked.remove {
+            // Only debounce-sleep when a watched directory changed within the
+            // last 2 seconds (burst package install); logins skip the 300 ms stall.
+            if !asked.list && !asked.remove && recently_modified(&dirs) {
                 std::thread::sleep(Duration::from_millis(300));
                 if fingerprint(&context) != before {
                     continue;
@@ -853,14 +853,29 @@ fn list_one(context: &Account, state: &State, agent: Agent) -> Line {
 /// Where agent programs put themselves, beside `PATH`: a unit of systemd has
 /// the short one only.
 fn find_program(context: &Account, agent: Agent) -> Option<PathBuf> {
-    search_dirs(&context.home)
-        .into_iter()
+    let dirs = search_dirs(&context.home);
+    find_program_in(&dirs, agent)
+}
+
+fn find_program_in(dirs: &[PathBuf], agent: Agent) -> Option<PathBuf> {
+    dirs.iter()
         .flat_map(|dir| agent.binaries().iter().map(move |name| dir.join(name)))
         .find(|path| {
             std::fs::metadata(path)
                 .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
                 .unwrap_or(false)
         })
+}
+
+fn recently_modified(dirs: &[PathBuf]) -> bool {
+    let now = std::time::SystemTime::now();
+    dirs.iter().any(|dir| {
+        std::fs::metadata(dir)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age < Duration::from_secs(2))
+    })
 }
 
 /// The folders to look in, and the `PATH` the programs started here get:
