@@ -353,17 +353,27 @@ fn doas_refuses(grant: &Grant) -> Option<String> {
         });
     }
     let out = command.output().ok()?;
-    // The helper answers a start with a line; a refusal is in doas's own name.
-    let refused =
-        out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.starts_with(b"doas: ");
+    // Only what doas says when no rule fits, and when the last one that fits
+    // asks for the password. Anything else that keeps doas from working, as a
+    // faulty file of rules or a caller without set-user-ID programs, is not
+    // about the grant: [`crate::helper`] then says it in doas's own words.
+    let refused = out.status.code() == Some(1)
+        && out.stdout.is_empty()
+        && [
+            &b"doas: Operation not permitted\n"[..],
+            b"doas: Authentication required\n",
+        ]
+        .contains(&&out.stderr[..]);
     if !refused {
         return None;
     }
     Some(format!(
-        "The person allowed the agent of this account the level `{}`, but doas does not start `{}`, which this agent uses, as root for it: the rule names another recmcp, or a rule after it asks for the password. To allow this one, in a terminal: `{}`.",
+        "The person allowed the agent of this account the level `{}`, but doas does not start `{}`, which this agent uses, as root for it: the rule names another recmcp, or a rule after it asks for the password. To allow this one, in a terminal: `{}`. If that changes nothing, it is a rule after it: in doas the last one that fits decides, and the files in /etc/doas.d come in the order of their names.",
         grant.level,
         crate::program().display(),
-        allow_command(&grant.level.to_string())
+        // The whole path: without a rule for the command itself, doas looks for
+        // a bare name in the person's own PATH, and may find the other one.
+        as_admin(&format!("{} allow {}", crate::program().display(), grant.level))
     ))
 }
 
