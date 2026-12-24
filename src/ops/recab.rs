@@ -146,12 +146,16 @@ fn clash_id(id: &str) -> bool {
 }
 
 fn clash_ids(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
-    let fine = value.as_array().is_some_and(|ids| {
-        ids.len() <= MOST_CLASHES && ids.iter().all(|id| id.as_str().is_some_and(clash_id))
-    });
-    if !fine {
+    let ids = value.as_array().map(Vec::as_slice).unwrap_or_default();
+    if ids.len() > MOST_CLASHES {
         return Err(bad_request(format!(
-            "`{}` takes as `{}` a list of at most {MOST_CLASHES} ids, each `package:NAME` or `file:/PATH`. With more clashes than that, the person combines in a terminal: `sudo recab combine --dry-run` lists them, and `sudo recab combine` takes one `--take A ID` or `--take B ID` for each.",
+            "`{}` takes as `{}` at most {MOST_CLASHES} ids. With more clashes than that, the person combines in a terminal: `sudo recab combine --dry-run` lists them, and `sudo recab combine` takes one `--take A ID` or `--take B ID` for each.",
+            op.name, argument.name
+        )));
+    }
+    if !value.is_array() || !ids.iter().all(|id| id.as_str().is_some_and(clash_id)) {
+        return Err(bad_request(format!(
+            "`{}` takes as `{}` a list of ids, each `package:NAME` or `file:/PATH`.",
             op.name, argument.name
         )));
     }

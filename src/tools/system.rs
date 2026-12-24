@@ -675,7 +675,7 @@ fn combine_clashes(caller: &Caller, take: &[(String, String)], args: &Value) -> 
             return Ok(());
         }
         return Err(refused(format!(
-            "Nothing was changed: both roots changed these, and only one side of each can stay:\n{}Which side stays is the person's choice, and no grant covers it. Show them both sides. They do it in the Recab window, or in a terminal: `sudo recab combine --dry-run` lists the clashes, and `sudo recab combine` takes one `--take A ID` or `--take B ID` for each. This call with `take` answers with the whole command for their choice.\nAfter the person has run it, read `system`.",
+            "Nothing was changed: both roots changed these, and only one side of each can stay:\n{}Which side stays is the person's choice, and no grant covers it. Show them both sides; `root_changes` with `plan` true has the lines that differ in text files. They do it in the Recab window, or in a terminal: `sudo recab combine --dry-run` lists the clashes, and `sudo recab combine` takes one `--take A ID` or `--take B ID` for each. This call with `take` answers with the whole command for their choice.\nAfter the person has run it, read `system`.",
             listed(&clashes, CLASHES)
         )));
     }
