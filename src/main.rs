@@ -7,7 +7,7 @@
 
 use clap::{Parser, Subcommand};
 #[cfg(feature = "system")]
-use recmcp::{connect, events, grant, helper, messages};
+use recmcp::{connect, events, grant, helper, host, messages};
 use recmcp::{account, mcp, ops, run, web, Surface};
 
 /// The container's ordinary account: whose software this is, and who runs
@@ -94,11 +94,11 @@ enum Command {
         user: String,
     },
 
-    /// One request with root's rights, within what `allow` gave. recmcp starts it itself, through sudo.
+    /// One request with root's rights, within what `allow` gave. recmcp starts it itself, through sudo or doas.
     #[cfg(feature = "system")]
     #[command(hide = true)]
     RootHelper {
-        /// The account that asked. Only recmcp says it, in the unit it starts.
+        /// The account that asked. Only recmcp says it, to the process it starts apart from the caller.
         account: Option<u32>,
     },
 
@@ -155,7 +155,7 @@ fn main() -> anyhow::Result<()> {
             }
             #[cfg(feature = "system")]
             if account::euid() == 0 {
-                anyhow::bail!("recmcp does not serve an agent as root. Start it without sudo, as the account whose agent it is; `sudo recmcp allow {}` is how that agent may change the system.", grant::least());
+                anyhow::bail!("recmcp does not serve an agent as root. Start it as the account whose agent it is; `{}` is how that agent may change the system.", host::as_admin(&format!("recmcp allow {}", grant::least())));
             }
             #[cfg(feature = "system")]
             recmcp::remember_connection();

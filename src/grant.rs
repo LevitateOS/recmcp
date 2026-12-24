@@ -3,8 +3,9 @@
 //! feature `system`.
 //!
 //! A grant is two files of root's. `/var/lib/recmcp/grants/UID.json` ([`Grant`])
-//! says what is allowed and until when. A sudo rule lets the account start
-//! `recmcp root-helper`, and nothing else; what that does is the helper's to
+//! says what is allowed and until when. A rule of sudo's, or of doas's where
+//! OpenRC runs the system, lets the account start `recmcp root-helper`, and
+//! nothing else; what that does is the helper's to
 //! decide ([`crate::helper`]), and it reads the grant each time. So a rule
 //! without its grant gives nothing.
 //!
@@ -13,6 +14,7 @@
 //! was taken away, and the grant may not.
 
 use crate::account::{self, close_from, euid, user_info};
+use crate::host::{self, as_admin, Admin, Init};
 use crate::ops;
 use crate::run::unix_secs;
 use anyhow::{bail, Context};
@@ -21,11 +23,12 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -33,7 +36,6 @@ use std::time::{Duration, Instant};
 
 /// Everyone may read what is allowed: the server of the account's agent does.
 const GRANTS: &str = "/var/lib/recmcp/grants";
-const RULES: &str = "/etc/sudoers.d";
 /// Held while grants and rules change, and for how long another one waits.
 const ONE_AT_A_TIME: &str = "/run/recmcp-allow.lock";
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -71,10 +73,10 @@ impl fmt::Display for Level {
 
 impl Level {
     /// The one command of the person's that gives this level.
-    pub(crate) fn way_on(self) -> &'static str {
+    pub(crate) fn way_on(self) -> String {
         match self {
-            Level::Change => "The person can allow this account's agent to change this system, for 8 hours, in a terminal: `sudo recmcp allow change`.",
-            _ => "The person can allow this account's agent to prepare the spare root, for 8 hours, in a terminal: `sudo recmcp allow prepare`. With change in place of prepare, the agent may also start the spare root, undo settings, manage services and restart: then one command is enough.",
+            Level::Change => format!("The person can allow this account's agent to change this system, for 8 hours, in a terminal: `{}`.", as_admin("recmcp allow change")),
+            _ => format!("The person can allow this account's agent to prepare the spare root, for 8 hours, in a terminal: `{}`. With change in place of prepare, the agent may also start the spare root, undo settings, manage services and restart: then one command is enough.", as_admin("recmcp allow prepare")),
         }
     }
 }
@@ -131,8 +133,18 @@ fn grant_file(uid: u32) -> PathBuf {
     Path::new(GRANTS).join(format!("{uid}.json"))
 }
 
+/// The folder of the rules, and what comes after the number in a rule's name.
+/// doas reads no file there without that ending, and sudo none with a dot.
+fn rules() -> (&'static str, &'static str) {
+    match host::admin() {
+        Admin::Sudo => ("/etc/sudoers.d", ""),
+        Admin::Doas => ("/etc/doas.d", ".conf"),
+    }
+}
+
 fn rule_file(uid: u32) -> PathBuf {
-    Path::new(RULES).join(format!("recmcp-{uid}"))
+    let (folder, ending) = rules();
+    Path::new(folder).join(format!("recmcp-{uid}{ending}"))
 }
 
 /// The grant of an account, as it counts now.
@@ -231,23 +243,34 @@ pub fn standing() -> Standing {
     }
 }
 
-/// Whether sudo starts any program for this account without asking. `true` is
+/// Whether sudo or doas starts any program for this account without asking. `true` is
 /// the program nobody writes a rule for, so a yes to it is a yes to all.
 ///
 /// `-n` asks nobody and tries no password. `-k` before a command looks away
 /// from a password given a moment ago and leaves what sudo remembers as it is.
 /// What stays is the line in sudo's log, so it is asked once per process.
+/// doas has no such option. It remembers a password for one terminal and its
+/// session, so it is asked from a session without one.
 fn free_sudo() -> bool {
     static FREE: OnceLock<bool> = OnceLock::new();
     *FREE.get_or_init(|| {
-        Command::new(ops::tool("sudo"))
-            .args(["-k", "-n", &ops::tool("true")])
-            .current_dir("/")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+        let mut command = Command::new(ops::tool(host::admin().name()));
+        match host::admin() {
+            Admin::Sudo => command.args(["-k", "-n"]),
+            Admin::Doas => unsafe {
+                command.arg("-n").pre_exec(|| match libc::setsid() {
+                    -1 => Err(io::Error::last_os_error()),
+                    _ => Ok(()),
+                })
+            },
+        }
+        .arg(ops::tool("true"))
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
     })
 }
 
@@ -354,10 +377,11 @@ pub(crate) fn roots() -> Result<Roots, String> {
         (true, true, _) => Ok(Roots::Two),
         (false, false, false) => Ok(Roots::One),
         _ => Err(format!(
-            "it cannot be told whether this system runs with two roots or with one: {}, {} and {}. `sudo recab status` in a terminal says more",
+            "it cannot be told whether this system runs with two roots or with one: {}, {} and {}. `{}` in a terminal says more",
             said("the word `recab.immutable` it starts with", word),
             said(MARKER, marker),
-            said(RECORD, record)
+            said(RECORD, record),
+            as_admin("recab status")
         )),
     }
 }
@@ -370,14 +394,21 @@ pub fn least() -> Level {
     }
 }
 
-/// Whether the helper can do its work here: in a unit of the system manager. A
-/// process that stayed in the session of whoever asked would be theirs to stop
-/// and to end, in the middle of a change.
-pub(crate) fn systemd() -> Result<(), String> {
-    if Path::new("/run/systemd/system").is_dir() && Path::new(&ops::tool("systemd-run")).exists() {
+/// Whether the helper can do its work here: apart from the session of whoever
+/// asked, where a change would be theirs to stop and to end halfway. On systemd
+/// that is a unit of the system manager, on OpenRC a process that leaves
+/// everything of theirs behind ([`crate::apart`]).
+pub(crate) fn can_work() -> Result<(), String> {
+    let there = |name: &str| Path::new(&ops::tool(name)).exists();
+    let works = match host::init() {
+        Init::Systemd => there("systemd-run"),
+        Init::Openrc => host::admin() == Admin::Doas,
+        Init::Other => false,
+    };
+    if works {
         return Ok(());
     }
-    Err("an agent's change runs in a unit of systemd, where the account of the agent cannot stop it halfway, and systemd does not run this system. The person can do the same with sudo in a terminal: `recipe --system install NAME`, and with two roots `recab copy` and `recab update`".to_string())
+    Err(format!("an agent's change runs in a unit of systemd, or on OpenRC in a process that doas starts, where the account of the agent cannot stop it halfway, and this system has neither. The person can do the same with {} in a terminal: `recipe --system install NAME`, and with two roots `recab copy` and `recab update`", host::admin().name()))
 }
 
 /// A lock that only root can hold: anybody can lock a file they can read, and
@@ -434,7 +465,7 @@ pub struct Asked {
     #[arg(long)]
     until_removed: bool,
 
-    /// The account, when it is not the one that used sudo.
+    /// The account, when it is not the one that used sudo or doas.
     #[arg(long, value_name = "NAME", requires = "level")]
     account: Option<String>,
 
@@ -477,7 +508,10 @@ fn duration(text: &str) -> Result<u64, String> {
 pub fn allow(asked: Asked) -> anyhow::Result<()> {
     let Some(choice) = asked.level else {
         if asked.time.is_some() || asked.until_removed {
-            bail!("Say what to allow: `sudo recmcp allow {}`.", least());
+            bail!(
+                "Say what to allow: `{}`.",
+                as_admin(&format!("recmcp allow {}", least()))
+            );
         }
         return list(asked.json);
     };
@@ -490,7 +524,10 @@ pub fn allow(asked: Asked) -> anyhow::Result<()> {
             Choice::Prepare => "prepare",
             Choice::Change => "change",
         };
-        bail!("This needs root. Run `sudo recmcp allow {word}`.");
+        bail!(
+            "This needs root. Run `{}`.",
+            as_admin(&format!("recmcp allow {word}"))
+        );
     }
     as_root()?;
     let (uid, name) = account_of(asked.account.as_deref())?;
@@ -499,7 +536,10 @@ pub fn allow(asked: Asked) -> anyhow::Result<()> {
             // At once, whoever holds a lock and whatever the disk is doing.
             let taken = remove(uid, "taken back")?;
             println!("The agent of `{name}` may no longer change this system. A run it has started goes on to its end.");
-            println!("This took back recmcp's grant only: other sudo rights of `{name}` are as they were.");
+            println!(
+                "This took back recmcp's grant only: other {} rights of `{name}` are as they were.",
+                host::admin().name()
+            );
             if taken {
                 on_disk()?;
             }
@@ -539,7 +579,7 @@ pub fn allow(asked: Asked) -> anyhow::Result<()> {
     }
 }
 
-/// What this process got from whoever used sudo, and needs none of: the
+/// What this process got from whoever used sudo or doas, and needs none of: the
 /// programs it starts find their own way.
 pub(crate) fn as_root() -> anyhow::Result<()> {
     unsafe { libc::umask(0o022) };
@@ -548,9 +588,20 @@ pub(crate) fn as_root() -> anyhow::Result<()> {
 }
 
 /// The account a grant is for: the one that was named, else the one that used
-/// sudo.
+/// sudo or doas. Each of them sets its own variable itself, whatever the caller
+/// had in it, and lets the other one's through as it is: so only the one counts
+/// that this system goes by. doas says no number, only the name.
 pub(crate) fn account_of(named: Option<&str>) -> anyhow::Result<(u32, String)> {
-    let (uid, name) = match named {
+    let doas = host::admin() == Admin::Doas;
+    let with = host::admin().name();
+    let whose = || {
+        format!("Whose agent is it? Run this with {with} from that account, or name it with `--account NAME`.")
+    };
+    let user = match named {
+        None if doas => Some(std::env::var("DOAS_USER").ok().with_context(whose)?),
+        _ => named.map(str::to_string),
+    };
+    let (uid, name) = match user.as_deref() {
         Some(name) => {
             let account = account::named(name)?
                 .ok_or_else(|| anyhow::anyhow!("There is no account `{name}` here."))?;
@@ -560,7 +611,7 @@ pub(crate) fn account_of(named: Option<&str>) -> anyhow::Result<(u32, String)> {
             let uid: u32 = std::env::var("SUDO_UID")
                 .ok()
                 .and_then(|uid| uid.parse().ok())
-                .context("Whose agent is it? Run this with sudo from that account, or name it with `--account NAME`.")?;
+                .with_context(whose)?;
             let info = user_info(uid).with_context(|| format!("{uid} is no account here."))?;
             (uid, info.name)
         }
@@ -573,12 +624,12 @@ pub(crate) fn account_of(named: Option<&str>) -> anyhow::Result<(u32, String)> {
     if uid < 1000 || (61184..=65535).contains(&uid) || uid == u32::MAX {
         bail!("`{name}` is an account of the system's own, not a person's. Name a person's account: `--account NAME`.");
     }
-    // These stand in sudo's rules as they are. One in capitals would be an
-    // alias there, and others mean something else.
+    // These stand in the rules as they are. One in capitals would be an alias
+    // in sudo's, and others mean something else.
     let first = |byte: u8| byte.is_ascii_lowercase() || byte == b'_';
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte);
     if !name.bytes().next().is_some_and(first) || !name.bytes().all(plain) || name.len() > 64 {
-        bail!("The name `{name}` would mean something else in a sudo rule, so it can have no grant. An account with a name of small letters, digits, `_`, `.` and `-` can.");
+        bail!("The name `{name}` would mean something else in a {with} rule, so it can have no grant. An account with a name of small letters, digits, `_`, `.` and `-` can.");
     }
     Ok((uid, name))
 }
@@ -600,9 +651,9 @@ fn give(grant: &Grant) -> anyhow::Result<()> {
     let wrong = |why: String| anyhow::anyhow!("Nothing was allowed: {why}.");
     let roots = roots().map_err(wrong)?;
     if roots == Roots::One && grant.level == Level::Prepare {
-        return Err(wrong("this installation has one root, so there is no spare one to prepare, and every change goes into the running system. `sudo recmcp allow change` is the level for that".to_string()));
+        return Err(wrong(format!("this installation has one root, so there is no spare one to prepare, and every change goes into the running system. `{}` is the level for that", as_admin("recmcp allow change"))));
     }
-    systemd().map_err(wrong)?;
+    can_work().map_err(wrong)?;
     root_alone(Path::new(GRANTS)).map_err(wrong)?;
     fs::create_dir_all(GRANTS).with_context(|| format!("could not make {GRANTS}"))?;
     // A rule without a password for a program that others can replace would
@@ -618,46 +669,71 @@ fn give(grant: &Grant) -> anyhow::Result<()> {
             path.bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte))
         })
-        .ok_or_else(|| wrong(format!("a sudo rule cannot name {}", path.display())))?;
-    let visudo = ops::tool("visudo");
-    for needed in [&visudo, &ops::tool("sudo")] {
+        .ok_or_else(|| {
+            wrong(format!(
+                "a {} rule cannot name {}",
+                host::admin().name(),
+                path.display()
+            ))
+        })?;
+    // What reads the rules, and what says whether it understands one.
+    let doas = host::admin() == Admin::Doas;
+    let with = host::admin().name();
+    let reader = ops::tool(with);
+    let checker = if doas {
+        reader.clone()
+    } else {
+        ops::tool("visudo")
+    };
+    for needed in [&checker, &reader] {
         if !Path::new(needed).exists() {
             return Err(wrong(format!(
                 "{needed} is not here, and without it the rule for the helper could not be checked"
             )));
         }
     }
-    root_alone(Path::new(RULES))
-        .map_err(wrong)
-        .and_then(|folder| {
-            if folder.is_dir() {
-                Ok(())
-            } else {
-                Err(wrong(format!("there is no {RULES} for the rule")))
-            }
-        })?;
+    let (rules, _) = rules();
+    let folder = root_alone(Path::new(rules)).map_err(wrong)?;
+    if doas && !folder.exists() {
+        DirBuilder::new()
+            .mode(0o750)
+            .create(&folder)
+            .with_context(|| format!("could not make {rules}"))?;
+    }
+    if !folder.is_dir() {
+        return Err(wrong(format!("there is no {rules} for the rule")));
+    }
 
     let Grant { uid, name, .. } = grant;
-    // NOSETENV: whatever the other rules say, the account names no variable
-    // for this one.
+    let rule = if doas {
+        // The last rule that fits decides. Without `keepenv` and `setenv` the
+        // account names no variable for this one, and doas has nothing to do
+        // with another command or another argument.
+        format!("permit nopass {name} as root cmd {path} args {HELPER}\n")
+    } else {
+        // NOSETENV: whatever the other rules say, the account names no variable
+        // for this one.
+        format!("{name} ALL=(root) NOPASSWD: NOSETENV: {path} {HELPER}\n")
+    };
     let rule = format!(
         "# Written by `recmcp allow`, and removed by `recmcp allow none`.\n\
          # What the helper does for {name} is in {}.\n\
-         {name} ALL=(root) NOPASSWD: NOSETENV: {path} {HELPER}\n",
+         {rule}",
         grant_file(*uid).display()
     );
+    // One rule that doas does not understand, and it does nothing for anybody.
     let done = write_whole(&rule_file(*uid), rule.as_bytes(), 0o440, |new| {
-        let checked = Command::new(&visudo)
-            .args(["-c", "-f"])
+        let checked = Command::new(&checker)
+            .args(if doas { &["-C"][..] } else { &["-c", "-f"] })
             .arg(new)
             .env_clear()
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
-            .with_context(|| format!("{visudo} could not check the sudo rule"))?;
+            .with_context(|| format!("{checker} could not check the {with} rule"))?;
         if !checked.status.success() {
             bail!(
-                "{visudo} does not accept the sudo rule: {}",
+                "{checker} does not accept the {with} rule: {}",
                 String::from_utf8_lossy(&checked.stderr).trim()
             );
         }
@@ -684,8 +760,8 @@ fn give(grant: &Grant) -> anyhow::Result<()> {
 }
 
 /// A file that has its name only once it is whole, on the disk, and what
-/// `check` says it should be. Until then its name holds a dot, and sudo reads
-/// no rule from such a file.
+/// `check` says it should be. Until then its name ends in `.new`: sudo reads no
+/// rule from a file with a dot in its name, and doas none without `.conf`.
 pub(crate) fn write_whole(
     path: &Path,
     bytes: &[u8],
@@ -743,7 +819,7 @@ fn remove(uid: u32, why: &str) -> anyhow::Result<bool> {
 /// Wait until what was removed is gone from the disk too, which can take a
 /// minute on a busy one.
 fn on_disk() -> anyhow::Result<()> {
-    for folder in [GRANTS, RULES] {
+    for folder in [GRANTS, rules().0] {
         match File::open(folder) {
             Ok(folder) => folder.sync_all()?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -764,7 +840,10 @@ fn numbers() -> BTreeSet<u32> {
             .collect()
     };
     let mut all = BTreeSet::from_iter(numbers(GRANTS, |name| name.strip_suffix(".json")));
-    all.extend(numbers(RULES, |name| name.strip_prefix("recmcp-")));
+    let (folder, _) = rules();
+    all.extend(numbers(folder, |name| {
+        name.strip_prefix("recmcp-")?.strip_suffix(rules().1)
+    }));
     all
 }
 
@@ -822,8 +901,8 @@ fn list(as_json: bool) -> anyhow::Result<()> {
     }
     if found.is_empty() {
         println!("{}", match least() {
-            Level::Prepare => "No agent may change this system. `sudo recmcp allow prepare` lets the agent of your account fill the spare root, and `sudo recmcp allow change` change the running system too, each for 8 hours.",
-            _ => "No agent may change this system. `sudo recmcp allow change` lets the agent of your account change it, for 8 hours.",
+            Level::Prepare => format!("No agent may change this system. `{}` lets the agent of your account fill the spare root, and `{}` change the running system too, each for 8 hours.", as_admin("recmcp allow prepare"), as_admin("recmcp allow change")),
+            _ => format!("No agent may change this system. `{}` lets the agent of your account change it, for 8 hours.", as_admin("recmcp allow change")),
         });
     }
     for (uid, found) in found {
@@ -898,7 +977,10 @@ that runs as `NAME` can do all of this without a question, not only the agent."
         "Every program that runs as `NAME` can do the same, not only the agent."
     }
     .replace("NAME", name);
-    println!("{what}\n{same}\n\nTo take it back: sudo recmcp allow none --account {name}");
+    println!(
+        "{what}\n{same}\n\nTo take it back: {}",
+        as_admin(&format!("recmcp allow none --account {name}"))
+    );
 }
 
 /// A time as a person here reads it.

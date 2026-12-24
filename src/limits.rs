@@ -15,11 +15,15 @@
 
 use crate::account;
 use crate::grant::{root_alone, roots, Roots};
-use crate::helper::STORE;
+use crate::helper::{roots_json, RECEIPT, STORE};
+use crate::host::{self, as_admin, service_command, Init};
+use crate::openrc::{self, Ties};
 use crate::ops::{self, bad_request, failed};
 use crate::run;
 use crate::wire::{Failure, FailureKind};
+use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Display;
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -241,8 +245,13 @@ fn show(units: &[String]) -> Result<Vec<Unit>, Failure> {
 /// `@` goes into the command line of root's process, so whoever chooses it
 /// writes a part of that line. `caller` is the account that asks.
 pub(crate) fn service(action: &str, unit: &str, caller: u32) -> Result<Service, Failure> {
-    let in_terminal =
-        format!("The person can do it in a terminal: `sudo systemctl {action} {unit}`.");
+    if host::init() == Init::Openrc {
+        return service_on_openrc(action, unit);
+    }
+    let in_terminal = format!(
+        "The person can do it in a terminal: `{}`.",
+        as_admin(&service_command(action, unit))
+    );
     let no = |why: String| refused(format!("Nothing was changed: {why}. {in_terminal}"));
     if unit.contains('@') {
         return Err(no(format!("`{unit}` is an instance of a template, and what stands after the `@` becomes a part of a command of root's")));
@@ -284,7 +293,7 @@ pub(crate) fn service(action: &str, unit: &str, caller: u32) -> Result<Service, 
             )))
         }
         "masked" => {
-            return Err(refused(format!("Nothing was changed: somebody masked `{name}`, so that nothing starts it. The person can take that back in a terminal: `sudo systemctl unmask {name}`.")))
+            return Err(refused(format!("Nothing was changed: somebody masked `{name}`, so that nothing starts it. The person can take that back in a terminal: `{}`.", as_admin(&format!("systemctl unmask {name}")))))
         }
         other => return Err(no(format!("systemd could not read `{name}` (it says `{other}`)"))),
     }
@@ -562,10 +571,12 @@ fn runs_only_its_own(unit: &Unit, caller: u32) -> Result<(), (String, String)> {
         .map_err(|why| (whose, why))
 }
 
+/// What a path is made of, beside letters and digits.
+const PART_OF_A_PATH: &str = "/._-+@%~";
+
 /// The whole paths in a line, wherever they stand in a word.
 fn paths_in(line: &str) -> Vec<PathBuf> {
-    const PART: &str = "/._-+@%~";
-    let part = |character: char| character.is_alphanumeric() || PART.contains(character);
+    let part = |character: char| character.is_alphanumeric() || PART_OF_A_PATH.contains(character);
     let mut paths = Vec::new();
     let mut before = ' ';
     let mut rest = line;
@@ -680,6 +691,464 @@ fn written_by_a_person(at: &Path, about: &Metadata, owner: Option<u32>) -> Resul
     Err(format!("others than root can write to {}", at.display()))
 }
 
+// --------------------------------------------------------- services on OpenRC
+
+/// The same as [`KEPT`] where OpenRC runs the system, for the names that
+/// services have there. Those of [`KEPT`] count as well.
+const KEPT_BY_OPENRC: &[(&str, &str)] = &[
+    ("syslog", "it keeps the log"),
+    ("klogd", "it keeps the kernel's part of the log"),
+    ("dbus", "the programs of the system reach each other through it"),
+    ("elogind", "it holds the sessions of the people signed in"),
+    ("polkit", "it decides who may change what"),
+    ("auditd", "it keeps the record of what is done on this system"),
+    ("crond", "it starts the timed work of this system as root"),
+    ("local", "it runs the scripts in /etc/local.d as root"),
+    ("udev*", "it makes the devices of this computer"),
+    ("user*", "it holds the services of the people signed in"),
+    ("rec*", "it belongs to the programs that run this system: its roots, its updates, its sign-in and recmcp itself"),
+];
+/// The runlevels that make the system ready and that end it.
+const KEPT_RUNLEVELS: [&str; 3] = ["sysinit", "boot", "shutdown"];
+const FIREWALL_ON_OPENRC: &str = "firewalld";
+
+/// Why a grant does not reach a service of this name.
+fn kept_on_openrc(name: &str, ties: Option<&Ties>) -> Option<String> {
+    let own = |name: &str| {
+        KEPT_BY_OPENRC
+            .iter()
+            .find(|(kept, _)| match kept.strip_suffix('*') {
+                Some(start) => name.starts_with(start),
+                None => name == *kept,
+            })
+            .map(|(_, why)| *why)
+            .or_else(|| kept(&format!("{name}.service")))
+    };
+    if let Some(why) = own(name) {
+        return Some(why.to_string());
+    }
+    let levels = openrc::runlevels(name);
+    if let Some(level) = KEPT_RUNLEVELS.iter().find(|level| levels.contains(**level)) {
+        return Some(format!(
+            "it is in the runlevel `{level}`, which {}",
+            if *level == "shutdown" {
+                "ends the system"
+            } else {
+                "makes the system ready"
+            }
+        ));
+    }
+    // Every program that loads rules of its own says so in this way.
+    let stands_in = ties.is_some_and(|ties| ties.provides(name).contains("firewall"));
+    (stands_in && name != FIREWALL_ON_OPENRC)
+        .then(|| "it throws away the rules of the firewall".to_string())
+}
+
+/// [`service`] where OpenRC runs the system.
+///
+/// A service there is a script, and nobody can tell for certain what a script
+/// will run. So beside what [`service`] asks, each script that runs for this has
+/// to be one that came with the system or that Recipe installed ([`ours`]).
+fn service_on_openrc(action: &str, unit: &str) -> Result<Service, Failure> {
+    let shown: String = unit.chars().filter(|c| !c.is_control()).take(128).collect();
+    let Some(name) = openrc::name_of(unit) else {
+        return Err(refused(format!("Nothing was changed: `{shown}` is no name of a service that a grant reaches. `system` with `part` `services` lists them.")));
+    };
+    let in_terminal = format!(
+        "The person can do it in a terminal: `{}`.",
+        as_admin(&service_command(action, name))
+    );
+    let no = |why: String| refused(format!("Nothing was changed: {why}. {in_terminal}"));
+    let Some(script) = openrc::script(name) else {
+        return Err(bad_request(format!(
+            "There is no service `{name}` here. `system` with `part` `services` lists them."
+        )));
+    };
+    let mut ties = Ties::read();
+    if let Some(why) = kept_on_openrc(name, ties.as_ref()) {
+        return Err(no(format!(
+            "a grant does not reach `{name}`, because {why}"
+        )));
+    }
+    if matches!(action, "stop" | "disable") && name == FIREWALL_ON_OPENRC {
+        return Err(no(
+            "without the firewall every port is open at once. `firewall` opens one of them"
+                .to_string(),
+        ));
+    }
+    let recorded = recorded().map_err(no)?;
+    ours(name, &script, &recorded).map_err(no)?;
+
+    let root = account::euid() == 0;
+    let known = |ties: &Option<Ties>| ties.as_ref().is_some_and(|ties| ties.knows(name));
+    if root && (openrc::ties_are_old() || !known(&ties)) {
+        renew_ties(&recorded).map_err(|why| {
+            refused(format!("Nothing was changed: OpenRC has yet to see which services need each other since a script or a setting changed. For that it runs a part of every script as root, and {why}. The person can have it done in a terminal, and then this can be asked again: `{}`.", as_admin("rc-update -u")))
+        })?;
+        ties = Ties::read();
+        if !known(&ties) {
+            return Err(no(format!("OpenRC does not say what `{name}` needs")));
+        }
+        if let Some(why) = kept_on_openrc(name, ties.as_ref()) {
+            return Err(no(format!(
+                "a grant does not reach `{name}`, because {why}"
+            )));
+        }
+    }
+    // Without them the server leaves it to the helper, which makes them anew.
+    if let Some(ties) = ties {
+        along_on_openrc(action, name, &ties, &recorded).map_err(no)?;
+    }
+    let (active, _) = openrc::state(name, &BTreeSet::new());
+    Ok(Service {
+        unit: name.to_string(),
+        description: openrc::description(name),
+        active: active.to_string(),
+        enabled: openrc::enabled(name).to_string(),
+    })
+}
+
+/// [`others`] where OpenRC runs the system.
+fn along_on_openrc(
+    action: &str,
+    name: &str,
+    ties: &Ties,
+    recorded: &Digests,
+) -> Result<(), String> {
+    let mut asked = BTreeSet::from([name.to_string()]);
+    let look = |other: &str, does: &str| {
+        let script = openrc::script(other)
+            .ok_or_else(|| format!("`{other}` has no script that could be looked at"))?;
+        ours(other, &script, recorded)
+            .map_err(|why| format!("{why}. `{other}` {does} with `{name}`"))
+    };
+    if matches!(action, "stop" | "restart") {
+        let ends = ties.go_along(&asked);
+        for other in &ends {
+            let kept = if other == FIREWALL_ON_OPENRC {
+                Some("without it every port is open at once".to_string())
+            } else {
+                kept_on_openrc(other, Some(ties))
+            };
+            if let Some(why) = kept {
+                return Err(format!("`{other}` would stop with `{name}`, and {why}"));
+            }
+            look(other, "stops")?;
+        }
+        // A restart starts all of them again.
+        asked.extend(ends);
+    }
+    if matches!(action, "start" | "restart" | "enable") {
+        for other in ties.come_along(&asked, action == "enable") {
+            look(&other, "starts")?;
+        }
+    }
+    Ok(())
+}
+
+/// Have OpenRC make its list of dependencies anew, as it would do by itself with
+/// the change that was asked for. That reads every script there is, with its
+/// settings, and runs the part of it that says what it needs. So none of them
+/// may be one that a person has a say in. In a script that came with the system
+/// or with Recipe, what it does when it starts plays no part in this.
+fn renew_ties(recorded: &Digests) -> Result<(), String> {
+    for name in openrc::names() {
+        let Some(script) = openrc::script(&name) else {
+            continue;
+        };
+        root_alone(&script)?;
+        if known(&script, recorded)? == Some(true) {
+            each_nobody_elses(&name, openrc::settings(&name))?;
+        } else {
+            nobody_elses(&name, &script)?;
+        }
+    }
+    let program = ops::tool("rc-update");
+    root_alone(Path::new(&program))?;
+    let done = ops::Read::one(
+        ops::Single::Nothing,
+        vec![program, "-u".to_string()],
+        Duration::from_secs(20),
+    )
+    .carry_out_unasked();
+    done.map(|_| ()).map_err(|failure| {
+        format!(
+            "that went wrong: {}",
+            failure.text.trim_end().trim_end_matches('.')
+        )
+    })
+}
+
+/// That a script is the one this system came with, or one that Recipe installed
+/// for everyone, unchanged, and that no person has a say in what it does.
+///
+/// Where the system has one root there is no other copy of what it came with. A
+/// script that is on no record of Recipe's then only has to be root's alone,
+/// with no such path in it.
+fn ours(name: &str, script: &Path, recorded: &Digests) -> Result<(), String> {
+    if fs::symlink_metadata(script).map_or(true, |about| about.is_symlink()) {
+        return Err(format!("`{name}` is an instance: its script {} is a link to another one, and its name becomes a part of what that does", script.display()));
+    }
+    nobody_elses(name, script)?;
+    match known(script, recorded)? {
+        Some(true) => Ok(()),
+        None if roots()? == Roots::One => Ok(()),
+        // The server may not see all that root's helper sees.
+        _ if account::euid() != 0 && fs::read_dir(SHIPPED).is_err() && roots()? == Roots::Two => {
+            Ok(())
+        }
+        _ => Err(format!("{} is not as this system came with it, and not as Recipe installed it. A service is a script, and nobody can tell for certain what one that was written or changed by hand will run", script.display())),
+    }
+}
+
+/// Whether a script is as this system came with it, or as Recipe has it on
+/// record. None where nothing says how it should be.
+fn known(script: &Path, recorded: &Digests) -> Result<Option<bool>, String> {
+    let text = ops::read_regular(script)
+        .map_err(|why| format!("{} cannot be read ({why})", script.display()))?;
+    let path = script.strip_prefix("/").unwrap_or(script);
+    let shipped = match roots()? {
+        Roots::Two => ops::read_regular(&Path::new(BOOTED).join(path)).ok(),
+        Roots::One => None,
+    };
+    if shipped.as_ref() == Some(&text) {
+        return Ok(Some(true));
+    }
+    Ok(match path.to_str().and_then(|path| recorded.get(path)) {
+        Some(digest) => Some(*digest == sha256(&text)),
+        None => shipped.map(|_| false),
+    })
+}
+
+/// That a service's script and its settings are root's alone, and name nothing
+/// that a person can write.
+fn nobody_elses(name: &str, script: &Path) -> Result<(), String> {
+    let mut files = openrc::settings(name);
+    files.push(script.to_path_buf());
+    each_nobody_elses(name, files)
+}
+
+fn each_nobody_elses(name: &str, files: Vec<PathBuf>) -> Result<(), String> {
+    let homes = homes();
+    for file in files {
+        root_alone(&file)?;
+        let text = match fs::File::open(&file) {
+            // As an ordinary account: root's helper reads it.
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied && account::euid() != 0 =>
+            {
+                continue
+            }
+            _ => ops::read_regular(&file)
+                .map_err(|why| format!("{} cannot be read ({why})", file.display()))?,
+        };
+        // Without comments, and with the lines whole that go on in the next one.
+        let whole = String::from_utf8_lossy(&text)
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("\\\n", "");
+        whole
+            .lines()
+            .try_for_each(|line| {
+                names_no_persons(line, &homes)?;
+                // As the shell puts it together: `"/"home` is `/home`.
+                names_no_persons(&line.replace(['"', '\'', '\\'], ""), &homes)
+            })
+            .map_err(|why| format!("`{name}` runs with root's rights, and {} names a place where a person can decide what it does: {why}", file.display()))?;
+    }
+    Ok(())
+}
+
+/// Folders whose folders are people's: what stands in them is a person's, also
+/// when none of them is there yet.
+const PEOPLES: &[&str] = &["/home", "/run/user", "/media", "/run/media"];
+
+/// Those, and the homes of this system's people.
+fn homes() -> Vec<PathBuf> {
+    let accounts = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let mut homes: Vec<PathBuf> = PEOPLES.iter().map(PathBuf::from).collect();
+    homes.extend(accounts.lines().filter_map(|line| {
+        let fields: Vec<&str> = line.split(':').collect();
+        let uid: u32 = fields.get(2)?.parse().ok()?;
+        let home = Path::new(fields.get(5)?);
+        (uid >= 1000 && !(61184..=65535).contains(&uid) && home.components().count() > 1)
+            .then(|| home.to_path_buf())
+    }));
+    homes
+}
+
+/// That a line of a script names no place of a person's.
+///
+/// A script puts its words together when it runs. So a path does not end where
+/// a variable, a pattern or another quote goes on with it: then everything that
+/// it could become counts. `~` is a home, whoever's it is.
+fn names_no_persons(line: &str, homes: &[PathBuf]) -> Result<(), String> {
+    let part = |c: char| c.is_alphanumeric() || PART_OF_A_PATH.contains(c);
+    // Wherever it stands: in `-C/home/x` or `$root/home/x` as well.
+    for home in homes.iter().filter_map(|home| home.to_str()) {
+        let found = line.match_indices(home).any(|(at, _)| {
+            !line[at + home.len()..].starts_with(|c: char| c.is_alphanumeric() || "_-.".contains(c))
+        });
+        if found {
+            return Err(format!("{home} is people's"));
+        }
+    }
+    for (at, _) in line.match_indices('~') {
+        let before = line[..at].chars().next_back();
+        let after = line[at + 1..].chars().next();
+        if !before.is_some_and(|c| c.is_alphanumeric() || "!~".contains(c))
+            && after.is_some_and(|c| c.is_alphanumeric() || "/_".contains(c))
+        {
+            return Err("`~` is somebody's home".to_string());
+        }
+    }
+    let mut from = 0;
+    while let Some(at) = line[from..].find('/').map(|at| from + at) {
+        let end = line[at..]
+            .find(|c: char| !part(c))
+            .map_or(line.len(), |end| at + end);
+        from = end;
+        let mut before = line[..at].chars().rev();
+        let starts = match before.next() {
+            Some(c) if part(c) => {
+                // An option with its value, as `-f/tmp/x`.
+                c.is_alphanumeric()
+                    && before.next() == Some('-')
+                    && !before.next().is_some_and(part)
+            }
+            _ => true,
+        };
+        if !starts {
+            continue;
+        }
+        let path = Path::new(&line[at..end]);
+        not_a_persons(path, None)?;
+        let mut after = line[end..].chars();
+        let goes_on = |c: Option<char>| c.is_some_and(|c| "$`{*?[\\".contains(c));
+        let next = after.next();
+        let quote = |c: Option<char>| matches!(c, Some('"' | '\''));
+        let after_quote = after.next();
+        if goes_on(next)
+            || (quote(next)
+                && (goes_on(after_quote) || quote(after_quote) || after_quote.is_some_and(part)))
+        {
+            any_below(&line[at..end])?;
+        }
+    }
+    Ok(())
+}
+
+/// That nothing whose path begins so is a person's, or can become one's.
+fn any_below(start: &str) -> Result<(), String> {
+    let (folder, begins) = start.rsplit_once('/').unwrap_or(("", start));
+    // `/` alone in front of a variable says nothing: it may stand in a pattern.
+    if folder.is_empty() && begins.is_empty() {
+        return Ok(());
+    }
+    let folder = PathBuf::from(format!("{folder}/"));
+    // Something that is not there yet: an error where anybody could make it.
+    not_a_persons(&folder.join(".recmcp"), None)?;
+    let Ok(entries) = fs::read_dir(&folder) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(begins) {
+            continue;
+        }
+        let path = entry.path();
+        if PEOPLES
+            .iter()
+            .any(|home| Path::new(home).starts_with(&path))
+            && !begins.is_empty()
+        {
+            return Err(format!("{start}… can become {}", path.display()));
+        }
+        // A terminal's device is whoever's is signed in there, and no file.
+        let about = fs::symlink_metadata(&path).ok();
+        let file = |about: &Metadata| about.is_file() || about.is_dir() || about.is_symlink();
+        if let Some(about) = about.filter(file) {
+            let shared = written_by_a_person(&path, &about, None).map_err(|why| {
+                format!("{start}… can become one that a person has a say in: {why}")
+            })?;
+            if shared && !begins.is_empty() {
+                return Err(format!(
+                    "{start}… can become {}, where anybody can make files",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The digests of services' scripts, by their path without the first `/`.
+type Digests = BTreeMap<String, String>;
+
+/// The digests that Recipe has on record for the scripts of services it
+/// installed for everyone, or that the system's release brought.
+fn recorded() -> Result<Digests, String> {
+    #[derive(Deserialize)]
+    struct Receipt {
+        schema_version: u32,
+        packages: BTreeMap<String, Package>,
+    }
+    #[derive(Deserialize)]
+    struct Package {
+        files: Vec<Vec<Value>>,
+    }
+    let receipt: Option<Receipt> = roots_json(&Path::new("/").join(RECEIPT))?;
+    let Some(receipt) = receipt else {
+        return Ok(Digests::new());
+    };
+    let odd = || format!("/{RECEIPT} is not what this recmcp knows");
+    if receipt.schema_version != 2 {
+        return Err(odd());
+    }
+    let mut found = Digests::new();
+    for package in receipt.packages.values() {
+        // [how much of the path before it stays, the rest, kind and mode, …]:
+        // a file's digest is next, a hard link's comes after its target.
+        let mut path = String::new();
+        for record in &package.files {
+            let (Some(shared), Some(rest), Some(kind)) = (
+                record.first().and_then(Value::as_u64),
+                record.get(1).and_then(Value::as_str),
+                record.get(2).and_then(Value::as_str),
+            ) else {
+                return Err(odd());
+            };
+            let shared = shared as usize;
+            if !path.is_char_boundary(shared) {
+                return Err(odd());
+            }
+            path.truncate(shared);
+            path.push_str(rest);
+            if !path.contains("/init.d/") {
+                continue;
+            }
+            let at = match kind.chars().next() {
+                Some('f') => 3,
+                Some('h') => 4,
+                // A folder, or a link, which no script may be.
+                _ => continue,
+            };
+            if let Some(digest) = record.get(at).and_then(Value::as_str) {
+                found.insert(path.clone(), digest.to_string());
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 // ------------------------------------------------------------------- settings
 
 /// What in `/etc` a grant may set back: how this computer looks and sounds, its
@@ -761,6 +1230,8 @@ fn open(parts: &[&str]) -> bool {
 /// Where recab keeps `/etc`: what the running root ships, and what this
 /// computer made of it.
 const SHIPPED: &str = "/run/recab/booted/etc";
+/// The running root as it ships, with nothing of this computer's in it.
+const BOOTED: &str = "/run/recab/booted";
 const CHANGED: &str = "/var/lib/recab/etc/upper";
 
 /// Whether one setting may go back to what the system ships, under a grant: a
@@ -769,7 +1240,10 @@ const CHANGED: &str = "/var/lib/recab/etc/upper";
 pub(crate) fn setting(path: &str) -> Result<(), Failure> {
     let shown: String = path.chars().filter(|c| !c.is_control()).take(200).collect();
     let no = |why: String| {
-        refused(format!("Nothing was changed: {why}. The person can do it in a terminal: `sudo recab settings reset {shown}`."))
+        refused(format!(
+            "Nothing was changed: {why}. The person can do it in a terminal: `{}`.",
+            as_admin(&format!("recab settings reset {shown}"))
+        ))
     };
     // As it is written: no `..`, no `//`, nothing that another program reads
     // as another path.

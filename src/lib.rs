@@ -21,12 +21,16 @@
 //! | [`clean`] | strangers' text |
 //! | [`account`] | whose rights this process has |
 //! | `grant`, `helper` | with the feature `system`: what a person allowed the agent to change in the system, and the part that runs as root and holds it to that; `limits` is what it leaves to the person at every level |
+//! | `host` | with the feature `system`: systemd or OpenRC, sudo or doas, and the commands a person types for them |
+//! | `openrc`, `apart` | with the feature `system`: what OpenRC says of its services; how the helper gets free of its caller where systemd does not do it |
 //! | `messages`, `qr` | with the feature `system`: messages to the person away from the chat, and the code that sets them up on a phone |
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub mod account;
+#[cfg(feature = "system")]
+mod apart;
 pub mod ask;
 pub mod clean;
 #[cfg(feature = "system")]
@@ -38,12 +42,16 @@ pub mod grant;
 #[cfg(feature = "system")]
 pub mod helper;
 #[cfg(feature = "system")]
+pub mod host;
+#[cfg(feature = "system")]
 mod instructions;
 #[cfg(feature = "system")]
 mod limits;
 pub mod mcp;
 #[cfg(feature = "system")]
 pub mod messages;
+#[cfg(feature = "system")]
+mod openrc;
 pub mod ops;
 mod progress;
 #[cfg(feature = "system")]

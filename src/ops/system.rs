@@ -2,6 +2,8 @@
 //! PLAN.md 3.2: the commands they run, and the program's own answers built from
 //! what those commands and the files say. Behind the feature `system`.
 
+use crate::host::{self, Init};
+use crate::openrc;
 use crate::ops::{
     self, bad_request, failed, readable, tool, wrong, Answer, Argument, Call, Context, Ctx, Kind,
     Op, Prepared, Read, Schema, Single, Trouble, Who, READ_LIMIT,
@@ -9,7 +11,7 @@ use crate::ops::{
 use crate::wire::{EventSink, Failure, FailureKind, RunTask};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 pub static OPS: &[Op] = &[
@@ -425,6 +427,22 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
         "services.do" => {
             let action = call.text("action").unwrap_or_default();
             let unit = call.text("unit").unwrap_or_default();
+            if host::init() == Init::Openrc {
+                // The name begins with a letter, a digit or `_`.
+                let name = openrc::name_of(unit).ok_or_else(|| {
+                    bad_request(format!("`{unit}` is no name of a service here."))
+                })?;
+                let (program, arguments) = match action {
+                    "enable" => ("rc-update", ["add", name, "default"].to_vec()),
+                    "disable" => ("rc-update", ["del", name, "default"].to_vec()),
+                    _ => ("rc-service", vec![name, action]),
+                };
+                return Ok(read(
+                    Path::new(&tool(program)),
+                    words(&arguments),
+                    Single::Nothing,
+                ));
+            }
             // `--` keeps a unit from ever being read as an option.
             read(
                 Path::new(&tool("systemctl")),
@@ -706,13 +724,20 @@ pub(crate) fn failed_units(said: &str) -> Vec<String> {
 }
 
 fn about(read: &Ctx, ab: bool) -> Result<Value, Failure> {
-    let systemctl = tool("systemctl");
-    let mut listed = vec![systemctl.as_str()];
-    listed.extend(FAILED_SERVICES);
-    let failed = read
-        .run(&listed)
-        .map(|out| failed_units(&out.stdout))
-        .unwrap_or_default();
+    let failed = if host::init() == Init::Openrc {
+        let crashed = crashed(read);
+        openrc::names()
+            .into_iter()
+            .filter(|name| openrc::state(name, &crashed).0 == "failed")
+            .collect()
+    } else {
+        let systemctl = tool("systemctl");
+        let mut listed = vec![systemctl.as_str()];
+        listed.extend(FAILED_SERVICES);
+        read.run(&listed)
+            .map(|out| failed_units(&out.stdout))
+            .unwrap_or_default()
+    };
     let memory = meminfo();
     let about = About {
         host: file("/etc/hostname")
@@ -932,7 +957,48 @@ fn template_of(unit: &str) -> Option<String> {
     Some(format!("{name}@.{kind}"))
 }
 
+/// The services of OpenRC whose program is gone, though nobody stopped it.
+/// `rc-status` says it, and ends with 1 and says nothing where there is none.
+fn crashed(read: &Ctx) -> BTreeSet<String> {
+    let program = tool("rc-status");
+    read.try_run(&[program.as_str(), openrc::CRASHED])
+        .map(|out| out.stdout.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// [`services`] where OpenRC runs the system. No script runs for it.
+fn services_on_openrc(read: &Ctx, port_used: Option<u16>) -> Result<Value, Failure> {
+    let crashed = crashed(read);
+    let listener =
+        port_used.and_then(|port| listener_group(read, port, |last| last.starts_with("openrc.")));
+    let services = openrc::names()
+        .into_iter()
+        .map(|name| {
+            let (active, sub) = openrc::state(&name, &crashed);
+            Service {
+                description: openrc::description(&name),
+                active: active.to_string(),
+                sub: sub.to_string(),
+                enabled: openrc::enabled(&name).to_string(),
+                carries_page: carries_by_name(&format!("{name}.service"))
+                    || listener
+                        .as_deref()
+                        .and_then(|group| group.strip_prefix("openrc."))
+                        == Some(name.as_str()),
+                unit: name,
+            }
+        })
+        .collect();
+    value(ServicesList::Available {
+        available: true,
+        services,
+    })
+}
+
 fn services(read: &Ctx, port_used: Option<u16>) -> Result<Value, Failure> {
+    if host::init() == Init::Openrc {
+        return services_on_openrc(read, port_used);
+    }
     let systemctl = tool("systemctl");
     let units = match read.run(&[
         systemctl.as_str(),
@@ -1107,6 +1173,14 @@ fn listener_unit(read: &Ctx, port: u16) -> Option<String> {
             }
         }
     }
+    listener_group(read, port, |last| {
+        last.ends_with(".service") && !last.contains("@.")
+    })
+}
+
+/// The control group of the process that listens on `port`, by the last part of
+/// its name, where that is one that `wanted` takes.
+fn listener_group(read: &Ctx, port: u16, wanted: impl Fn(&str) -> bool) -> Option<String> {
     let filter = format!("sport = :{port}");
     let ss = tool("ss");
     let out = read
@@ -1124,7 +1198,7 @@ fn listener_unit(read: &Ctx, port: u16) -> Option<String> {
     groups
         .lines()
         .filter_map(|line| line.rsplit('/').next())
-        .find(|last| last.ends_with(".service") && !last.contains("@."))
+        .find(|last| wanted(last))
         .map(str::to_string)
 }
 
@@ -1803,7 +1877,7 @@ pub struct WhoElse {
     pub since: u64,
 }
 
-/// `services.list`: what systemd has, and what of it carries this page.
+/// `services.list`: what systemd or OpenRC has, and what of it carries this page.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ServicesList {

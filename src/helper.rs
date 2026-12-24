@@ -1,8 +1,8 @@
 //! Root's helper: the only way from an agent to a change of the system, and
 //! what holds it to its grant. Behind the feature `system`.
 //!
-//! `recmcp root-helper` ([`main`]) is started by `sudo -n` for an account that
-//! has a grant ([`crate::grant`]). It takes one request, a JSON line on
+//! `recmcp root-helper` ([`main`]) is started by `sudo -n`, or `doas -n` where
+//! OpenRC runs the system, for an account that has a grant ([`crate::grant`]). It takes one request, a JSON line on
 //! standard input, gives one answer, a JSON line on standard output, and ends:
 //!
 //! ```text
@@ -22,9 +22,11 @@
 //! What sudo starts is also still in the caller's hands: in their session,
 //! where they can stop it or end it, with their scheduling. So it decides
 //! nothing. It learns the account from sudo and passes the whole request on to
-//! a unit of the system manager, which is `recmcp root-helper UID`. Grant,
-//! lock, checks and the change itself are all there, and nothing there waits
-//! for the caller.
+//! `recmcp root-helper UID`: on systemd in a unit of the system manager, on
+//! OpenRC in a process that first gets out of the caller's reach
+//! ([`crate::apart`]). Grant, lock, checks and the change itself are all there,
+//! and nothing there waits for the caller. The rule of an account does not let
+//! it start that one: it allows `root-helper` with no number after it.
 //!
 //! A change is a run, which goes on by itself, or a command that has ended when
 //! the answer comes ([`Prepared::Read`] that changes something). Both take the
@@ -35,9 +37,11 @@
 //! [`read`], [`may`], `start`, `change` and `stop` are the other side: what the
 //! server does to ask the helper.
 
-use crate::account::euid;
+use crate::account::{euid, USUAL_PATH};
+use crate::apart;
 use crate::ask::Allowed;
 use crate::grant::{self, note, root_alone, Grant, Level, Roots, HELPER};
+use crate::host::{self, as_admin, Admin, Init};
 use crate::limits;
 use crate::ops::{self, bad_request, failed, Context, Op, Prepared};
 use crate::run::{self, Beginner, Whose};
@@ -48,6 +52,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
@@ -146,7 +151,7 @@ const SPARE: &str = "/run/recab/other";
 pub(crate) const STORE: &str = "/var/lib/recipe";
 
 /// Recipe's record of what is installed for everyone, in the root it is in.
-const RECEIPT: &str = "usr/lib/recipe/system.json";
+pub(crate) const RECEIPT: &str = "usr/lib/recipe/system.json";
 
 /// What the helper is asked.
 #[derive(Serialize, Deserialize)]
@@ -196,7 +201,7 @@ fn row(name: &str, args: &Value) -> Result<(&'static Op, Level), Failure> {
     let (Some((_, two, one, arguments)), Some(op)) = (found, op) else {
         return Err(Failure::new(
             FailureKind::NeedsAdmin,
-            format!("Nothing was changed: no grant of this recmcp covers `{}`. The person can do it, with sudo in a terminal or in the web console.", shown(name)),
+            format!("Nothing was changed: no grant of this recmcp covers `{}`. The person can do it, with {} in a terminal or in the web console.", shown(name), host::admin().name()),
         ));
     };
     let needed = match grant::roots().map_err(|why| refused(format!("Nothing was changed: {why}.")))? {
@@ -259,13 +264,13 @@ fn shown(text: &str) -> String {
 
 // ------------------------------------------------------------------ the helper
 
-/// `recmcp root-helper`, which sudo starts, and with the number of the account
-/// what that starts in a unit.
+/// `recmcp root-helper`, which sudo or doas starts, and with the number of the
+/// account what that starts apart from the caller.
 pub fn main(account: Option<u32>) -> anyhow::Result<()> {
     let mut after = None;
     let line = match account {
         None => pass_on(),
-        Some(_) => answer(account).map(|done| {
+        Some(_) => apart().and_then(|()| answer(account)).map(|done| {
             after = done.after;
             Answer::Ok(done.value).line()
         }),
@@ -281,6 +286,16 @@ pub fn main(account: Option<u32>) -> anyhow::Result<()> {
         restart.go();
     }
     Ok(())
+}
+
+/// Out of the caller's reach, before anything is read. On systemd the unit is.
+fn apart() -> Result<(), Failure> {
+    if host::init() == Init::Systemd {
+        return Ok(());
+    }
+    apart::settle().map_err(|why| {
+        refused(format!("Nothing was changed: {why}. An agent that was started without this, in an ordinary session, can ask again. The person can also do it with {} in a terminal.", host::admin().name()))
+    })
 }
 
 /// What came of a request: the answer, and what is done once it is out.
@@ -342,18 +357,24 @@ fn at_most(seconds: u32) {
 }
 
 /// The account that asks. Sudo says it in a variable that it sets itself,
-/// whatever the caller had in it; to the unit it is `named`.
+/// whatever the caller had in it, and doas in another one; to what they start
+/// for it, it is `named`.
 fn who_asks(named: Option<u32>) -> Result<u32, Failure> {
     let (mut real, mut effective, mut saved) = (1, 1, 1);
     let read = unsafe { libc::getresuid(&mut real, &mut effective, &mut saved) };
     let uid = named
-        .or_else(|| std::env::var("SUDO_UID").ok()?.parse().ok())
+        .or_else(|| match host::admin() {
+            Admin::Sudo => std::env::var("SUDO_UID").ok()?.parse().ok(),
+            Admin::Doas => grant::account_of(None).ok().map(|(uid, _)| uid),
+        })
         .filter(|uid| *uid != 0);
     match uid {
         Some(uid) if read == 0 && [real, effective, saved] == [0; 3] => Ok(uid),
         _ => Err(refused(format!(
-            "This is the part of recmcp that runs as root for an agent. recmcp starts it itself, as `sudo -n {} {HELPER}`, for an account that has a grant: `sudo recmcp allow`.",
-            crate::program().display()
+            "This is the part of recmcp that runs as root for an agent. recmcp starts it itself, as `{} -n {} {HELPER}`, for an account that has a grant: `{}`.",
+            host::admin().name(),
+            crate::program().display(),
+            as_admin("recmcp allow")
         ))),
     }
 }
@@ -364,11 +385,19 @@ fn who_asks(named: Option<u32>) -> Result<u32, Failure> {
 fn pass_on() -> Result<Vec<u8>, Failure> {
     // `poll` calls a terminal ready that then lets a read wait for ever.
     at_most(TALKING);
+    let openrc = host::init() == Init::Openrc;
+    if openrc {
+        // Else the caller's limits could keep even the next steps from working.
+        apart::loosen();
+    }
     let uid = who_asks(None)?;
-    grant::systemd().map_err(|why| refused(format!("Nothing was changed: {why}.")))?;
+    grant::can_work().map_err(|why| refused(format!("Nothing was changed: {why}.")))?;
     let mut request = hear()?;
     at_most(if compares(&request) { WAITING_FOR_COMPARING } else { WAITING });
     request.push(b'\n');
+    if openrc {
+        return pass_on_apart(uid, &request);
+    }
     let command = [
         ops::tool("systemd-run"),
         "--quiet".to_string(),
@@ -422,6 +451,50 @@ fn pass_on() -> Result<Vec<u8>, Failure> {
         "The system manager gave no answer. It said: {}\nWhat was asked for may have started: look at the list of runs before you ask again.",
         ops::tail(&said).unwrap_or_else(|| "nothing".to_string())
     )))
+}
+
+/// The same where no system manager does it. What starts here has a session of
+/// its own before it is this program, and none of this environment; the rest it
+/// leaves behind itself, before it reads the request. It is not waited for, and
+/// needs nobody to read its answer.
+fn pass_on_apart(uid: u32, request: &[u8]) -> Result<Vec<u8>, Failure> {
+    let program = crate::program();
+    let mut command = Command::new(program);
+    command
+        .args([HELPER, &uid.to_string()])
+        .env_clear()
+        .envs([
+            ("HOME", "/root"),
+            ("LC_ALL", "C.UTF-8"),
+            ("PATH", USUAL_PATH),
+        ])
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    unsafe {
+        command.pre_exec(|| match libc::setsid() {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    let mut helper = command.spawn().map_err(|error| {
+        failed(format!(
+            "Nothing was changed: {} could not start: {error}",
+            program.display()
+        ))
+    })?;
+    if let Some(mut input) = helper.stdin.take() {
+        let _ = input.write_all(request);
+    }
+    let mut line = Vec::new();
+    if let Some(output) = helper.stdout.take() {
+        let _ = BufReader::new(output).read_until(b'\n', &mut line);
+    }
+    if line.ends_with(b"\n") {
+        return Ok(line);
+    }
+    Err(failed("The helper ended without an answer. What was asked for may have started: look at the list of runs before you ask again."))
 }
 
 /// Whether the request is one of the reads of both roots in full.
@@ -659,8 +732,9 @@ fn changes_settings(op: &str, args: &Value) -> bool {
 fn save_settings(uid: u32, context: &Context) -> Result<bool, Failure> {
     let not = |why: &str| {
         refused(format!(
-            "Nothing was changed: the settings in /etc could not be saved first, because {}. The person can make this change with sudo in a terminal.",
-            why.trim_end_matches('.')
+            "Nothing was changed: the settings in /etc could not be saved first, because {}. The person can make this change with {} in a terminal.",
+            why.trim_end_matches('.'),
+            host::admin().name()
         ))
     };
     // A time in the future counts as old: the clock was set back.
@@ -771,8 +845,9 @@ pub(crate) fn everyone_source(args: &Value) -> Result<(), String> {
     if let Some(address) = args["address"].as_str() {
         if !address.starts_with("https://") {
             return Err(format!(
-                "a source for everyone is fetched over https only, and `{}` is not: root would take recipes from whoever answers there. Name the address with `https://`, or the person can add it with `sudo recipe source add`",
-                shown(address)
+                "a source for everyone is fetched over https only, and `{}` is not: root would take recipes from whoever answers there. Name the address with `https://`, or the person can add it with `{}`",
+                shown(address),
+                as_admin("recipe source add")
             ));
         }
     }
@@ -788,9 +863,11 @@ pub(crate) fn everyone_source(args: &Value) -> Result<(), String> {
             let name = Path::new(folder).file_name().and_then(|name| name.to_str());
             let way = match (plain, name) {
                 (true, Some(name)) => format!(
-                    "`sudo mkdir -p /usr/local/share/recipes && sudo cp -r {folder} /usr/local/share/recipes/{name}`, and then add the folder `/usr/local/share/recipes/{name}`"
+                    "`{} && {}`, and then add the folder `/usr/local/share/recipes/{name}`",
+                    as_admin("mkdir -p /usr/local/share/recipes"),
+                    as_admin(&format!("cp -r {folder} /usr/local/share/recipes/{name}"))
                 ),
-                _ => "a `sudo cp -r` of the recipes into a folder that is root's alone, such as one under /usr/local/share/recipes, and then add that folder".to_string(),
+                _ => format!("a `{}` of the recipes into a folder that is root's alone, such as one under /usr/local/share/recipes, and then add that folder", as_admin("cp -r")),
             };
             format!(
                 "the folder {} is not root's alone, and {why}. Recipe would run its recipes as root for everyone, and installs are refused from a folder that others can write. The person's folder stays theirs: copy the recipes into a folder that is root's alone and add that. `put_recipe` puts one recipe into the system's own recipes instead. The person can copy with {way}",
@@ -885,9 +962,10 @@ fn only_roots_recipes(roots: Roots, updated: &[&str]) -> Result<(), Failure> {
             }
         }
     }
+    let with = host::admin().name();
     for path in sources.values() {
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
-        let way = format!("The person can remove that source with `sudo recipe source remove {name}`, or do this themselves with sudo.");
+        let way = format!("The person can remove that source with `{}`, or do this themselves with {with}.", as_admin(&format!("recipe source remove {name}")));
         let file = root_alone(path).map_err(|why| no(format!("{why}. {way}")))?;
         match source(&file)
             .map_err(|why| no(format!("the recipe source {} {why}. {way}", path.display())))?
@@ -901,7 +979,7 @@ fn only_roots_recipes(roots: Roots, updated: &[&str]) -> Result<(), Failure> {
         }
     }
     only_roots(&Path::new(STORE).join("recipes")).map_err(|why| {
-        no(format!("{why}, and the system's own recipes are there. The person can give that back to root, or do this themselves with sudo."))
+        no(format!("{why}, and the system's own recipes are there. The person can give that back to root, or do this themselves with {with}."))
     })?;
 
     /// `other-root.json`: what Recipe writes again after a copy.
@@ -916,7 +994,7 @@ fn only_roots_recipes(roots: Roots, updated: &[&str]) -> Result<(), Failure> {
         #[serde(default)]
         producer_args: Vec<String>,
     }
-    let again = "The person can install it again from a source of the system, or do this themselves with sudo.";
+    let again = format!("The person can install it again from a source of the system, or do this themselves with {with}.");
     // With one root nothing is ever copied over, and Recipe keeps no such record.
     let record: Option<Record> = match roots {
         Roots::Two => roots_json(&Path::new(STORE).join("other-root.json"))
@@ -1012,7 +1090,7 @@ fn recorded_paths(options: &[String]) -> Result<Vec<&Path>, String> {
 }
 
 /// A JSON file of root's; None where there is none.
-fn roots_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+pub(crate) fn roots_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
     let path = root_alone(path)?;
     match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -1244,12 +1322,13 @@ pub(crate) fn stop(id: &str) -> Result<(), Failure> {
 }
 
 fn ask(request: &Request) -> Result<Value, Failure> {
-    // Without a grant sudo has no rule either, and would only write down that
+    // Without a grant there is no rule either, and sudo would only write down that
     // somebody tried.
     let grant = grant_of(euid(), grant::least())?;
+    let with = host::admin().name();
     let program = crate::program().display().to_string();
     let command = [
-        ops::tool("sudo"),
+        ops::tool(with),
         "-n".to_string(),
         program,
         HELPER.to_string(),
@@ -1264,7 +1343,7 @@ fn ask(request: &Request) -> Result<Value, Failure> {
         .spawn()
         .map_err(|error| {
             not(format!(
-                "Nothing was changed: sudo could not start: {error}"
+                "Nothing was changed: {with} could not start: {error}"
             ))
         })?;
     let line = serde_json::to_string(request)
@@ -1279,13 +1358,18 @@ fn ask(request: &Request) -> Result<Value, Failure> {
     match serde_json::from_slice(&out.stdout) {
         Ok(Answer::Ok(value)) => Ok(value),
         Ok(Answer::Failure(failure)) => Err(failure),
-        // As sudo ends when it starts nothing.
+        // As sudo and doas end when they start nothing.
         Err(_) if out.status.code() == Some(1) && out.stdout.is_empty() => Err(Failure {
             kind: FailureKind::NeedsAdmin,
             ..not(format!(
-                "Nothing was changed: sudo did not start the helper. It said: {}\nThe person can write its rule anew: `sudo recmcp allow {}`.",
+                "Nothing was changed: {with} did not start the helper. It said: {}\nThe person can write its rule anew: `{}`.{}",
                 ops::tail(&String::from_utf8_lossy(&out.stderr)).unwrap_or_else(|| "nothing".to_string()),
-                grant.level
+                as_admin(&format!("recmcp allow {}", grant.level)),
+                if host::admin() == Admin::Doas {
+                    " If that changes nothing, a rule that comes after it asks for the password: in doas the last one that fits decides, and the files in /etc/doas.d come in the order of their names."
+                } else {
+                    ""
+                }
             ))
         }),
         Err(_) => Err(not("The helper ended without an answer. What was asked for may have started: look at the list of runs before you ask again.".to_string())),

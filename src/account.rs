@@ -212,7 +212,7 @@ const PROXIES: &[&str] = &[
 ];
 
 /// Where programs are when nothing says it.
-const USUAL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+pub(crate) const USUAL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// The programs Recipe installed for this account, under its home.
 const OWN_PROGRAMS: &str = ".local/share/recipe/profile/bin";
