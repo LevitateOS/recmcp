@@ -80,12 +80,25 @@ if going to the terminal turns out to be a nuisance.
 3. The log: `confirmed by person` becomes `caller says confirmed by person`.
 4. `README.md`, `docs/full-systems.md` and the skills say so.
 
-**`without_copy`, with A:** it stays out of recmcp, as now. When Recipe pauses, the
-agent gets Recipe's facts and both ways on: `prepare_root` with `what` `copy`, or the
-person's `sudo recipe --system … --without-copy`. A window (B) is the only way to have
-it in recmcp with a guarantee. Then `install`, `update` and `remove` for everyone
-take `without_copy`, the helper opens the window for it, and only after the password
-passes `--without-copy` to Recipe.
+**The same for a choice of sides.** `recab.combine` brings both roots' changes
+together. Where both changed the same thing, the side that is not chosen is lost
+from the spare root. So `take_a` and `take_b` are in the helper's list too, and
+`prepare_root` with `take` answers with both sides and the `sudo recab combine
+--take …` command. A combine without a clash loses nothing, and stays under
+`prepare`. In the web console the person chooses the sides themselves
+(`By::Browser`, an administrator's session, which never goes through the helper),
+as they can with `discard` there.
+
+**`without_copy`, with A:** it stays out of recmcp, as now. Recipe copies by itself
+before a change when the spare root is only behind and `copy_when` is
+`before-change`. It pauses (exit 21, `other_root_behind`) when it is set to wait
+some days, when both roots have changes of their own, or when recab cannot tell. The
+agent then gets Recipe's facts and the ways on: `prepare_root` with `what` `copy`
+when the spare root is only behind, `combine` when both have changes, or the
+person's `sudo recipe --system … --without-copy`. A window (B) is the only way to
+have that last one in recmcp with a guarantee. Then `install`, `update` and `remove`
+for everyone take `without_copy`, the helper opens the window for it, and only after
+the password passes `--without-copy` to Recipe.
 
 ## What stays as it is
 
@@ -93,10 +106,9 @@ passes `--without-copy` to Recipe.
   other root) are also only the server's. A password for each would undo what the
   grant is for.
 - **A plain `prepare_root` `copy`** asks nobody, in the chat or in the helper. It
-  overwrites the previous system, which is the way back; `--without-copy` keeps more
-  of it. If one of the two needs the person, it is rather the copy.
+  overwrites the previous system, which is the way back, and is refused when the
+  spare root has changes of its own.
+- **`older` of `recab.boot-other`** (start a spare root that lacks changes) **and
+  `recab.copy-when`** are of the level `change`, with a question from the server.
 
-## For the owner
-
-Should a copy that overwrites the previous system ask the person too? `AGENTS.md`
-says that they choose the moment. Today the agent does.
+Decided by the owner, 2026-12-24: a plain copy over the previous system asks nobody; the `prepare` grant is the yes.

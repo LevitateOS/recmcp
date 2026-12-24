@@ -28,7 +28,7 @@ There is no spare root. `prepare_root(what="update")` installs the release into 
 
 ## Facts
 
-- An update first copies the running root over the spare one. Software changes that Recipe made there go into the release again. It refuses when the spare root has other changes of its own, such as files changed by hand: `root_changes()` lists them, `prepare_root(what="combine")` keeps them, and `discard=true` loses them, after the person says yes.
+- An update first copies the running root over the spare one. Software changes that Recipe made there go into the release again. It refuses when the spare root has other changes of its own, such as files changed by hand: `root_changes()` lists them, `prepare_root(what="combine")` keeps them, and `discard=true` answers with the command that loses them, for the person.
 
 - An update brings settings along: `recab settings restore` brings back the `/etc` that was saved before an update. `sudo recab status` names the saved ones. It is for the person: it changes files that decide who gets in.
 - With one root the person can also do it in a terminal: `recupdate check` asks the update channel, `sudo recupdate apply` installs it.

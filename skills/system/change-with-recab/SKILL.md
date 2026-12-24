@@ -10,7 +10,7 @@ recab keeps two roots, A and B. The running root is read-only. The other, the sp
 ## Steps
 
 1. Read first: `system()`. Its first lines say your level and until when. The steps below need `prepare` for 1 to 3 and `change` for 4 to 6; the person gives them with `sudo recmcp allow prepare` or `sudo recmcp allow change`.
-2. Copy, when you want a fresh start: `prepare_root(what="copy")` makes the spare root a copy of the running one. It returns a run: follow it with `run_status(run="...", wait_secs=30)`. It refuses when the spare root has changes of its own, see below. Without this step, a change of software first copies by itself when the spare root is only behind, and says that the older system is gone.
+2. Copy, when you want a fresh start: `prepare_root(what="copy")` makes the spare root a copy of the running one. It returns a run: follow it with `run_status(run="...", wait_secs=30)`. It refuses when the spare root has changes of its own, see below. Without this step, a change of software first copies by itself when the spare root is only behind and `copy_when` is `before-change`, and says that the older system is gone. Otherwise Recipe pauses and changes nothing when the spare root lacks something of the running one (`other_root_behind`): copy when it is only behind, or combine when both have changes, and make the change again. Going on without the copy is the person's choice, with `sudo recipe --system install micro --without-copy` in a terminal.
 3. Change the spare root:
    - software: `install(names=["micro"], for="everyone")`, `update(for="everyone")` or `remove(names=["micro"], for="everyone")`;
    - a whole new release: see `update-the-system`.
@@ -32,7 +32,7 @@ The one after it goes back to the old root by itself. `system` then lists `root_
 
 ## Facts
 
-- After a change has started and become the default, the spare root holds the previous system: the way back. `prepare_root(what="copy")` and `prepare_root(what="update")` overwrite it, and the previous system is gone. When to do that is the person's choice: at once, after the new root has settled, or just before the next change.
+- After a change has started and become the default, the spare root holds the previous system: the way back. `prepare_root(what="copy")` and `prepare_root(what="update")` overwrite it, and the previous system is gone. With `copy_when` `before-change` the next change of software does it by itself.
 - Software for the person alone, `install` without `for` `everyone`, goes into their own store. It needs no spare root and no restart.
 - Both roots share `/etc` and `/home`. Going back undoes no setting and brings back no file. `undo_settings(path="/etc/chrony.conf")` sets one file back to what the system ships, at the next start. The changed file is moved aside, not deleted.
 - Before the first lasting change of services (`enable`, `disable`) or of the firewall, the settings in `/etc` are saved by themselves. `sudo recab settings restore NAME` brings them back, all of `/etc` as it was; `sudo recab status` lists the names. The person runs it.
@@ -42,6 +42,6 @@ The one after it goes back to the old root by itself. `system` then lists `root_
 - `prepare_root(what="copy", fresh=true)`: making the spare root's file system anew, when it is broken or not this installation's. Everything on it is erased.
 - `prepare_root(what="update", allow_no_unlock=true)`: accepting a release initramfs without the unlock step. On an encrypted installation the spare root then does not start unless the person replaces its initramfs first.
 - A change that was dropped with `--discard-changes` stays dropped: Recipe does not put it into a root again.
-- `copy_when(when="days", days=7)` copies over a spare root that is only behind after 7 days, instead of right before the next change. `copy_when(when="before-change")` is the default. The person is asked, and it needs `change`.
+- `copy_when(when="days", days=7)` copies over a spare root that is only behind after 7 days, instead of right before the next change. Until then a change of software pauses. `copy_when(when="before-change")` is the default. The person is asked, and it needs `change`.
 - `recab status` shows the roots from a shell, `sudo recab changes` what each has of its own, and `recab compare` how alike they are.
 - With one root there is no spare: `install` with `for` `everyone` changes the running system, after the person says yes.

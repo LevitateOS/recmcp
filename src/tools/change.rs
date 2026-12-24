@@ -271,7 +271,7 @@ pub(super) fn copy_when(arguments: &Value, caller: &Caller) -> Out {
         return nothing(format!("It is set so already: the spare root is copied again {}.", words(days)));
     }
     let after = match days {
-        Some(days) => format!("After the spare root has been behind for {days} days, recab copies the running system over it by itself, and the older system it held is gone. Until then a change of a program goes into the older root."),
+        Some(days) => format!("After the spare root has been behind for {days} days, recab copies the running system over it by itself, and the older system it held is gone. Until then Recipe pauses before a change of a program, because the older root lacks something."),
         None => "When the spare root is only behind, the next change of a program first copies the running system over it, and the older system it held is gone then.".to_string(),
     };
     let told = format!(

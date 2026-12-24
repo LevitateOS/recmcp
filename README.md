@@ -167,10 +167,10 @@ against recagent on an installed system.
 `sudo recmcp allow` lists what is given, and `sudo recmcp allow none` takes it
 back. Each change of the running system asks the person in the chat. Where nobody
 can be asked it is refused, and the answer names the command for a terminal.
-No grant covers throwing away what was changed by hand in the spare root
-(`discard`), making its file system anew (`fresh`) or letting an encrypted
-system's initramfs in without its unlock step (`allow_no_unlock`): the answer
-says what would be lost, and the person runs the command with sudo in a terminal.
+No grant covers throwing away what only the spare root has (`discard`), choosing
+which side stays where both roots changed the same thing (`take`), making its
+file system anew (`fresh`) or letting an encrypted system's initramfs in without
+its unlock step (`allow_no_unlock`): the answer says what would be lost, and the person runs the command with sudo in a terminal.
 
 The question is not the limit: every program of that account can use the grant
 without it. The limit is a helper that runs as root with a fixed list of
