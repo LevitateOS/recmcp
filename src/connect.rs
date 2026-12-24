@@ -64,9 +64,19 @@ pub struct Asked {
     #[arg(long)]
     again: bool,
 
-    /// Say only what was changed and what is wrong: for the unit that runs this by itself.
-    #[arg(long)]
+    // systemd runs this by itself from a unit, AcornOS from a login script.
+    #[arg(long, help = quiet_help())]
     quiet: bool,
+}
+
+/// What `--quiet` says of itself.
+fn quiet_help() -> String {
+    let runs = if crate::host::init() == crate::host::Init::Openrc {
+        "login script"
+    } else {
+        "unit"
+    };
+    format!("Say only what was changed and what is wrong: for the {runs} that runs this by itself")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum)]

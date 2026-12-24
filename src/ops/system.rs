@@ -2,6 +2,8 @@
 //! PLAN.md 3.2: the commands they run, and the program's own answers built from
 //! what those commands and the files say. Behind the feature `system`.
 
+use crate::host::{self, Init};
+use crate::openrc;
 use crate::ops::{
     self, bad_request, failed, readable, tool, wrong, Answer, Argument, Call, Context, Ctx, Kind,
     Op, Prepared, Read, Schema, Single, Trouble, Who, READ_LIMIT,
@@ -9,7 +11,7 @@ use crate::ops::{
 use crate::wire::{EventSink, Failure, FailureKind, RunTask};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 pub static OPS: &[Op] = &[
@@ -425,6 +427,20 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
         "services.do" => {
             let action = call.text("action").unwrap_or_default();
             let unit = call.text("unit").unwrap_or_default();
+            if host::init() == Init::Openrc {
+                // The name begins with a letter, a digit or `_`.
+                let name = openrc::name_of(unit).ok_or_else(|| {
+                    bad_request(format!("`{unit}` is no name of a service here."))
+                })?;
+                let (program, arguments) = match action {
+                    "enable" => ("rc-update", ["add", name, "default"].to_vec()),
+                    "disable" => ("rc-update", ["del", name, "default"].to_vec()),
+                    _ => ("rc-service", vec![name, action]),
+                };
+                let mut command = vec![tool(program)];
+                command.extend(words(&arguments));
+                return Ok(Prepared::Read(Read::lasting(command, READ_LIMIT)));
+            }
             // `--` keeps a unit from ever being read as an option.
             read(
                 Path::new(&tool("systemctl")),
@@ -547,16 +563,16 @@ fn run(
 /// What a `logs.read` asks for, checked.
 #[derive(Debug)]
 pub(crate) struct LogQuery {
-    unit: Option<String>,
-    priority: Option<u16>,
-    since: Option<String>,
-    text: Option<String>,
-    before: Option<String>,
-    after: Option<String>,
+    pub(crate) unit: Option<String>,
+    pub(crate) priority: Option<u16>,
+    pub(crate) since: Option<String>,
+    pub(crate) text: Option<String>,
+    pub(crate) before: Option<String>,
+    pub(crate) after: Option<String>,
 }
 
 /// Lines in one page of the journal.
-const PAGE: usize = 200;
+pub(crate) const PAGE: usize = 200;
 
 /// How many more lines than a page are read when older lines are asked for by
 /// time: room for the entries of the cursor's own moment that are newer than it.
@@ -709,13 +725,19 @@ pub(crate) fn failed_units(said: &str) -> Vec<String> {
 }
 
 fn about(read: &Ctx, ab: bool) -> Result<Value, Failure> {
-    let systemctl = tool("systemctl");
-    let mut listed = vec![systemctl.as_str()];
-    listed.extend(FAILED_SERVICES);
-    let failed = read
-        .run(&listed)
-        .map(|out| failed_units(&out.stdout))
-        .unwrap_or_default();
+    let failed = if host::init() == Init::Openrc {
+        failed_on_openrc(crashed(read).unwrap_or_default())
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    } else {
+        let systemctl = tool("systemctl");
+        let mut listed = vec![systemctl.as_str()];
+        listed.extend(FAILED_SERVICES);
+        read.run(&listed)
+            .map(|out| failed_units(&out.stdout))
+            .unwrap_or_default()
+    };
     let memory = meminfo();
     let about = About {
         host: file("/etc/hostname")
@@ -935,7 +957,65 @@ fn template_of(unit: &str) -> Option<String> {
     Some(format!("{name}@.{kind}"))
 }
 
+/// The services of OpenRC whose program is gone, though nobody stopped it.
+/// `rc-status` says it, and ends with 1 and says nothing where there is none.
+pub(crate) fn crashed(read: &Ctx) -> Result<BTreeSet<String>, Failure> {
+    let program = tool("rc-status");
+    let out = read
+        .try_run(&[program.as_str(), openrc::CRASHED])
+        .map_err(Trouble::into_failure)?;
+    let none = out.code == 1 && out.stdout.trim().is_empty() && out.stderr.trim().is_empty();
+    if !out.success() && !none {
+        return Err(ops::what_it_said(&out));
+    }
+    Ok(out.stdout.split_whitespace().map(str::to_string).collect())
+}
+
+/// The services of OpenRC that are failed now, and in which way.
+pub(crate) fn failed_on_openrc(crashed: BTreeSet<String>) -> Vec<(String, &'static str)> {
+    let failures = openrc::Failures::read(crashed);
+    openrc::names()
+        .into_iter()
+        .filter_map(|name| match openrc::state(&name, &failures) {
+            ("failed", how) => Some((name, how)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`services`] where OpenRC runs the system. No script runs for it.
+fn services_on_openrc(read: &Ctx, port_used: Option<u16>) -> Result<Value, Failure> {
+    let failures = openrc::Failures::read(crashed(read).unwrap_or_default());
+    let listener =
+        port_used.and_then(|port| listener_group(read, port, |last| last.starts_with("openrc.")));
+    let services = openrc::names()
+        .into_iter()
+        .map(|name| {
+            let (active, sub) = openrc::state(&name, &failures);
+            Service {
+                description: openrc::description(&name),
+                active: active.to_string(),
+                sub: sub.to_string(),
+                enabled: openrc::enabled(&name).to_string(),
+                carries_page: carries_by_name(&format!("{name}.service"))
+                    || listener
+                        .as_deref()
+                        .and_then(|group| group.strip_prefix("openrc."))
+                        == Some(name.as_str()),
+                unit: name,
+            }
+        })
+        .collect();
+    value(ServicesList::Available {
+        available: true,
+        services,
+    })
+}
+
 fn services(read: &Ctx, port_used: Option<u16>) -> Result<Value, Failure> {
+    if host::init() == Init::Openrc {
+        return services_on_openrc(read, port_used);
+    }
     let systemctl = tool("systemctl");
     let units = match read.run(&[
         systemctl.as_str(),
@@ -1110,6 +1190,14 @@ fn listener_unit(read: &Ctx, port: u16) -> Option<String> {
             }
         }
     }
+    listener_group(read, port, |last| {
+        last.ends_with(".service") && !last.contains("@.")
+    })
+}
+
+/// The control group of the process that listens on `port`, by the last part of
+/// its name, where that is one that `wanted` takes.
+fn listener_group(read: &Ctx, port: u16, wanted: impl Fn(&str) -> bool) -> Option<String> {
     let filter = format!("sport = :{port}");
     let ss = tool("ss");
     let out = read
@@ -1127,13 +1215,43 @@ fn listener_unit(read: &Ctx, port: u16) -> Option<String> {
     groups
         .lines()
         .filter_map(|line| line.rsplit('/').next())
-        .find(|last| last.ends_with(".service") && !last.contains("@."))
+        .find(|last| wanted(last))
         .map(str::to_string)
 }
 
 // ------------------------------------------------------------------- logs.read
 
+/// Said with every line that BusyBox's syslogd wrote. The journal knows itself
+/// who sent a line; this log takes the sender's word for it.
+const UNVERIFIED: &str = "The name before each line is what its sender called itself. This log does not check it: any account of this computer can write a line here under any name.";
+
+/// [`logs`] where OpenRC runs the system.
+fn logs_on_openrc(read: &Ctx, query: &LogQuery) -> Result<Value, Failure> {
+    match crate::syslog::read(read, query) {
+        Ok(found) => value(LogsRead::Available {
+            available: true,
+            partial: found.only_since.is_some(),
+            lines: found.lines,
+            note: Some(match found.only_since {
+                Some(since) => format!(
+                    "{UNVERIFIED} Looking through the log took too long, so what is older than {} was left out. A later `time` helps.",
+                    crate::grant::moment(since)
+                ),
+                None => UNVERIFIED.to_string(),
+            }),
+        }),
+        Err(Ok(why)) => value(LogsRead::Missing {
+            available: false,
+            why,
+        }),
+        Err(Err(failure)) => Err(failure),
+    }
+}
+
 fn logs(read: &Ctx, query: &LogQuery) -> Result<Value, Failure> {
+    if host::init() == Init::Openrc {
+        return logs_on_openrc(read, query);
+    }
     // Older lines under a time filter other than `boot` are read by time.
     let moment = match (&query.before, query.since.as_deref()) {
         (Some(cursor), Some(since)) if since != "boot" => Some(cursor_moment(read, cursor)?),
@@ -1238,6 +1356,7 @@ fn logs(read: &Ctx, query: &LogQuery) -> Result<Value, Failure> {
         available: true,
         partial,
         lines,
+        note: None,
     })
 }
 
@@ -1245,7 +1364,7 @@ fn logs(read: &Ctx, query: &LogQuery) -> Result<Value, Failure> {
 /// is not an answer. Longer than this, it is cut, with a sign.
 const LINE_BYTES: usize = 32 * 1024;
 
-fn shortened(mut text: String) -> String {
+pub(crate) fn shortened(mut text: String) -> String {
     if text.len() <= LINE_BYTES {
         return text;
     }
@@ -1806,7 +1925,7 @@ pub struct WhoElse {
     pub since: u64,
 }
 
-/// `services.list`: what systemd has, and what of it carries this page.
+/// `services.list`: what systemd or OpenRC has, and what of it carries this page.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ServicesList {
@@ -1838,6 +1957,9 @@ pub enum LogsRead {
         /// True when a person sees less than root sees.
         partial: bool,
         lines: Vec<LogLine>,
+        /// What a reader has to know of these lines, where there is something.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// No journal, or nothing could be read.
     Missing { available: bool, why: String },
@@ -1850,6 +1972,8 @@ pub struct LogLine {
     pub at: u64,
     /// 0 to 7, as journalctl numbers them.
     pub priority: u8,
+    /// Who sent it: from the journal, which knows, or on OpenRC what the sender
+    /// called itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
     pub text: String,

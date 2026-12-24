@@ -22,7 +22,7 @@ A recipe of your own installs for this account only, from a folder you added.
 
 The system's own recipe folder, `/var/lib/recipe/recipes`, is root's: Recipe reads it as `local` for everyone, and a folder of yours is never one of the system's sources.
 
-1. Write and check the recipe as above. A program that runs at boot is a `kind: "system"` recipe with the output `system` and its files under `usr/`: see `read_recipe(name="web-console", for="everyone", text=true)`, which places its program and units and enables its unit with a link under `etc/systemd/system/` in its system tree.
+1. Write and check the recipe as above. A program that runs at boot is a `kind: "system"` recipe with the output `system`, its program under `usr/` and, in its system tree, what starts it. Under systemd that is a unit, enabled with a link under `etc/systemd/system/`: `read_recipe(name="web-console", for="everyone", text=true)` shows one on EmberOS. Under OpenRC (AcornOS) it is a script `etc/init.d/NAME`, enabled with a link `etc/runlevels/default/NAME`.
 2. `put_recipe(file="/home/you/recipes/NAME.rhai")`. Recipe validates it as this account, and the person is asked, with its SHA-256 and the hosts it may reach. It needs the level `change`. A recipe of that name there is replaced; to change it later, put it again.
 3. `install(names=["local:NAME"], for="everyone")`: into the spare root where there are two, then `start_root` and `restart` (see `change-with-recab`).
 

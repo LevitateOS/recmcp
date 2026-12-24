@@ -2,10 +2,14 @@
 
 Design, 2026-12-15, accepted by the owner the same day. Built on 2026-12-17: the
 three levels, the helper, the tools of section 4 and the instructions, for
-systems that run systemd. Not built: AcornOS (OpenRC, `doas`), a page for the
-grant, and what section 7 calls later. Section 3 also says where what is built
-is narrower than what was designed.
+systems that run systemd, and since 2026-12-24 for AcornOS (OpenRC, `doas`). Not
+built: a page for the grant, and what section 7 calls later. Section 3 also says
+where what is built is narrower than what was designed.
 What still needs `sudo`, because no tool does it yet, is in `docs/gaps.md`.
+
+The commands here are those of the systemd systems. On AcornOS `doas` stands for
+`sudo`, and `rc-service` and `rc-update` for `systemctl`; what else differs
+there is in `docs/acornos.md`.
 
 recmcp is the MCP server of AcornOCI, the container system. This design brings it
 to LevitateOS, EmberOS and AcornOS, which are made to be run by the person's own
@@ -46,12 +50,14 @@ logs, disks and the firewall.
   `--for 30d` and `--until-removed` are longer, `sudo recmcp allow none` takes it
   back, and `sudo recmcp allow` lists what is given.
 - The grant names one account. It is a root-owned file in `/var/lib/recmcp/`: both
-  roots share it, and no restored `/etc` brings it back. A sudo rule lets that
-  account start the root helper and nothing else.
-- The helper works in a unit of systemd, out of the account's reach, and reads the
-  grant there right before each operation. It knows the fixed list of operations,
+  roots share it, and no restored `/etc` brings it back. A rule of sudo (of doas
+  on AcornOS) lets that account start the root helper and nothing else.
+- The helper works out of the account's reach (in a unit of systemd; on AcornOS
+  it detaches itself) and reads the grant there right before each operation. It knows the fixed list of operations,
   checks every argument itself, and takes no command lines.
-- Each grant, run, stop and refusal without a grant is a line in the system log.
+- Each grant, run, stop and refusal without a grant is a line in the system log,
+  and on AcornOS also in `/var/log/recmcp.log` (`root:wheel` 0640, renamed to
+  `recmcp.log.1` at 1 MB).
 - `prepare` installs only from the system's own recipe sources, because
   `recipe --system` reads no others. A recipe the agent wrote can be installed
   for the person, not for the system. Adding a system source stays with the
@@ -81,7 +87,8 @@ The helper runs as root for a caller who may be hostile, and some operations giv
 away more than their row in the table says. These stay with the person, and each
 refusal names the command (`src/limits.rs`):
 
-- **Services.** Templates, because the part after `@` goes into a command of
+- **Services** (AcornOS has its own list and a stricter rule, `docs/acornos.md`).
+  Templates, because the part after `@` goes into a command of
   root's. The parts of systemd, D-Bus, polkit, accounts, the audit and system
   logs, and everything of ours (`rec*`): they hold recmcp to its grant and write
   down what it did. Other programs that load firewall rules, and stopping or
@@ -110,7 +117,8 @@ refusal names the command (`src/limits.rs`):
   It runs by itself after every proven start. `system` reads the loader, Secure
   Boot and the key (`part` `boot`), and says when the person should run it.
 - **The next root.** Only one that recab finds fit to start. `--unchecked` stays
-  with the person.
+  with the person. A root that only lacks changes of the running system starts
+  with `older`, after a question that names them.
 - **A restart** is refused while a change is going on, also one the person started
   in a terminal: the helper takes the locks of recab and Recipe and holds them
   until the restart. It is refused in the first two minutes after a start too, so
@@ -133,7 +141,7 @@ If the account can use `sudo` without a password, no level means anything. The
 
 ## 4. The tools
 
-Twenty-four, and two for the pages. Twelve are AcornOCI's: `show`, `find_recipes`, `read_recipe`,
+Twenty-six, and two for the pages. Twelve are AcornOCI's: `show`, `find_recipes`, `read_recipe`,
 `installed`, `history`, `install`, `update`, `remove`, `change_sources`, `clean_up`,
 `run_status` and `stop_run`. `install`, `update`, `remove`, `history`, `change_sources` and `clean_up` get `for`: `me` or
 `everyone`. For everyone `change_sources` is level `change` and asked every time
@@ -145,8 +153,10 @@ level `prepare` and asks nobody, and takes no `name`.
 | `system` | Facts: what this computer is, what needs attention, roots, release, services, disks, network, and the level this agent has | look |
 | `logs` | Reads logs by service, time, importance and text | look |
 | `recover` | Finishes or undoes a system change that a power cut or a crash cut off (`recipe --system recover`, never `--abandon`) | prepare, and change with one root (asked) |
-| `prepare_root` | Fills the spare root: a copy of the running one, or the newest release. With one root: installs the newest release into the running system (`recupdate apply`), asked every time | prepare, and change with one root |
+| `root_changes` | What each root has that the other lacks, hand changes included, and what a combine would do | prepare |
+| `prepare_root` | Fills the spare root: a copy of the running one, both roots combined, or the newest release. With one root: installs the newest release into the running system (`recupdate apply`), asked every time | prepare, and change with one root |
 | `start_root` | Starts the spare root at the next boot, once; takes that back; or keeps the running root as the default | change |
+| `copy_when` | Sets when a spare root that is only behind is copied over by itself | change |
 | `undo_settings` | Sets one file in `/etc` back to what the system ships; applies at the next boot | change |
 | `service` | Starts, stops, restarts, enables or disables a service | change |
 | `firewall` | Opens or closes a port or a service | change |
@@ -174,8 +184,10 @@ and that `system` is the first call. The rest says:
 1. Read `system` first. It names what needs attention.
 2. Change the spare root, not the running one. Nothing there is active until the
    computer starts into it.
-3. Copy first when the spare root is older than the running one. `prepare_root`
-   refuses to discard changes somebody made there by hand, unless told to.
+3. A spare root that is only behind is copied over before the next change. One
+   with changes of its own is not overwritten: `root_changes` lists them and
+   `prepare_root` can combine both. Only the person can drop them, or choose a
+   side where both roots changed the same thing, with sudo in a terminal.
 4. `/etc` and `/home` are shared. Going back to the other root does not undo a
    setting or bring back a file.
 5. After a restart, read `system` again and compare.
@@ -197,10 +209,12 @@ that hangs very early still needs the power button.
 - **look**: as on AcornOCI. Each install, update or removal of the person's own
   software is a question.
 - **prepare**: no question for each change, because the grant was the yes and the
-  result can be thrown away. Three exceptions: discarding hand-made changes in
-  the spare root, making its file system anew (`fresh`) and accepting an
-  initramfs without the unlock step of an encrypted installation
-  (`allow_no_unlock`) ask, and are refused where nobody can be asked.
+  result can be thrown away. Four things no grant covers: discarding what only
+  the spare root has (`discard`), choosing which side of a clash stays (`take`),
+  making its file system anew (`fresh`) and accepting an initramfs without the
+  unlock step of an encrypted installation (`allow_no_unlock`). The tools and
+  root's helper refuse them and name the command, and the person runs it with
+  sudo in a terminal.
 - **change**: always a question, with the facts. Stopping SSH, closing its port or
   the connection in use says so in the question (recweb REQ-14).
 - **Nobody there**, as in a scheduled job: `prepare` works, on two roots. What needs a question is
@@ -225,8 +239,8 @@ what the caller says. recweb and the desktop apps show the same runs.
 `claude mcp add --scope user basalt -- ssh basalt recmcp`.
 
 **Order**
-1. LevitateOS and EmberOS. AcornOS follows: recweb's operations know systemd only,
-   and the helper has to work with `doas` and OpenRC.
+1. LevitateOS and EmberOS. AcornOS followed: recweb's operations knew systemd
+   only, and the helper had to work with `doas` and OpenRC (`docs/acornos.md`).
 2. `look` and `prepare` first, then `change`.
 3. Nothing is pushed while an image build runs, because every push to a pinned
    repository stops it.

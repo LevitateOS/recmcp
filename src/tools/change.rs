@@ -1,4 +1,5 @@
-//! The tools of the level `change`: the root that starts next, one setting
+//! The tools of the level `change`: the root that starts next, when the spare
+//! root is copied again, one setting
 //! back to what the system ships, a service, the firewall, a restart. Behind the
 //! feature `system`.
 //!
@@ -8,14 +9,14 @@
 //! is missing; that there is nothing to do; and only then the question.
 
 use super::spare::Spare;
-use super::system::{network, status};
+use super::system::{changes_in, listed, network, root_read, status};
 use super::{
     account_name, args, bad, confirmed_name, confirmed_words, failed, go, op_named, plain_word,
     question, read, refused, reply, text_of, texts_of, word, Caller, Doc, Out, Plan, Stop,
 };
 use crate::ask::{in_terminal, ConfirmedBy, Question};
 use crate::grant::{self, Roots};
-use crate::ops;
+use crate::ops::{self, recab::MOST_DAYS};
 use crate::wire::Failure;
 use crate::{helper, limits, mcp, run};
 use serde_json::{json, Value};
@@ -85,9 +86,14 @@ fn nothing(text: String) -> Out {
 // ------------------------------------------------------------------ start_root
 
 pub(super) fn start_root(arguments: &Value, caller: &Caller) -> Out {
-    let a = args(arguments, "start_root", &["what"])?;
+    let a = args(arguments, "start_root", &["what", "older"])?;
     let what = a.need("what")?.to_string();
+    let older = a.flag("older")?;
+    if older && what != "next" {
+        return Err(bad("`older` goes with `what` `next`."));
+    }
     let (name, change) = match what.as_str() {
+        "next" if older => ("recab.boot-other", json!({"older": true})),
         "next" => ("recab.boot-other", json!({})),
         "cancel" => ("recab.boot-other", json!({"cancel": true})),
         "keep" => ("recab.keep", json!({})),
@@ -136,9 +142,29 @@ pub(super) fn start_root(arguments: &Value, caller: &Caller) -> Out {
                 ),
                 None => holds,
             };
+            // recab's own rule: with the running root as the default, a root
+            // that lacks its changes starts only when that is said.
+            let mut missing = Vec::new();
+            if default == booted && matches!(text_of(&s, "relation").as_str(), "behind" | "both" | "unknown") {
+                match root_read(caller, &grant::standing(), "recab.changes") {
+                    Ok(answer) => missing = changes_in(&answer["changes"], &booted),
+                    Err(why) if older => missing = vec![format!("which ones could not be read: {why}")],
+                    // recab looks itself before it picks the root.
+                    Err(_) => {}
+                }
+            }
+            if !older && !missing.is_empty() {
+                return Err(refused(format!(
+                    "Nothing was changed: root {other} is older, it does not have these changes of root {booted}:\n{}`prepare_root` with `what` `copy` makes it the same as the running system, `what` `combine` does that and keeps what only root {other} has, and `older` true starts it as it is, if the person wants the older system.",
+                    listed(&missing, 8)
+                )));
+            }
             let mut told = format!(
                 "Start the spare root of {here} at the next start, once:\nRoot {other}. {about}\n"
             );
+            if !missing.is_empty() {
+                told.push_str(&format!("It is older: it does not have these changes of root {booted}, so they are not there while it runs:\n{}", listed(&missing, 8)));
+            }
             if s["other_changed"].as_bool() == Some(true) {
                 told.push_str("Somebody changed it by hand since recab or Recipe last wrote it.\n");
             }
@@ -217,6 +243,51 @@ pub(super) fn start_root(arguments: &Value, caller: &Caller) -> Out {
     }
 }
 
+// ------------------------------------------------------------------ copy_when
+
+pub(super) fn copy_when(arguments: &Value, caller: &Caller) -> Out {
+    let a = args(arguments, "copy_when", &["when", "days"])?;
+    let days = match (a.need("when")?, &arguments["days"]) {
+        ("before-change", Value::Null) => None,
+        ("days", days) if days.is_u64() => days.as_u64(),
+        ("before-change", _) => return Err(bad("`days` goes with `when` `days`.")),
+        ("days", _) => return Err(bad(format!("`when` `days` needs `days`, a whole number from 1 to {MOST_DAYS}."))),
+        _ => return Err(bad("`when` is `before-change` or `days`.")),
+    };
+    let change = match days {
+        Some(days) => json!({"days": days}),
+        None => json!({}),
+    };
+    let plan = may(caller, "recab.copy-when", change)?;
+    let s = status(caller, &grant::standing()).map_err(|why| {
+        refused(format!("Nothing was changed: recab's state could not be read, so the person could not be told what is set now. {why}"))
+    })?;
+    let words = |days: Option<u64>| match days {
+        Some(days) => format!("{days} days after the spare root falls behind"),
+        None => "right before the next change of a program".to_string(),
+    };
+    let now = s["copy_when"]["days"].as_u64();
+    if now == days {
+        return nothing(format!("It is set so already: the spare root is copied again {}.", words(days)));
+    }
+    let after = match days {
+        Some(days) => format!("After the spare root has been behind for {days} days, recab copies the running system over it by itself, and the older system it held is gone. Until then Recipe pauses before a change of a program, because the older root lacks something."),
+        None => "When the spare root is only behind, the next change of a program first copies the running system over it, and the older system it held is gone then.".to_string(),
+    };
+    let told = format!(
+        "Set when {} copies the running system over the spare root:\n{}, instead of {}.\n{after}",
+        mcp::system(),
+        words(days),
+        words(now)
+    );
+    let (_, confirmed) = ask_and_do(caller, "copy_when", plan, told, "Set it", "Leave it as it is")?;
+    done(
+        &[format!("The spare root is copied again {}.", words(days))],
+        confirmed,
+        "set",
+    )
+}
+
 // --------------------------------------------------------------- undo_settings
 
 pub(super) fn undo_settings(arguments: &Value, caller: &Caller) -> Out {
@@ -252,10 +323,14 @@ pub(super) fn undo_settings(arguments: &Value, caller: &Caller) -> Out {
 
 // --------------------------------------------------------------------- service
 
+/// A service's name without systemd's suffix, which OpenRC does not have.
+fn plain_name(unit: &str) -> &str {
+    unit.strip_suffix(".service").unwrap_or(unit)
+}
+
 /// What stops when this service does, where everybody would want to know.
 fn ends_with(unit: &str) -> Option<&'static str> {
-    let name = unit.strip_suffix(".service").unwrap_or(unit);
-    match name {
+    match plain_name(unit) {
         "sshd" | "ssh" | "dropbear" => {
             Some("Nobody can sign in over SSH any more. Connections that are open can end too.")
         }
@@ -365,18 +440,18 @@ pub(super) fn service(arguments: &Value, caller: &Caller) -> Out {
             ));
         }
         if crate::connection().is_some()
-            && matches!(
-                id.as_str(),
-                "sshd.service" | "ssh.service" | "NetworkManager.service"
-            )
+            && matches!(plain_name(&id), "sshd" | "ssh" | "NetworkManager")
         {
             told.push_str("\nThe agent that asks this is itself connected over SSH.");
         }
-    } else if matches!(id.as_str(), "sshd.service" | "ssh.service") {
+    } else if matches!(plain_name(&id), "sshd" | "ssh") {
         told.push_str("\nPeople with an account here can then sign in over the network.");
     }
     let (_, confirmed) = ask_and_do(caller, "service", plan, told, yes, no)?;
-    let mut lines = vec![format!("`systemctl {action} {id}` went well.")];
+    let mut lines = vec![format!(
+        "`{}` went well.",
+        crate::host::service_command(&action, &id)
+    )];
     lines.push(format!("`logs` with `service` `{id}` shows what it says."));
     done(&lines, confirmed, &action)
 }

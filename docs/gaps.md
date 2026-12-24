@@ -4,7 +4,8 @@ Written 2026-12-20, from the commands of the rec* programs that administer an
 installed system (Recipe, recab, recupdate, recboot), held against the tools of
 the full-system build and the rows of the helper's `TABLE` (`src/helper.rs`).
 There is no open gap: every command of these programs is either a tool or left
-out on purpose below, and what is left out still needs `sudo` in a terminal.
+out on purpose below, and what is left out still needs `sudo` (on AcornOS
+`doas`) in a terminal.
 
 Not looked at: reclogin, recguest and the programs of the installer (recpart,
 recstrap, reciso).
@@ -19,6 +20,8 @@ the comment above `TABLE` say why they stay with the person.
 - `recab settings save`: no tool; the helper takes one by itself before the
   first lasting change of services or the firewall.
 - `recab boot-other --unchecked`, which starts a root that recab found broken.
+  (`--older`, which starts a sound root that lacks changes, is `start_root` with
+  `older`.)
 - `recab passphrase` (and `--recovery-key`). Decided by the owner, 2026-12-21:
   never an agent. It takes the current passphrase or recovery key and the new
   one, and a new recovery key is shown once, so the agent would see it and it
@@ -33,6 +36,29 @@ the comment above `TABLE` say why they stay with the person.
   runs `sudo recboot refresh`.
 - `undo_settings` for any file outside the short list of looks, sound, language,
   keyboard, time and the terminal's programs.
+
+## On AcornOS
+
+`docs/acornos.md` says how recmcp works there. What stays:
+
+- recagent is not on AcornOS, so no agent starts by itself and there is no
+  `rules`: an alert reaches an agent only while its chat is open.
+- The sender of a log line is not verified there: any account can write a line
+  that looks like a service's. recmcp takes no alert from the log for that
+  reason.
+- A service whose start by hand failed is not marked by OpenRC, so there is no
+  `service_failed` for it: whoever started it gets the error.
+- With one root, `stopped-or-failed` does not say whether a service failed to
+  start or somebody stopped it.
+- The log has no word for an earlier start of the computer, and BusyBox cuts a
+  line at 255 bytes.
+- A second restart within a day of a fallback can tell `root_fell_back` again.
+- A service script somebody wrote by hand stays with the person:
+  `doas rc-service NAME start`.
+- A root that fails before recab runs, in the initramfs, leaves no
+  `fell-back.json`, so there is no `root_fell_back` for it.
+- Whoever has one root has no `prepare`, as on the other systems: a change for
+  everyone is made in the running system, with `change`.
 
 ## No general way
 

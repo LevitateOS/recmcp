@@ -117,16 +117,20 @@ CC_x86_64_unknown_linux_musl=gcc cargo build --release -p recmcp --target x86_64
 ## On a full system
 
 Built with the feature `system`, recmcp serves a whole computer (LevitateOS,
-EmberOS) instead of the container. It is in no release yet. An agent gets it with
+EmberOS, AcornOS) instead of the container. It is in no release yet. An agent gets it with
 `claude mcp add --scope user levitate -- recmcp`. The tools read the system
 (`system`, `logs`, with the boot loader and Secure Boot in `system` with `part` `boot`) and change software for the account alone, asking the person
 each time. To let the agent change the system, the person gives it a level, for 8
-hours unless they say otherwise:
+hours unless they say otherwise.
+
+The commands here are those of the systemd systems. AcornOS runs OpenRC and has
+`doas`, and recmcp says `doas`, `rc-service` and `rc-update` there; what else
+differs is in [docs/acornos.md](docs/acornos.md).
 
 | | Two roots | One root |
 | --- | --- | --- |
-| `sudo recmcp allow prepare` | fills the spare root: `prepare_root`, `recover` (finishes or undoes a system change that a power cut or a crash cut off), and `install`, `update` and `remove` with `for` `everyone`. Nothing there is active until the computer starts into it | there is no spare root, so this level is not given |
-| `sudo recmcp allow change` | also `start_root`, `undo_settings`, `service`, `firewall`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` | `install`, `update`, `remove`, `recover` and `prepare_root` with `what` `update` (`recupdate apply`), in the running system, and `service`, `firewall`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` |
+| `sudo recmcp allow prepare` | reads what each root has of its own (`root_changes`) and fills the spare root: `prepare_root`, `recover` (finishes or undoes a system change that a power cut or a crash cut off), and `install`, `update` and `remove` with `for` `everyone`. Nothing there is active until the computer starts into it | there is no spare root, so this level is not given |
+| `sudo recmcp allow change` | also `start_root`, `copy_when`, `undo_settings`, `service`, `firewall`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` | `install`, `update`, `remove`, `recover` and `prepare_root` with `what` `update` (`recupdate apply`), in the running system, and `service`, `firewall`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` |
 
 With two roots, the settings in `/etc` are saved before the first lasting change
 of services or the firewall (again after an hour without one, or a restart).
@@ -165,11 +169,12 @@ EmberOS carry recagent. The tool was tried against a stand-in; that is no run
 against recagent on an installed system.
 
 `sudo recmcp allow` lists what is given, and `sudo recmcp allow none` takes it
-back. Each change of the running system asks the person in the chat, and so does
-throwing away what was changed by hand in the spare root, making its file system
-anew (`fresh`) and letting an encrypted system's initramfs in without its unlock
-step (`allow_no_unlock`). Where nobody can be
-asked it is refused, and the answer names the command for a terminal.
+back. Each change of the running system asks the person in the chat. Where nobody
+can be asked it is refused, and the answer names the command for a terminal.
+No grant covers throwing away what only the spare root has (`discard`), choosing
+which side stays where both roots changed the same thing (`take`), making its
+file system anew (`fresh`) or letting an encrypted system's initramfs in without
+its unlock step (`allow_no_unlock`): the answer says what would be lost, and the person runs the command with sudo in a terminal.
 
 The question is not the limit: every program of that account can use the grant
 without it. The limit is a helper that runs as root with a fixed list of
@@ -219,7 +224,8 @@ the person's own servers are not touched.
   The files are from the makers' documentation of December 2026; the programs
   themselves were not run with it. Goose is not connected: its settings are YAML,
   which this cannot change without losing the person's comments.
-- A user unit of systemd runs `recmcp connect --quiet` at every login and
+- On AcornOS a script in `/etc/profile.d` runs `recmcp connect --quiet` at each
+  login. On the systemd systems a user unit runs it at every login and
   whenever something changes in a folder where agent programs appear
   (Recipe's `profile` folders first: `~/.local/share/recipe`, `/var/lib/recipe`,
   `/usr/lib/recipe`; then `/usr/bin`, `/usr/local/bin`, `~/.local/bin`, `~/.opencode/bin`, ...), so a
@@ -335,7 +341,7 @@ Only with the feature `system`, and only for 2026-07-28: the extension
 | Event | When |
 | --- | --- |
 | `release_available` | the daily check found a newer release |
-| `service_failed` | a service failed and systemd does not start it again; `service` names one |
+| `service_failed` | a service failed and is not started again; `service` names one |
 | `root_fell_back` | a root did not start well, and recab goes back to the other one |
 | `disk_nearly_full` | a disk of this computer passed 90% |
 
@@ -343,12 +349,22 @@ An event holds names, numbers and times, and never a text from the log: whoever
 wants the reason asks `logs`. What held already when the stream was opened is
 not told, and a service that keeps failing is told once. The first three have a
 cursor, so a host that was away hears what it missed, as far back as the system
-keeps its log. `service_failed` and `root_fell_back` need an account that may
-read that log (the group `systemd-journal` or `wheel`) and a system with
-systemd. `root_fell_back` is there only on a system with two roots, and `system`,
-`start_root`, `restart` and `prepare_root` read the same log for what became of
-the spare root. Where the log does not reach back that far, they say that it
-does not say. There is no `events/poll` and no webhook. With `--dev`,
+keeps its log. On the systemd systems `service_failed` needs an account that may
+read that log (the group `systemd-journal` or `wheel`). `root_fell_back` comes
+from recab's file `/var/lib/recab/fell-back.json`, on systemd also from the
+journal for an older recab, and is there only on a system with two roots.
+`system`, `start_root`, `restart` and `prepare_root` read the log for what became
+of the spare root. Where the log does not reach back that far, they say that it
+does not say.
+
+On AcornOS `service_failed` comes from OpenRC's state: at once for a service that
+did not start when the computer (or a runlevel) started, and within about a
+minute for one whose program is gone. A start by hand that fails is not marked by
+OpenRC and gives no alert: whoever started it gets the error. `failed_at` is when
+it was seen, and there is no cursor: after a broken connection the failures that
+hold now are told. A fallback counts as news for a day there, because no list of
+starts is kept, so a second restart on that day can tell it again
+([docs/acornos.md](docs/acornos.md)). There is no `events/poll` and no webhook. With `--dev`,
 `RECMCP_JOURNALCTL`, `RECMCP_SYSTEMCTL`, `RECMCP_RECUPDATE_STATE`
 and `RECMCP_RELEASE_FILE` name stand-ins.
 
@@ -360,7 +376,7 @@ recmcp as a child, so that this code exists once. Both commands are there only
 with the feature `system`, and neither speaks MCP or needs a session.
 
 `recmcp events` is run by root, or by an account that may read the system's log
-(the group `systemd-journal` or `wheel`). It prints one line of JSON for each
+(the group `systemd-journal` or `wheel`; AcornOS has no recagent to run it). It prints one line of JSON for each
 event, at once:
 
 ```
@@ -375,7 +391,7 @@ it. Then only what is new, as in a stream. It ends with status 0 when its
 standard input closes, and with status 1 and the way on when it may not read the
 log.
 
-`recmcp tell --user NAME` is run by root (`sudo`). It reads a message on standard
+`recmcp tell --user NAME` is run by root (`sudo`, on AcornOS `doas`). It reads a message on standard
 input, cuts it at 1000 characters, and sends it through what `sudo recmcp
 messages ntfy` set up for that account (a name or a number). It takes 15 seconds
 at most.
@@ -397,6 +413,11 @@ it.
 reach what is different through three modules each program brings itself, with
 the same exports: `api.js`, `kit/frame.js` and `kit/shell.js`. A program with
 runs it draws itself says so with `drawOwn` of `kit/run.js`.
+
+The rows `recipe.install`, `recipe.update` and `recipe.remove` take
+`without_copy` (Recipe's `--without-copy`) only for everyone and only from a
+person's browser session (`By::Browser`, recweb). The tools, this program's own
+page and root's helper refuse it: an agent must not skip Recipe's pause.
 
 ## What programs and modules share
 

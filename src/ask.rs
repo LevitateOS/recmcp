@@ -11,6 +11,8 @@
 //! place and in order.
 
 use crate::clean;
+#[cfg(feature = "system")]
+use crate::host::{as_admin, service_command};
 use crate::mcp::{self, Heard};
 use crate::ops::{self, Context, Op, Prepared};
 use crate::run;
@@ -286,12 +288,7 @@ pub fn need(
         })
     };
 
-    // What somebody changed in the spare root by hand cannot be thrown away
-    // again, whatever the grant says. Nor can a file system that is made anew,
-    // or a start without the unlock step of an encrypted installation.
-    let set = |name: &str| binding.args.get(name).and_then(Value::as_bool) == Some(true);
-    let granted = prepares && !(set("discard") || set("fresh") || set("allow_no_unlock"));
-    if granted || unasked(&binding) {
+    if prepares || unasked(&binding) {
         return allowed(ConfirmedBy::Nobody, None);
     }
     let answers = host.answers();
@@ -319,23 +316,13 @@ pub fn need(
         return match caller.side {
             // The host need not have asked anybody before a page's call.
             Side::Page => Err(Failure::new(FailureKind::AskAgent, wish(&binding)).into()),
-            // A grant is not a yes to these: the running system, or a loss that
-            // nobody can undo. The host's own approval is not asked for, unless
-            // it says it is.
+            // A grant is not a yes to a change of the running system. The
+            // host's own approval is not asked for, unless it says it is.
             #[cfg(feature = "system")]
             Side::Agent if through_helper && !host_asks => Err(Failure::new(
                 FailureKind::Refused,
                 format!(
-                    "Nothing was changed. {} asks the person first, and this host cannot show them a question. The person can do it in a terminal: `{}`. Or they can start recmcp with `--host-asks`, so that the chat program asks them.",
-                    if prepares {
-                        match (set("discard"), set("fresh")) {
-                            (true, _) => "Throwing away what was changed by hand in the spare root",
-                            (_, true) => "Making the spare root's file system anew",
-                            _ => "Letting an encrypted system start without its unlock step",
-                        }
-                    } else {
-                        "Each change of the running system"
-                    },
+                    "Nothing was changed. Each change of the running system asks the person first, and this host cannot show them a question. The person can do it in a terminal: `{}`. Or they can start recmcp with `--host-asks`, so that the chat program asks them.",
                     in_terminal(op.name, &binding.args)
                 ),
             )
@@ -421,15 +408,15 @@ pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
     let text = |name: &str| args.get(name).and_then(Value::as_str).unwrap_or_default();
     let firewall = |what: &str, name: &str| {
         let change = format!(
-            "sudo firewall-cmd --zone={} --{}-{what}={name}",
+            "firewall-cmd --zone={} --{}-{what}={name}",
             text("zone"),
             if set("open") { "add" } else { "remove" }
         );
-        format!("{change} && {change} --permanent")
+        format!("{change} && {} --permanent", as_admin(&change))
     };
-    match op {
+    let command = match op {
         "recab.copy" | "recab.update" => format!(
-            "sudo recab {}{}{}{}{}",
+            "recab {}{}{}{}{}",
             if op == "recab.copy" { "copy" } else { "update" },
             if set("reinstall") { " --reinstall" } else { "" },
             if set("discard") { " --discard-changes" } else { "" },
@@ -437,28 +424,43 @@ pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
             if set("allow_no_unlock") { " --allow-initramfs-without-unlock" } else { "" },
         ),
         "release.apply" => format!(
-            "sudo recupdate apply{}{}",
+            "recupdate apply{}{}",
             if set("reinstall") { " --reinstall" } else { "" },
             if set("allow_no_unlock") { " --allow-initramfs-without-unlock" } else { "" }
         ),
-        "recab.boot-other" if set("cancel") => "sudo recab boot-other --cancel".to_string(),
-        "recab.boot-other" => "sudo recab boot-other".to_string(),
-        "recab.keep" => "sudo recab keep".to_string(),
-        "recab.settings-reset" => format!("sudo recab settings reset {}", text("path")),
+        "recab.boot-other" if set("cancel") => "recab boot-other --cancel".to_string(),
+        "recab.boot-other" if set("older") => "recab boot-other --older".to_string(),
+        "recab.boot-other" => "recab boot-other".to_string(),
+        "recab.combine" => {
+            let mut command = "recab combine".to_string();
+            for (key, root) in [("take_a", "A"), ("take_b", "B")] {
+                let ids = args.get(key).and_then(Value::as_array);
+                for id in ids.into_iter().flatten().filter_map(Value::as_str) {
+                    command.push_str(&format!(" --take {root} {}", quoted(id)));
+                }
+            }
+            command
+        }
+        "recab.copy-when" => match args.get("days").and_then(Value::as_u64) {
+            Some(days) => format!("recab copy-when days {days}"),
+            None => "recab copy-when before-change".to_string(),
+        },
+        "recab.keep" => "recab keep".to_string(),
+        "recab.settings-reset" => format!("recab settings reset {}", text("path")),
         "recipe.source-add" => match (text("address"), text("folder")) {
             (address, "") if text("branch").is_empty() => {
-                format!("sudo recipe source add {}", quoted(address))
+                format!("recipe source add {}", quoted(address))
             }
             (address, "") => format!(
-                "sudo recipe source add {} --branch {}",
+                "recipe source add {} --branch {}",
                 quoted(address),
                 quoted(text("branch"))
             ),
-            (_, folder) => format!("sudo recipe source add --path {}", quoted(folder)),
+            (_, folder) => format!("recipe source add --path {}", quoted(folder)),
         },
-        "recipe.source-remove" => format!("sudo recipe source remove {}", quoted(text("name"))),
-        "recipe.refresh" if text("source").is_empty() => "sudo recipe refresh".to_string(),
-        "recipe.refresh" => format!("sudo recipe refresh {}", quoted(text("source"))),
+        "recipe.source-remove" => format!("recipe source remove {}", quoted(text("name"))),
+        "recipe.refresh" if text("source").is_empty() => "recipe refresh".to_string(),
+        "recipe.refresh" => format!("recipe refresh {}", quoted(text("source"))),
         "recipe.cleanup" | "recipe.cleanup-logs" => {
             let part = match (op, text("what")) {
                 ("recipe.cleanup-logs", _) => " --logs",
@@ -466,13 +468,13 @@ pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
                 (_, "build") => " --build",
                 _ => "",
             };
-            format!("sudo recipe cleanup{part} --state-dir /var/lib/recipe/system-producer/state")
+            format!("recipe cleanup{part} --state-dir /var/lib/recipe/system-producer/state")
         }
-        "recipe.recover" => "sudo recipe --system recover".to_string(),
-        "recipe.install" => format!("sudo recipe --system install {}", text("name")),
-        "recipe.remove" => format!("sudo recipe --system remove {}", text("name")),
+        "recipe.recover" => "recipe --system recover".to_string(),
+        "recipe.install" => format!("recipe --system install {}", text("name")),
+        "recipe.remove" => format!("recipe --system remove {}", text("name")),
         "recipe.update" => format!(
-            "sudo recipe --system update {}",
+            "recipe --system update {}",
             args.get("names")
                 .and_then(Value::as_array)
                 .into_iter()
@@ -481,16 +483,17 @@ pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
                 .collect::<Vec<_>>()
                 .join(" ")
         ),
-        "services.do" => format!("sudo systemctl {} {}", text("action"), text("unit")),
+        "services.do" => service_command(text("action"), text("unit")),
         "network.port" => firewall("port", text("port")),
         "network.service" => firewall("service", text("name")),
-        "system.restart" => "sudo reboot".to_string(),
+        "system.restart" => "reboot".to_string(),
         "recipes.put" => format!(
-            "sudo install -m 644 {name}.rhai /var/lib/recipe/recipes/{name}.rhai",
+            "install -m 644 {name}.rhai /var/lib/recipe/recipes/{name}.rhai",
             name = text("name")
         ),
-        other => format!("sudo recab, for {other}"),
-    }
+        other => format!("recab, for {other}"),
+    };
+    as_admin(&command)
 }
 
 /// The sentence a page hands to the agent where this host shows no question:
