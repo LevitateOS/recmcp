@@ -94,7 +94,9 @@ before a change when the spare root is only behind and `copy_when` is
 `before-change`. It pauses (exit 21, `other_root_behind`) when it is set to wait
 some days, when both roots have changes of their own, or when recab cannot tell. The
 agent then gets Recipe's facts and the ways on: `prepare_root` with `what` `copy`
-when the spare root is only behind, `combine` when both have changes, or the
+when the spare root is only behind, `combine` when both have changes (with a
+release in the spare root, started from there first; with a release in each, or
+when recab cannot tell, the person's `sudo recab copy --discard-changes`), or the
 person's `sudo recipe --system … --without-copy`. A window (B) is the only way to
 have that last one in recmcp with a guarantee. Then `install`, `update` and `remove`
 for everyone take `without_copy`, the helper opens the window for it, and only after

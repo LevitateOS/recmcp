@@ -2238,7 +2238,7 @@ fn quick(caller: &Caller, id: &str) -> Result<Option<Value>, Stop> {
     let mut text = format!("{ours} Run {id} has the details.");
     if !theirs.is_empty() {
         text.push('\n');
-        text.push_str(&clean::quoted("Recipe's errors", &theirs, 1_000));
+        text.push_str(&clean::quoted("Recipe's errors", &theirs, 2_000));
     }
     Err(Stop::Failed(Failure::new(FailureKind::Failed, text)))
 }
@@ -2246,6 +2246,10 @@ fn quick(caller: &Caller, id: &str) -> Result<Option<Value>, Stop> {
 /// What went wrong with a run that did not finish: in words of ours, and what
 /// Recipe said about each program, which may repeat a recipe's own words.
 fn why_it_failed(listed: &ListedRun) -> (String, String) {
+    #[cfg(feature = "system")]
+    if let Some(paused) = paused(listed) {
+        return paused;
+    }
     let answer = listed.end.as_ref().and_then(|end| end.answer.as_ref());
     if let Some(answer) = answer {
         if answer["failure"]["kind"].as_str() == Some("not_approved") {
@@ -2268,6 +2272,59 @@ fn why_it_failed(listed: &ListedRun) -> (String, String) {
         None => "It was cut off.".to_string(),
     };
     (ours, String::new())
+}
+
+/// Recipe paused a system change (exit 21, the failure `other_root_behind`):
+/// the ways on in the words of these tools, and Recipe's facts without its own
+/// shell lines for them. None for any other end.
+#[cfg(feature = "system")]
+fn paused(listed: &ListedRun) -> Option<(String, String)> {
+    let record = &listed.record;
+    if listed.end.as_ref()?.code != Some(21) || !record.op.starts_with("recipe.") {
+        return None;
+    }
+    let mut failure = None;
+    let mut from = 1;
+    loop {
+        let page = run::read(&record.id, from, Duration::ZERO, &|| false).ok()?;
+        for line in page.lines {
+            if let OutputLine::Event { event, .. } = line {
+                if event["event"] == "failed" && event["class"] == "other_root_behind" {
+                    failure = Some(event);
+                }
+            }
+        }
+        from = page.next;
+        if !page.more {
+            break;
+        }
+    }
+    let failure = failure?;
+    let facts = &failure["other_root_behind"];
+    let other = plain_word(&text_of(facts, "other_root"), 2);
+    let running = plain_word(&text_of(facts, "running_root"), 2);
+    let release = |key: &str| facts[key].as_array().into_iter().flatten().any(|change| change["kind"] == "release");
+    let relation = text_of(facts, "relation");
+    let copy = "`prepare_root` with `what` `copy` and `discard` true changes nothing and answers with what would be lost and the command for the person, `sudo recab copy --discard-changes`. After they have run it, make the same call again.";
+    let way = if !facts["copy"].is_null() {
+        format!("Root {other} lacks something the running root {running} has, and recab is set to wait some days before it copies over it. To go on with a copy: `prepare_root` with `what` `copy`, follow it with `run_status`, then make the same call again. What root {other} holds now is then gone, so that is the person's choice.")
+    } else if !facts["combine"].is_null() {
+        format!("Roots {running} and {other} each have changes the other lacks. To keep both: `prepare_root` with `what` `combine`, follow it with `run_status`, then make the same call again. Where both changed the same thing, `prepare_root` changes nothing, lists the clashes and gives the terminal command with which the person chooses.")
+    } else if relation == "both" && !release("missing") {
+        format!("Roots {running} and {other} each have changes the other lacks, and root {other} has a release of its own, which a combine from root {running} cannot keep. To keep both, combine from root {other}: `start_root` with `what` `next` and `older` true, then `restart` (both need the level `change`, and the person is asked). Once root {other} has started well, `prepare_root` with `what` `combine`, follow it with `run_status`, then make the same call again.")
+    } else if relation == "both" {
+        format!("Roots {running} and {other} each have a release of their own, and only one can stay. Keeping the one of root {running} is the person's choice, and no grant covers it: {copy}")
+    } else {
+        format!("recab cannot tell what root {other} has that root {running} lacks. `root_changes` lists what it can see. Copying over root {other} anyway is the person's choice, and no grant covers it: {copy}")
+    };
+    let ours = format!(
+        "Nothing was changed: Recipe paused this change to the spare root {other}. {way} To go on as it is, without a copy, the person runs `{} --without-copy` in a terminal.",
+        ask::in_terminal(&record.op, &record.args).trim_end()
+    );
+    let message = text_of(&failure, "message");
+    let shell = ["  Copy ", "  Look first:", "  Bring both together:", "  Go on as it is:"];
+    let told: Vec<&str> = message.lines().filter(|line| !shell.iter().any(|way| line.starts_with(way))).collect();
+    Some((ours, told.join("\n")))
 }
 
 /// The answer of install, update and remove after a run began.
@@ -3031,6 +3088,12 @@ fn run_view(id: &str, after: Option<u64>, wait: Duration, cancelled: &dyn Fn() -
         doc.line(format!("Next: `run_status` with run=\"{id}\", after={next} and wait_secs=45 for news."));
     } else if more {
         doc.line(format!("More lines: `run_status` with run=\"{id}\" and after={next}."));
+    }
+    // The run's own line of the failure is cut; a pause is told whole.
+    #[cfg(feature = "system")]
+    if let Some((ours, theirs)) = paused(&listed) {
+        doc.line(ours);
+        doc.quoted("Recipe's facts", &theirs, 2_000);
     }
     let mut errors = String::new();
     for outcome in facts["result"]["outcomes"].as_array().into_iter().flatten() {

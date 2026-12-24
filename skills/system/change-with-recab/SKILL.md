@@ -44,4 +44,5 @@ The one after it goes back to the old root by itself. `system` then lists `root_
 - A change that was dropped with `--discard-changes` stays dropped: Recipe does not put it into a root again.
 - `copy_when(when="days", days=7)` copies over a spare root that is only behind after 7 days, instead of right before the next change. Until then a change of software pauses. `copy_when(when="before-change")` is the default. The person is asked, and it needs `change`.
 - `recab status` shows the roots from a shell, `sudo recab changes` what each has of its own, and `recab compare` how alike they are.
+- When a change for everyone ends with exit code 21 because Recipe paused, nothing was changed. The answer and `run_status` give Recipe's facts and the way on for this case: a copy, a combine, starting the other root first, or a command for the person. Follow it, then make the same call again.
 - With one root there is no spare: `install` with `for` `everyone` changes the running system, after the person says yes.
