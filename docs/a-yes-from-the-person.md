@@ -5,27 +5,24 @@ reading the code, not by trying it on a system.
 
 ## What is wrong
 
-Four things were asked about even where a grant covered them, because they cannot
-be undone:
+An option that leaves a computer that does not start was asked about even where
+a grant covered it:
 
 | Option | On | What is lost |
 | --- | --- | --- |
-| `discard` | `recab.copy`, `recab.update` | What was changed by hand in the spare root |
-| `fresh` | `recab.copy`, `recab.update` | Everything on that partition, also what is not ours |
 | `allow_no_unlock` | `recab.update` | An encrypted spare root does not start |
 | `allow_no_unlock` | `release.apply` (one root) | The encrypted computer does not start |
 
 **Only the server asked.** `need()` (`src/ask.rs`) showed the question. The helper
-(`src/helper.rs`) listed these options in `TABLE` as ordinary arguments, at the
-level `prepare` (`release.apply`: `change`), and `carry_out` ran them once the
-grant and its other checks held. It never looked at whether anybody was asked. So
-a program of an account with that grant could send this, and nobody saw a question:
+(`src/helper.rs`) listed the option in `TABLE` as an ordinary argument, and
+`carry_out` ran it once the grant and its other checks held. It never looked at
+whether anybody was asked. So a program of an account with that grant could send
+it, and nobody saw a question. With `"confirmed_by":"person"` added, the log even
+said that the person confirmed it.
 
-    {"op":"recab.copy","args":{"discard":true},"by":"agent"}
-
-With `"confirmed_by":"person"` added, the log even said that the person confirmed
-it. `docs/full-systems.md` says openly that a grant means "unasked". These four
-were the exceptions it made, and they were exceptions in the chat only.
+The spare root is different: it is open, and the `prepare` grant is enough to copy
+over it, also with a side for each clash (`take_a`, `take_b`) or as a clean copy
+(`fresh`).
 
 ## Can the helper know?
 
@@ -39,17 +36,18 @@ that root runs. That is what `sudo` in a terminal already is.
 Two limits hold for every design here:
 
 - **An agent started with `recagent run` has `sudo` without a password.** It can
-  run `sudo recab copy --discard-changes` or `sudo recipe --system install NAME
-  --without-copy` itself. The owner chose that on 2026-12-21. So "the person is
-  always asked" can only be true for an agent outside a mark.
+  run `sudo recab update --allow-initramfs-without-unlock` itself. The owner chose
+  that on 2026-12-21. So "the person is always asked" can only be true for an
+  agent outside a mark.
 - A program of the account can still capture the password as it is typed, or use
   a `sudo` that the same terminal remembers. That is as safe as `sudo` is today.
 
 ## The two ways
 
-**A. The terminal is the yes.** The helper stops accepting the four. The tools keep
-the options, and answer with what would be lost and the exact command, such as
-`sudo recab copy --discard-changes`. The person runs it and types their password.
+**A. The terminal is the yes.** The helper stops accepting the option. The tools
+keep it, and answer with what would happen and the exact command, such as
+`sudo recab update --allow-initramfs-without-unlock`. The person runs it and types
+their password.
 
 - Costs the person: a terminal and a password, where a click in the chat was
   enough. The agent cannot follow it as a run, and reads `system` afterwards.
@@ -68,49 +66,21 @@ window whose words root makes from the checked arguments. No remembered answer.
 
 ## Recommendation: A
 
-These options are rare, and B needs A underneath it anyway. B can be added later,
-if going to the terminal turns out to be a nuisance.
+The option is rare, and B needs A underneath it anyway. B can be added later, if
+going to the terminal turns out to be a nuisance.
 
-**The existing options, with A**
+**With A**
 
-1. `src/helper.rs`: take `discard`, `fresh` and `allow_no_unlock` out of `TABLE`, and
-   add them to the list of what is not there on purpose.
-2. `src/ask.rs`, `src/tools/system.rs`: no question for them. The answer has the same
+1. `src/helper.rs`: take `allow_no_unlock` out of `TABLE`, and add it to the list of
+   what is not there on purpose.
+2. `src/ask.rs`, `src/tools/system.rs`: no question for it. The answer has the same
    facts as the question had, and the command.
 3. The log: `confirmed by person` becomes `caller says confirmed by person`.
 4. `README.md`, `docs/full-systems.md` and the skills say so.
-
-**The same for a choice of sides.** `recab.combine` brings both roots' changes
-together. Where both changed the same thing, the side that is not chosen is lost
-from the spare root. So `take_a` and `take_b` are in the helper's list too, and
-`prepare_root` with `take` answers with both sides and the `sudo recab combine
---take …` command. A combine without a clash loses nothing, and stays under
-`prepare`. In the web console the person chooses the sides themselves
-(`By::Browser`, an administrator's session, which never goes through the helper),
-as they can with `discard` there.
-
-**`without_copy`, with A:** it stays out of recmcp, as now. Recipe copies by itself
-before a change when the spare root is only behind and `copy_when` is
-`before-change`. It pauses (exit 21, `other_root_behind`) when it is set to wait
-some days, when both roots have changes of their own, or when recab cannot tell. The
-agent then gets Recipe's facts and the ways on: `prepare_root` with `what` `copy`
-when the spare root is only behind, `combine` when both have changes (with a
-release in the spare root, started from there first; with a release in each, or
-when recab cannot tell, the person's `sudo recab copy --discard-changes`), or the
-person's `sudo recipe --system … --without-copy`. A window (B) is the only way to
-have that last one in recmcp with a guarantee. Then `install`, `update` and `remove`
-for everyone take `without_copy`, the helper opens the window for it, and only after
-the password passes `--without-copy` to Recipe.
 
 ## What stays as it is
 
 - **The level `change`.** Its questions (services, firewall, restart, starting the
   other root) are also only the server's. A password for each would undo what the
   grant is for.
-- **A plain `prepare_root` `copy`** asks nobody, in the chat or in the helper. It
-  overwrites the previous system, which is the way back, and is refused when the
-  spare root has changes of its own.
-- **`older` of `recab.boot-other`** (start a spare root that lacks changes) **and
-  `recab.copy-when`** are of the level `change`, with a question from the server.
-
-Decided by the owner, 2026-12-24: a plain copy over the previous system asks nobody; the `prepare` grant is the yes.
+- **A `prepare_root` `copy`** asks nobody, in the chat or in the helper.

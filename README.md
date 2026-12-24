@@ -130,7 +130,7 @@ differs is in [docs/acornos.md](docs/acornos.md).
 | | Two roots | One root |
 | --- | --- | --- |
 | `sudo recmcp allow prepare` | reads what each root has of its own (`root_changes`) and fills the spare root: `prepare_root`, `recover` (finishes or undoes a system change that a power cut or a crash cut off), and `install`, `update` and `remove` with `for` `everyone`. Nothing there is active until the computer starts into it | there is no spare root, so this level is not given |
-| `sudo recmcp allow change` | also `start_root`, `copy_when`, `undo_settings`, `service`, `firewall`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` | `install`, `update`, `remove`, `recover` and `prepare_root` with `what` `update` (`recupdate apply`), in the running system, and `service`, `firewall`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` |
+| `sudo recmcp allow change` | also `start_root`, `undo_settings`, `service`, `firewall`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` | `install`, `update`, `remove`, `recover` and `prepare_root` with `what` `update` (`recupdate apply`), in the running system, and `service`, `firewall`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` |
 
 With two roots, the settings in `/etc` are saved before the first lasting change
 of services or the firewall (again after an hour without one, or a restart).
@@ -171,10 +171,7 @@ against recagent on an installed system.
 `sudo recmcp allow` lists what is given, and `sudo recmcp allow none` takes it
 back. Each change of the running system asks the person in the chat. Where nobody
 can be asked it is refused, and the answer names the command for a terminal.
-No grant covers throwing away what only the spare root has (`discard`), choosing
-which side stays where both roots changed the same thing (`take`), making its
-file system anew (`fresh`) or letting an encrypted system's initramfs in without
-its unlock step (`allow_no_unlock`): the answer says what would be lost, and the person runs the command with sudo in a terminal.
+The spare root is open: `prepare_root` copies into it with `prepare`, also with a side for each clash (`take_a`, `take_b`) or as a clean copy (`fresh`). No grant covers letting an encrypted system's initramfs in without its unlock step (`allow_no_unlock`): the answer says what would happen, and the person runs the command with sudo in a terminal.
 
 The question is not the limit: every program of that account can use the grant
 without it. The limit is a helper that runs as root with a fixed list of
@@ -413,11 +410,6 @@ it.
 reach what is different through three modules each program brings itself, with
 the same exports: `api.js`, `kit/frame.js` and `kit/shell.js`. A program with
 runs it draws itself says so with `drawOwn` of `kit/run.js`.
-
-The rows `recipe.install`, `recipe.update` and `recipe.remove` take
-`without_copy` (Recipe's `--without-copy`) only for everyone and only from a
-person's browser session (`By::Browser`, recweb). The tools, this program's own
-page and root's helper refuse it: an agent must not skip Recipe's pause.
 
 ## What programs and modules share
 

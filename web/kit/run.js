@@ -787,9 +787,7 @@ function drawRun(id, { record, several, group }) {
       row.append(toggle);
     }
     if (record && String(record.op).startsWith("recipe.") && record.args && typeof record.args === "object") {
-      // "Go on without the copy" was said for that run only: Recipe asks again.
-      const { without_copy: _, ...args } = record.args;
-      row.append(button("Try again", { main: true, onPress: () => startRun(record.op, args) }));
+      row.append(button("Try again", { main: true, onPress: () => startRun(record.op, record.args) }));
     }
     row.append(el("a", { class: "b", href: `#${backOf(record && record.op)}` }, "Back"), copyForAgent(() => agentText()));
     return row;

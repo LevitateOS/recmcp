@@ -1,7 +1,7 @@
 //! The recab operations of PLAN.md 3.2: their rows, and the command each one
 //! runs, in the order `gui/recab/src/client.cpp` gives the arguments. Behind the
-//! feature `system`. `recab combine` is in no app's order: its `--take` answers
-//! come here as two lists of ids, one for each root.
+//! feature `system`. The answers to a copy's clashes (`--take`) come here as two
+//! lists of ids, one for each root.
 
 use super::system::Programs;
 use crate::ops::{
@@ -30,7 +30,7 @@ pub static OPS: &[Op] = &[
         build,
     },
     Op {
-        name: "recab.combine-plan",
+        name: "recab.copy-plan",
         arguments: &[],
         who: Who::Root,
         answer: Answer::Json,
@@ -38,32 +38,10 @@ pub static OPS: &[Op] = &[
         build,
     },
     Op {
-        name: "recab.combine",
+        name: "recab.copy",
         arguments: &[
             Argument::new("take_a", Kind::Other(clash_ids)).optional(),
             Argument::new("take_b", Kind::Other(clash_ids)).optional(),
-        ],
-        who: Who::Root,
-        answer: Answer::Run {
-            events: EventSink::Stderr,
-            stoppable: true,
-        },
-        changes: true,
-        build,
-    },
-    Op {
-        name: "recab.copy-when",
-        // With `days`, so many days; without, right before the next change.
-        arguments: &[Argument::new("days", Kind::Other(days)).optional()],
-        who: Who::Root,
-        answer: Answer::JsonOrText,
-        changes: true,
-        build,
-    },
-    Op {
-        name: "recab.copy",
-        arguments: &[
-            Argument::new("discard", Kind::Flag).optional(),
             Argument::new("fresh", Kind::Flag).optional(),
         ],
         who: Who::Root,
@@ -78,8 +56,9 @@ pub static OPS: &[Op] = &[
         name: "recab.update",
         arguments: &[
             Argument::new("reinstall", Kind::Flag).optional(),
-            Argument::new("discard", Kind::Flag).optional(),
             Argument::new("fresh", Kind::Flag).optional(),
+            Argument::new("take_a", Kind::Other(clash_ids)).optional(),
+            Argument::new("take_b", Kind::Other(clash_ids)).optional(),
             Argument::new("allow_no_unlock", Kind::Flag).optional(),
         ],
         who: Who::Root,
@@ -131,12 +110,10 @@ pub static OPS: &[Op] = &[
 /// The most ids of one root's `--take`. No real pair of roots has so many
 /// clashes. Only a browser session sends them: root's helper refuses both.
 const MOST_CLASHES: usize = 1000;
-/// The longest `days` recab takes.
-pub(crate) const MOST_DAYS: u64 = 365;
-
-/// What `recab combine --dry-run` names a clash: `package:NAME` or `file:/PATH`.
+/// What `recab copy --dry-run` names a clash: `package:NAME`, `file:/PATH`, or
+/// `root` where recab cannot tell what the other root has of its own.
 fn clash_id(id: &str) -> bool {
-    match id.split_once(':') {
+    id == "root" || match id.split_once(':') {
         Some(("package", name)) => qualified_name(name).is_some_and(|_| !name.contains(':')),
         Some(("file", path)) => {
             path.starts_with('/') && path.len() <= 1024 && readable(path, 1024)
@@ -149,30 +126,20 @@ fn clash_ids(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failu
     let ids = value.as_array().map(Vec::as_slice).unwrap_or_default();
     if ids.len() > MOST_CLASHES {
         return Err(bad_request(format!(
-            "`{}` takes as `{}` at most {MOST_CLASHES} ids. With more clashes than that, the person combines in a terminal: `{}` lists them, and `{}` takes one `--take A ID` or `--take B ID` for each.",
+            "`{}` takes as `{}` at most {MOST_CLASHES} ids. With more clashes than that, the person copies in a terminal: `{}` lists them, and `{}` takes one `--take A ID` or `--take B ID` for each.",
             op.name,
             argument.name,
-            crate::host::as_admin("recab combine --dry-run"),
-            crate::host::as_admin("recab combine")
+            crate::host::as_admin("recab copy --dry-run"),
+            crate::host::as_admin("recab copy")
         )));
     }
     if !value.is_array() || !ids.iter().all(|id| id.as_str().is_some_and(clash_id)) {
         return Err(bad_request(format!(
-            "`{}` takes as `{}` a list of ids, each `package:NAME` or `file:/PATH`.",
+            "`{}` takes as `{}` a list of ids, each `package:NAME`, `file:/PATH` or `root`.",
             op.name, argument.name
         )));
     }
     Ok(value.clone())
-}
-
-fn days(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
-    match value.as_u64() {
-        Some(days) if (1..=MOST_DAYS).contains(&days) => Ok(value.clone()),
-        _ => Err(bad_request(format!(
-            "`{}` takes as `{}` a whole number from 1 to {MOST_DAYS}.",
-            op.name, argument.name
-        ))),
-    }
 }
 
 fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
@@ -180,6 +147,13 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
         return Err(bad_request(
             "`recab.boot-other` takes `cancel` alone.",
         ));
+    }
+    let taken = ["take_a", "take_b"].iter().any(|key| call.args()[*key].as_array().is_some_and(|ids| !ids.is_empty()));
+    if call.flag("fresh") && taken {
+        return Err(bad_request(format!(
+            "`{}` takes `fresh` or `take_a` and `take_b`, not both.",
+            call.name()
+        )));
     }
     let programs = &Programs::read(context);
     let prepared = match call.name() {
@@ -190,38 +164,10 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             Single::Json(Schema::Version(13)),
         ),
         "recab.changes" => comparison(&programs.recab, words(&["changes", "--json"])),
-        "recab.combine-plan" => comparison(&programs.recab, words(&["combine", "--dry-run", "--json"])),
-        "recab.combine" => {
-            let mut arguments = vec!["combine".to_string()];
-            let given = call.args();
-            for (key, root) in [("take_a", "A"), ("take_b", "B")] {
-                for id in given[key].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                    arguments.extend(words(&["--take", root, id]));
-                }
-            }
-            arguments.push("--machine-events".to_string());
-            arguments.push("--stop-on-stdin-close".to_string());
-            run(
-                call,
-                programs,
-                arguments,
-                "Bringing the changes of both roots into the other root".to_string(),
-                EventSink::Stderr,
-                true,
-            )
-        }
-        "recab.copy-when" => {
-            let arguments = match call.args()["days"].as_u64() {
-                Some(days) => words(&["copy-when", "days", &days.to_string(), "--json"]),
-                None => words(&["copy-when", "before-change", "--json"]),
-            };
-            read(&programs.recab, arguments, Single::JsonOrText)
-        }
+        "recab.copy-plan" => comparison(&programs.recab, words(&["copy", "--dry-run", "--json"])),
         "recab.copy" => {
             let mut arguments = vec!["copy".to_string()];
-            if call.flag("discard") {
-                arguments.push("--discard-changes".to_string());
-            }
+            arguments.extend(takes(call));
             if call.flag("fresh") {
                 arguments.push("--fresh".to_string());
             }
@@ -231,7 +177,7 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
                 call,
                 programs,
                 arguments,
-                "Making the other root a copy of the booted root".to_string(),
+                "Copying the booted root to the other root".to_string(),
                 EventSink::Stderr,
                 true,
             )
@@ -244,9 +190,7 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             if reinstall {
                 arguments.push("--reinstall".to_string());
             }
-            if call.flag("discard") {
-                arguments.push("--discard-changes".to_string());
-            }
+            arguments.extend(takes(call));
             if call.flag("fresh") {
                 arguments.push("--fresh".to_string());
             }
@@ -307,6 +251,18 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
         other => return Err(bad_request(format!("`{other}` has no recab command."))),
     };
     Ok(prepared)
+}
+
+/// `--take A ID` and `--take B ID`, from the two lists.
+fn takes(call: &Call) -> Vec<String> {
+    let given = call.args();
+    let mut arguments = Vec::new();
+    for (key, root) in [("take_a", "A"), ("take_b", "B")] {
+        for id in given[key].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            arguments.extend(words(&["--take", root, id]));
+        }
+    }
+    arguments
 }
 
 fn words(arguments: &[&str]) -> Vec<String> {

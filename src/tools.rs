@@ -396,7 +396,7 @@ const WRITTEN: &[Tool] = &[
     Tool {
         name: "prepare_root",
         title: "Prepare the spare root",
-        description: "Fills the spare root, so that the running system stays as it is: `copy` makes it a copy of the running root, `combine` does that and then puts back what only the spare root had (programs and files changed by hand), `update` installs the newest release into it, and `reinstall` (with `update`) installs the release it has again. Nothing there is active until the computer starts into that root. It needs the level `prepare`, which the person gives with `sudo recmcp allow prepare`, and then asks nobody. `copy` refuses when the spare root has changes the running system lacks (`root_changes` lists them), and `update` when it has changes nothing would write again. With `combine`, what both roots changed differently clashes, and the call changes nothing: the answer has both sides of each clash. A combine that was cut off is finished by `combine` alone. These change nothing here, with any grant, because they lose what nobody can bring back; the answer says what would be lost, and the command for the person to run with sudo in a terminal: `discard` (overwrite the spare root although it has changes of its own), `take` (with `combine`: the root whose side stays, for each clash), `fresh` (make its file system anew, which erases everything on it) and `allow_no_unlock` (with `update`: let in an initramfs without the unlock step). On a computer with one root only `update` works: it installs the release into the running system, with the level `change` (`sudo recmcp allow change`), and the person is asked every time; the release's kernel becomes the default boot entry and takes effect at the next start, and there is no other root to go back to. It returns a run at once: follow it with `run_status`.",
+        description: "Fills the spare root; the running system stays as it is, and nothing there is active until the computer starts into it. `copy` copies the running root to it and keeps what the spare root has of its own (programs, files changed by hand). `update` does the same and installs the newest release, or with `reinstall` the one it has. Where both roots changed the same thing differently, the call changes nothing and lists the clashes: ask the person which side to keep, then call again with `take_a` and `take_b`. `root_changes` with `plan` true shows the plan first. A spare root that is broken is reset with `copy` and `fresh`. It needs the level `prepare`, which the person gives with `sudo recmcp allow prepare`, and then asks nobody. `allow_no_unlock` changes nothing: the answer has the command for the person. On a computer with one root only `update` works: it installs the release into the running system, with the level `change` (`sudo recmcp allow change`), and the person is asked every time; the release's kernel becomes the default boot entry and takes effect at the next start, and there is no other root to go back to. It returns a run at once: follow it with `run_status`.",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -407,11 +407,11 @@ const WRITTEN: &[Tool] = &[
         input: || {
             obj(
                 json!({
-                    "what": {"type": "string", "enum": ["copy", "combine", "update"], "description": "`copy` of the running root, `combine` both roots' changes, or `update` to the newest release."},
-                    "take": {"type": "array", "description": "With `combine`: for each clash, the root whose side the person wants to keep. Changes nothing: the answer says what each choice loses and the command for the person.", "items": {"type": "object", "properties": {"root": {"type": "string", "enum": ["A", "B"]}, "id": {"type": "string", "description": "As `root_changes` names it, such as `package:kitty` or `file:/usr/share/x`."}}, "required": ["root", "id"], "additionalProperties": false}},
-                    "discard": {"type": "boolean", "description": "Overwriting the spare root although it has changes of its own: programs changed only there and files changed by hand there. Changes nothing: the answer says what would be lost and the command for the person. Default false."},
+                    "what": {"type": "string", "enum": ["copy", "update"], "description": "`copy` the running root, or `update` to the newest release."},
+                    "take_a": {"type": "array", "items": {"type": "string"}, "description": "The clashes where root A's side stays, as `root_changes` names them: `package:NAME`, `file:/PATH` or `root`."},
+                    "take_b": {"type": "array", "items": {"type": "string"}, "description": "The same for root B's side."},
+                    "fresh": {"type": "boolean", "description": "Throws away what the spare root had of its own: the copy is exactly the running root. Not with `take_a` or `take_b`."},
                     "reinstall": {"type": "boolean", "description": "With `update`: install the release the system has again."},
-                    "fresh": {"type": "boolean", "description": "Creating the spare root's file system anew, also over one that is not this installation's: everything on it would be erased. Changes nothing: the answer says what would be lost and the command for the person. Not with one root."},
                     "allow_no_unlock": {"type": "boolean", "description": "With `update`: accepting a release initramfs without the unlock step on an encrypted installation. Changes nothing: the answer says what would happen and the command for a person who replaces the initramfs before that root starts."}
                 }),
                 &["what"],
@@ -424,7 +424,7 @@ const WRITTEN: &[Tool] = &[
     Tool {
         name: "root_changes",
         title: "Compare the two roots' changes",
-        description: "What each root has that the other lacks since the last copy: programs installed, updated or removed, a release, and files changed by hand. `relation` is `same`, `ahead` (only the spare root has changes), `behind` (only the running one), `both` or `unknown`. With `plan` true it also says what `prepare_root` with `what` `combine` would do and what clashes. It reads both roots and changes neither. `unfinished` names a copy, combine or program change into the spare root that was cut off, and `by_hand_checked` false means the roots could not be compared, so an empty list does not mean there are no changes. It needs the level `prepare` (`sudo recmcp allow prepare`) and a computer with two roots.",
+        description: "What each root has that the other lacks since the last copy: programs installed, updated or removed, a release, and files changed by hand. `relation` is `same`, `ahead` (only the spare root has changes), `behind` (only the running one), `both` or `unknown`. With `plan` true it also says what `prepare_root` with `what` `copy` would do and what clashes. It reads both roots and changes neither. `unfinished` names a copy or program change into the spare root that was cut off, and `by_hand_checked` false means the roots could not be compared, so an empty list does not mean there are no changes. It needs the level `prepare` (`sudo recmcp allow prepare`) and a computer with two roots.",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -432,7 +432,7 @@ const WRITTEN: &[Tool] = &[
         destructive: false,
         idempotent: true,
         open_world: false,
-        input: || obj(json!({"plan": {"type": "boolean", "description": "Also what a combine would do, with its clashes. Default false."}}), &[]),
+        input: || obj(json!({"plan": {"type": "boolean", "description": "Also what a copy would do, with its clashes. Default false."}}), &[]),
         output: || out(json!({"relation": {"type": "string"}, "changes": {"type": "array", "items": {"type": "object"}}, "plan": {"type": ["object", "null"]}, "by_hand_checked": {"type": "boolean"}, "unfinished": {"type": ["string", "null"]}}), &["relation", "changes", "plan", "by_hand_checked", "unfinished"]),
         run: system::root_changes,
     },
@@ -655,25 +655,6 @@ const WRITTEN: &[Tool] = &[
         }), &["what"]),
         output: changed,
         run: change::start_root,
-    },
-    #[cfg(feature = "system")]
-    Tool {
-        name: "copy_when",
-        title: "Set when the spare root is copied again",
-        description: "Sets when recab copies the running system over a spare root that is only behind, without being asked: `before-change` (right before the next change of a program, the default, so the older system stays as long as possible) or `days` with `days` (so many days after it fell behind, by a daily job). Either way the older system is gone then. To copy now, use `prepare_root` with `what` `copy`. The person is asked first. It needs the level `change` (`sudo recmcp allow change`), and a computer with two roots.",
-        side: Side::Agent,
-        visible_to: &[Side::Agent],
-        shows: false,
-        read_only: false,
-        destructive: true,
-        idempotent: true,
-        open_world: false,
-        input: || obj(json!({
-            "when": {"type": "string", "enum": ["before-change", "days"], "description": "`before-change`, or `days` after it fell behind."},
-            "days": {"type": "integer", "minimum": 1, "maximum": 365, "description": "With `when` `days`."}
-        }), &["when"]),
-        output: changed,
-        run: change::copy_when,
     },
     #[cfg(feature = "system")]
     Tool {
@@ -2287,10 +2268,6 @@ fn quick(caller: &Caller, id: &str) -> Result<Option<Value>, Stop> {
 /// What went wrong with a run that did not finish: in words of ours, and what
 /// Recipe said about each program, which may repeat a recipe's own words.
 fn why_it_failed(listed: &ListedRun) -> (String, String) {
-    #[cfg(feature = "system")]
-    if let Some(paused) = paused(listed) {
-        return paused;
-    }
     let answer = listed.end.as_ref().and_then(|end| end.answer.as_ref());
     if let Some(answer) = answer {
         if answer["failure"]["kind"].as_str() == Some("not_approved") {
@@ -2313,59 +2290,6 @@ fn why_it_failed(listed: &ListedRun) -> (String, String) {
         None => "It was cut off.".to_string(),
     };
     (ours, String::new())
-}
-
-/// Recipe paused a system change (exit 21, the failure `other_root_behind`):
-/// the ways on in the words of these tools, and Recipe's facts without its own
-/// shell lines for them. None for any other end.
-#[cfg(feature = "system")]
-fn paused(listed: &ListedRun) -> Option<(String, String)> {
-    let record = &listed.record;
-    if listed.end.as_ref()?.code != Some(21) || !record.op.starts_with("recipe.") {
-        return None;
-    }
-    let mut failure = None;
-    let mut from = 1;
-    loop {
-        let page = run::read(&record.id, from, Duration::ZERO, &|| false).ok()?;
-        for line in page.lines {
-            if let OutputLine::Event { event, .. } = line {
-                if event["event"] == "failed" && event["class"] == "other_root_behind" {
-                    failure = Some(event);
-                }
-            }
-        }
-        from = page.next;
-        if !page.more {
-            break;
-        }
-    }
-    let failure = failure?;
-    let facts = &failure["other_root_behind"];
-    let other = plain_word(&text_of(facts, "other_root"), 2);
-    let running = plain_word(&text_of(facts, "running_root"), 2);
-    let release = |key: &str| facts[key].as_array().into_iter().flatten().any(|change| change["kind"] == "release");
-    let relation = text_of(facts, "relation");
-    let copy = crate::skills::here("`prepare_root` with `what` `copy` and `discard` true changes nothing and answers with what would be lost and the command for the person, `sudo recab copy --discard-changes`. After they have run it, make the same call again.");
-    let way = if !facts["copy"].is_null() {
-        format!("Root {other} lacks something the running root {running} has, and recab is set to wait some days before it copies over it. To go on with a copy: `prepare_root` with `what` `copy`, follow it with `run_status`, then make the same call again. What root {other} holds now is then gone, so that is the person's choice.")
-    } else if !facts["combine"].is_null() {
-        format!("Roots {running} and {other} each have changes the other lacks. To keep both: `prepare_root` with `what` `combine`, follow it with `run_status`, then make the same call again. Where both changed the same thing, `prepare_root` changes nothing, lists the clashes and gives the terminal command with which the person chooses.")
-    } else if relation == "both" && !release("missing") {
-        format!("Roots {running} and {other} each have changes the other lacks, and root {other} has a release of its own, which a combine from root {running} cannot keep. To keep both, combine from root {other}: `start_root` with `what` `next` and `older` true, then `restart` (both need the level `change`, and the person is asked). Once root {other} has started well, `prepare_root` with `what` `combine`, follow it with `run_status`, then make the same call again.")
-    } else if relation == "both" {
-        format!("Roots {running} and {other} each have a release of their own, and only one can stay. Keeping the one of root {running} is the person's choice, and no grant covers it: {copy}")
-    } else {
-        format!("recab cannot tell what root {other} has that root {running} lacks. `root_changes` lists what it can see. Copying over root {other} anyway is the person's choice, and no grant covers it: {copy}")
-    };
-    let ours = format!(
-        "Nothing was changed: Recipe paused this change to the spare root {other}. {way} To go on as it is, without a copy, the person runs `{} --without-copy` in a terminal.",
-        ask::in_terminal(&record.op, &record.args).trim_end()
-    );
-    let message = text_of(&failure, "message");
-    let shell = ["  Copy ", "  Look first:", "  Bring both together:", "  Go on as it is:"];
-    let told: Vec<&str> = message.lines().filter(|line| !shell.iter().any(|way| line.starts_with(way))).collect();
-    Some((ours, told.join("\n")))
 }
 
 /// The answer of install, update and remove after a run began.
@@ -3129,12 +3053,6 @@ fn run_view(id: &str, after: Option<u64>, wait: Duration, cancelled: &dyn Fn() -
         doc.line(format!("Next: `run_status` with run=\"{id}\", after={next} and wait_secs=45 for news."));
     } else if more {
         doc.line(format!("More lines: `run_status` with run=\"{id}\" and after={next}."));
-    }
-    // The run's own line of the failure is cut; a pause is told whole.
-    #[cfg(feature = "system")]
-    if let Some((ours, theirs)) = paused(&listed) {
-        doc.line(ours);
-        doc.quoted("Recipe's facts", &theirs, 2_000);
     }
     let mut errors = String::new();
     for outcome in facts["result"]["outcomes"].as_array().into_iter().flatten() {

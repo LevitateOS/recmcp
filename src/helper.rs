@@ -71,20 +71,22 @@ use std::time::{Duration, Instant, SystemTime};
 /// `recab passphrase`, which takes the disks' secrets and shows a new recovery
 /// key (the owner decided that an agent never does it), and
 /// `recboot refresh`, which writes the EFI system partition and the firmware.
-/// Nor are the arguments in [`THEIRS`]: they lose what nobody can bring back or
-/// leave a computer that does not start, and the password in a terminal is the
-/// only yes the helper could trust.
+/// Nor is the argument in [`THEIRS`]: it can leave a computer that does not
+/// start, and the password in a terminal is the only yes the helper could trust.
 const TABLE: &[Row] = &[
     ("recab.status", PREPARE, None, &[]),
     ("recab.changes", PREPARE, None, &[]),
-    ("recab.combine-plan", PREPARE, None, &[]),
-    ("recab.combine", PREPARE, None, &[]),
+    ("recab.copy-plan", PREPARE, None, &[]),
     ("recboot.status", PREPARE, CHANGE, &[]),
-    ("recab.copy", PREPARE, None, &[]),
-    ("recab.update", PREPARE, None, &["reinstall"]),
+    ("recab.copy", PREPARE, None, &["take_a", "take_b", "fresh"]),
+    (
+        "recab.update",
+        PREPARE,
+        None,
+        &["reinstall", "take_a", "take_b", "fresh"],
+    ),
     ("release.apply", None, CHANGE, &["reinstall"]),
     ("recab.boot-other", CHANGE, None, &["cancel", "older"]),
-    ("recab.copy-when", CHANGE, None, &["days"]),
     ("recab.keep", CHANGE, None, &[]),
     ("recab.settings-reset", CHANGE, None, &["path"]),
     ("recipe.install", PREPARE, CHANGE, &["place", "name"]),
@@ -110,7 +112,7 @@ const TABLE: &[Row] = &[
 ];
 /// The arguments of operations of [`TABLE`] that only the person uses, with
 /// sudo in a terminal. No grant covers them.
-const THEIRS: &[&str] = &["discard", "fresh", "allow_no_unlock", "take_a", "take_b"];
+const THEIRS: &[&str] = &["allow_no_unlock"];
 type Row = (
     &'static str,
     Option<Level>,
@@ -224,7 +226,7 @@ fn row(name: &str, args: &Value) -> Result<(&'static Op, Level), Failure> {
             "Nothing was changed: this computer has {has}, and `{name}` is for those with {for_those}.{}",
             match name {
                 "recab.update" => " `prepare_root` with `what` `update` installs the newest release into the running system.",
-                "recab.copy" | "recab.combine" => " `install`, `update` and `remove` with `for` `everyone` change the running system.",
+                "recab.copy" => " `install`, `update` and `remove` with `for` `everyone` change the running system.",
                 "release.apply" => " `prepare_root` with `what` `update` installs the newest release into the spare root.",
                 _ => "",
             }
@@ -561,7 +563,7 @@ fn pass_on_apart(uid: u32, request: &[u8]) -> Result<Vec<u8>, Failure> {
 fn compares(request: &[u8]) -> bool {
     matches!(
         serde_json::from_slice(request),
-        Ok(Request::Do(Do { op, .. })) if op == "recab.changes" || op == "recab.combine-plan"
+        Ok(Request::Do(Do { op, .. })) if op == "recab.changes" || op == "recab.copy-plan"
     )
 }
 
@@ -692,7 +694,7 @@ fn carry_out(asked: Do, uid: u32) -> Result<Done, Failure> {
         if !read.changes() {
             covered(uid, &asked.op, &asked.args)?;
             // These two wait for recab's lock, and the caller with them.
-            if matches!(op.name, "recab.changes" | "recab.combine-plan") {
+            if matches!(op.name, "recab.changes" | "recab.copy-plan") {
                 limits::nobody_writes()?;
             }
             return read.read().map(Done::from);
@@ -889,7 +891,9 @@ fn fits(op: &Op, args: &Value, prepared: &Prepared, uid: u32) -> Result<File, Fa
         spare_root()?;
     }
     match op.name {
-        "recab.copy" => {}
+        // A clean copy runs no recipe. Any other copy may write the other
+        // root's own programs again.
+        "recab.copy" if args["fresh"].as_bool() == Some(true) => {}
         // What these touch is the system's list of sources, or what Recipe
         // fetches again. A source that is wrong must be removable, so no
         // check of the other sources goes before them.
@@ -897,7 +901,7 @@ fn fits(op: &Op, args: &Value, prepared: &Prepared, uid: u32) -> Result<File, Fa
         "recipe.source-add" => everyone_source(args).map_err(no)?,
         "recipe.update" => only_roots_recipes(roots, &texts(&args["names"]))?,
         // Recover may run the root's effects recipe, as an install does.
-        "recipe.install" | "recipe.remove" | "recab.update" | "recab.combine"
+        "recipe.install" | "recipe.remove" | "recab.copy" | "recab.update"
         | "recipe.recover" | "release.apply" => only_roots_recipes(roots, &[])?,
         _ => limits::check(op.name, args, uid)?,
     }
@@ -1018,7 +1022,7 @@ fn spare_root() -> Result<(), Failure> {
 ///
 /// Recipe runs a recipe of the system by its path, as it finds it: from a
 /// source that is a folder, from its own store, again from where an earlier
-/// change came from when an update or a combine puts that change into the new
+/// change came from when a copy or an update puts that change into the new
 /// root, and from where an installed package came from. A
 /// person who once installed from their home left such a path behind, and
 /// their agent can write there: what it put in would run in the next root as
@@ -1366,7 +1370,7 @@ fn reachable(grant: &Grant) -> Result<(), Failure> {
 
 /// Read with root's rights what this account may not read itself. Of the
 /// reads [`TABLE`] has `recab.status`, `recab.changes` and
-/// `recab.combine-plan` (they read both roots), `recboot.status` (the EFI system
+/// `recab.copy-plan` (they read both roots), `recboot.status` (the EFI system
 /// partition may be mounted for root alone), and `network.read`: firewalld tells an
 /// ordinary account its zones and not what they let in.
 pub fn read(name: &'static str) -> Result<Value, Failure> {

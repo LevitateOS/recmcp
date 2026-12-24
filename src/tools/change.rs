@@ -1,5 +1,4 @@
-//! The tools of the level `change`: the root that starts next, when the spare
-//! root is copied again, one setting
+//! The tools of the level `change`: the root that starts next, one setting
 //! back to what the system ships, a service, the firewall, a restart. Behind the
 //! feature `system`.
 //!
@@ -16,7 +15,7 @@ use super::{
 };
 use crate::ask::{in_terminal, ConfirmedBy, Question};
 use crate::grant::{self, Roots};
-use crate::ops::{self, recab::MOST_DAYS};
+use crate::ops;
 use crate::wire::Failure;
 use crate::{helper, limits, mcp, run};
 use serde_json::{json, Value};
@@ -131,7 +130,7 @@ pub(super) fn start_root(arguments: &Value, caller: &Caller) -> Out {
                 for problem in texts_of(&s, "other_problems").iter().take(5) {
                     text.push_str(&format!("\n- {}", word(problem, 200)));
                 }
-                text.push_str("\n`prepare_root` with `what` `copy` makes it a copy of the running system again.");
+                text.push_str("\n`prepare_root` with `what` `copy` copies the running system into it again, and with `fresh` true also throws away what it had of its own.");
                 return Err(refused(text));
             }
             let about = match spare.went_back() {
@@ -155,7 +154,7 @@ pub(super) fn start_root(arguments: &Value, caller: &Caller) -> Out {
             }
             if !older && !missing.is_empty() {
                 return Err(refused(format!(
-                    "Nothing was changed: root {other} is older, it does not have these changes of root {booted}:\n{}`prepare_root` with `what` `copy` makes it the same as the running system, `what` `combine` does that and keeps what only root {other} has, and `older` true starts it as it is, if the person wants the older system.",
+                    "Nothing was changed: root {other} is older, it does not have these changes of root {booted}:\n{}`prepare_root` with `what` `copy` gives it these and keeps what only root {other} has, and `older` true starts it as it is, if the person wants that.",
                     listed(&missing, 8)
                 )));
             }
@@ -241,51 +240,6 @@ pub(super) fn start_root(arguments: &Value, caller: &Caller) -> Out {
             )
         }
     }
-}
-
-// ------------------------------------------------------------------ copy_when
-
-pub(super) fn copy_when(arguments: &Value, caller: &Caller) -> Out {
-    let a = args(arguments, "copy_when", &["when", "days"])?;
-    let days = match (a.need("when")?, &arguments["days"]) {
-        ("before-change", Value::Null) => None,
-        ("days", days) if days.is_u64() => days.as_u64(),
-        ("before-change", _) => return Err(bad("`days` goes with `when` `days`.")),
-        ("days", _) => return Err(bad(format!("`when` `days` needs `days`, a whole number from 1 to {MOST_DAYS}."))),
-        _ => return Err(bad("`when` is `before-change` or `days`.")),
-    };
-    let change = match days {
-        Some(days) => json!({"days": days}),
-        None => json!({}),
-    };
-    let plan = may(caller, "recab.copy-when", change)?;
-    let s = status(caller, &grant::standing()).map_err(|why| {
-        refused(format!("Nothing was changed: recab's state could not be read, so the person could not be told what is set now. {why}"))
-    })?;
-    let words = |days: Option<u64>| match days {
-        Some(days) => format!("{days} days after the spare root falls behind"),
-        None => "right before the next change of a program".to_string(),
-    };
-    let now = s["copy_when"]["days"].as_u64();
-    if now == days {
-        return nothing(format!("It is set so already: the spare root is copied again {}.", words(days)));
-    }
-    let after = match days {
-        Some(days) => format!("After the spare root has been behind for {days} days, recab copies the running system over it by itself, and the older system it held is gone. Until then Recipe pauses before a change of a program, because the older root lacks something."),
-        None => "When the spare root is only behind, the next change of a program first copies the running system over it, and the older system it held is gone then.".to_string(),
-    };
-    let told = format!(
-        "Set when {} copies the running system over the spare root:\n{}, instead of {}.\n{after}",
-        mcp::system(),
-        words(days),
-        words(now)
-    );
-    let (_, confirmed) = ask_and_do(caller, "copy_when", plan, told, "Set it", "Leave it as it is")?;
-    done(
-        &[format!("The spare root is copied again {}.", words(days))],
-        confirmed,
-        "set",
-    )
 }
 
 // --------------------------------------------------------------- undo_settings

@@ -414,12 +414,22 @@ pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
         );
         format!("{change} && {} --permanent", as_admin(&change))
     };
+    let takes = || {
+        let mut words = String::new();
+        for (key, root) in [("take_a", "A"), ("take_b", "B")] {
+            let ids = args.get(key).and_then(Value::as_array);
+            for id in ids.into_iter().flatten().filter_map(Value::as_str) {
+                words.push_str(&format!(" --take {root} {}", quoted(id)));
+            }
+        }
+        words
+    };
     let command = match op {
         "recab.copy" | "recab.update" => format!(
             "recab {}{}{}{}{}",
             if op == "recab.copy" { "copy" } else { "update" },
+            takes(),
             if set("reinstall") { " --reinstall" } else { "" },
-            if set("discard") { " --discard-changes" } else { "" },
             if set("fresh") { " --fresh" } else { "" },
             if set("allow_no_unlock") { " --allow-initramfs-without-unlock" } else { "" },
         ),
@@ -431,20 +441,6 @@ pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
         "recab.boot-other" if set("cancel") => "recab boot-other --cancel".to_string(),
         "recab.boot-other" if set("older") => "recab boot-other --older".to_string(),
         "recab.boot-other" => "recab boot-other".to_string(),
-        "recab.combine" => {
-            let mut command = "recab combine".to_string();
-            for (key, root) in [("take_a", "A"), ("take_b", "B")] {
-                let ids = args.get(key).and_then(Value::as_array);
-                for id in ids.into_iter().flatten().filter_map(Value::as_str) {
-                    command.push_str(&format!(" --take {root} {}", quoted(id)));
-                }
-            }
-            command
-        }
-        "recab.copy-when" => match args.get("days").and_then(Value::as_u64) {
-            Some(days) => format!("recab copy-when days {days}"),
-            None => "recab copy-when before-change".to_string(),
-        },
         "recab.keep" => "recab keep".to_string(),
         "recab.settings-reset" => format!("recab settings reset {}", text("path")),
         "recipe.source-add" => match (text("address"), text("folder")) {

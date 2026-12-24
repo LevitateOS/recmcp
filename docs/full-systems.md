@@ -153,10 +153,9 @@ level `prepare` and asks nobody, and takes no `name`.
 | `system` | Facts: what this computer is, what needs attention, roots, release, services, disks, network, and the level this agent has | look |
 | `logs` | Reads logs by service, time, importance and text | look |
 | `recover` | Finishes or undoes a system change that a power cut or a crash cut off (`recipe --system recover`, never `--abandon`) | prepare, and change with one root (asked) |
-| `root_changes` | What each root has that the other lacks, hand changes included, and what a combine would do | prepare |
-| `prepare_root` | Fills the spare root: a copy of the running one, both roots combined, or the newest release. With one root: installs the newest release into the running system (`recupdate apply`), asked every time | prepare, and change with one root |
+| `root_changes` | What each root has that the other lacks, hand changes included, and what a copy would do | prepare |
+| `prepare_root` | Fills the spare root: a copy of the running one that keeps what the spare has of its own, or the newest release. With one root: installs the newest release into the running system (`recupdate apply`), asked every time | prepare, and change with one root |
 | `start_root` | Starts the spare root at the next boot, once; takes that back; or keeps the running root as the default | change |
-| `copy_when` | Sets when a spare root that is only behind is copied over by itself | change |
 | `undo_settings` | Sets one file in `/etc` back to what the system ships; applies at the next boot | change |
 | `service` | Starts, stops, restarts, enables or disables a service | change |
 | `firewall` | Opens or closes a port or a service | change |
@@ -184,10 +183,8 @@ and that `system` is the first call. The rest says:
 1. Read `system` first. It names what needs attention.
 2. Change the spare root, not the running one. Nothing there is active until the
    computer starts into it.
-3. A spare root that is only behind is copied over before the next change. One
-   with changes of its own is not overwritten: `root_changes` lists them and
-   `prepare_root` can combine both. Only the person can drop them, or choose a
-   side where both roots changed the same thing, with sudo in a terminal.
+3. A copy keeps what the spare root has of its own. Where both roots changed
+   the same thing differently, the person says which side stays.
 4. `/etc` and `/home` are shared. Going back to the other root does not undo a
    setting or bring back a file.
 5. After a restart, read `system` again and compare.
@@ -209,12 +206,10 @@ that hangs very early still needs the power button.
 - **look**: as on AcornOCI. Each install, update or removal of the person's own
   software is a question.
 - **prepare**: no question for each change, because the grant was the yes and the
-  result can be thrown away. Four things no grant covers: discarding what only
-  the spare root has (`discard`), choosing which side of a clash stays (`take`),
-  making its file system anew (`fresh`) and accepting an initramfs without the
-  unlock step of an encrypted installation (`allow_no_unlock`). The tools and
-  root's helper refuse them and name the command, and the person runs it with
-  sudo in a terminal.
+  result can be thrown away. One thing no grant covers: accepting an initramfs
+  without the unlock step of an encrypted installation (`allow_no_unlock`). The
+  tools and root's helper refuse it and name the command, and the person runs it
+  with sudo in a terminal.
 - **change**: always a question, with the facts. Stopping SSH, closing its port or
   the connection in use says so in the question (recweb REQ-14).
 - **Nobody there**, as in a scheduled job: `prepare` works, on two roots. What needs a question is
