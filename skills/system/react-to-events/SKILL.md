@@ -31,7 +31,7 @@ This server pushes four events to a program that subscribes. Nothing subscribes 
 
 ## The events
 
-- `service_failed`: a service ended in failure and is not started again by systemd. It takes an optional `service`, such as `sshd`, to watch only that one. The payload has `service`, `result` and `failed_at`. `logs(service="sshd.service", time="-1h")` says why.
+- `service_failed`: a service ended in failure and is not started again. It takes an optional `service`, such as `sshd`, to watch only that one. The payload has `service`, `result` and `failed_at`. `logs(service="sshd.service", time="-1h")` says why.
 - `root_fell_back`: a new root did not start well and recab went back to the other. Only with two roots. The payload has `root`, `back_to`, `how` and `found_at`. `system(part="roots")` says what runs now.
 - `release_available`: the daily check found a newer release. The payload has `version`, `serial` and `installed_serial`. `system(part="release")` says what it brings.
 - `disk_nearly_full`: a file system passed 90% full. The payload has `mount`, `percent`, `size_bytes` and `free_bytes`. `system(part="disks")` lists them.

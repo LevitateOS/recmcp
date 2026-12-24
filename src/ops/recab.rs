@@ -149,8 +149,11 @@ fn clash_ids(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failu
     let ids = value.as_array().map(Vec::as_slice).unwrap_or_default();
     if ids.len() > MOST_CLASHES {
         return Err(bad_request(format!(
-            "`{}` takes as `{}` at most {MOST_CLASHES} ids. With more clashes than that, the person combines in a terminal: `sudo recab combine --dry-run` lists them, and `sudo recab combine` takes one `--take A ID` or `--take B ID` for each.",
-            op.name, argument.name
+            "`{}` takes as `{}` at most {MOST_CLASHES} ids. With more clashes than that, the person combines in a terminal: `{}` lists them, and `{}` takes one `--take A ID` or `--take B ID` for each.",
+            op.name,
+            argument.name,
+            crate::host::as_admin("recab combine --dry-run"),
+            crate::host::as_admin("recab combine")
         )));
     }
     if !value.is_array() || !ids.iter().all(|id| id.as_str().is_some_and(clash_id)) {

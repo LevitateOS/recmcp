@@ -15,6 +15,7 @@ use super::{
 use crate::ask::{ConfirmedBy, Question, Stop};
 use crate::grant::{self, Level, Roots, Standing};
 use crate::helper;
+use crate::host;
 use crate::ops::{self, Op};
 use crate::run::unix_secs;
 use crate::wire::FailureKind;
@@ -320,7 +321,10 @@ pub(super) fn recover(arguments: &Value, caller: &Caller) -> Out {
         other => doc.line(super::confirmed_words(other)),
     };
     doc.line(where_it_goes());
-    doc.line("When Recipe finds that a path holds neither the old nor the new version, it changes nothing more and the run fails with that message. What to do then is the person's choice: `sudo recipe --system recover --abandon` deletes the journal and the staged files and keeps the root as it is.");
+    doc.line(format!(
+        "When Recipe finds that a path holds neither the old nor the new version, it changes nothing more and the run fails with that message. What to do then is the person's choice: `{}` deletes the journal and the staged files and keeps the root as it is.",
+        host::as_admin("recipe --system recover --abandon")
+    ));
     doc.line(if ended.is_some() {
         "It has already finished, and it went well.".to_string()
     } else {
@@ -675,8 +679,10 @@ fn combine_clashes(caller: &Caller, take: &[(String, String)], args: &Value) -> 
             return Ok(());
         }
         return Err(refused(format!(
-            "Nothing was changed: both roots changed these, and only one side of each can stay:\n{}Which side stays is the person's choice, and no grant covers it. Show them both sides; `root_changes` with `plan` true has the lines that differ in text files. They do it in the Recab window, or in a terminal: `sudo recab combine --dry-run` lists the clashes, and `sudo recab combine` takes one `--take A ID` or `--take B ID` for each. This call with `take` answers with the whole command for their choice.\nAfter the person has run it, read `system`.",
-            listed(&clashes, CLASHES)
+            "Nothing was changed: both roots changed these, and only one side of each can stay:\n{}Which side stays is the person's choice, and no grant covers it. Show them both sides; `root_changes` with `plan` true has the lines that differ in text files. They do it in the Recab window, or in a terminal: `{}` lists the clashes, and `{}` takes one `--take A ID` or `--take B ID` for each. This call with `take` answers with the whole command for their choice.\nAfter the person has run it, read `system`.",
+            listed(&clashes, CLASHES),
+            host::as_admin("recab combine --dry-run"),
+            host::as_admin("recab combine")
         )));
     }
     let command = crate::ask::in_terminal("recab.combine", args);
@@ -684,7 +690,7 @@ fn combine_clashes(caller: &Caller, take: &[(String, String)], args: &Value) -> 
     let after = "After the person has run it, read `system`.";
     let plan = match plan {
         Ok(plan) => plan,
-        Err(why) => return Err(refused(format!("Nothing was changed. {own}What it would leave out could not be read: {why} `sudo recab combine --dry-run` lists it. A combine that was cut off is finished by the same call without `take`.\n{after}"))),
+        Err(why) => return Err(refused(format!("Nothing was changed. {own}What it would leave out could not be read: {why} `{}` lists it. A combine that was cut off is finished by the same call without `take`.\n{after}", host::as_admin("recab combine --dry-run")))),
     };
     let clashes = plan["clashes"].as_array().cloned().unwrap_or_default();
     if let Some((_, id)) = take.iter().find(|(_, id)| clashes.iter().all(|clash| clash["id"].as_str() != Some(id))) {
@@ -721,7 +727,7 @@ pub(super) fn root_changes(arguments: &Value, caller: &Caller) -> Out {
     }
     let standing = grant::standing();
     let read = |name| {
-        root_read(caller, &standing, name).map_err(|why| refused(format!("Nothing was changed: {why} It needs the level `prepare` (`sudo recmcp allow prepare`), or the person runs `sudo recab changes`.")))
+        root_read(caller, &standing, name).map_err(|why| refused(format!("Nothing was changed: {why} It needs the level `prepare` (`{}`), or the person runs `{}`.", host::as_admin("recmcp allow prepare"), host::as_admin("recab changes"))))
     };
     let changes = read("recab.changes")?;
     let (booted, other) = (super::plain_word(&text_of(&changes, "booted"), 2), super::plain_word(&text_of(&changes, "other"), 2));
@@ -968,9 +974,9 @@ fn standing_lines(standing: &Standing) -> Vec<String> {
             "This agent (account {account}) may read the system, and change this account's own software after the person says yes. It may change nothing else. {why}{}",
             // With two roots the level named is the smaller of the two.
             if grant::least() == Level::Prepare {
-                " To start that root, and for services, the firewall, settings and a restart: `sudo recmcp allow change`."
+                format!(" To start that root, and for services, the firewall, settings and a restart: `{}`.", host::as_admin("recmcp allow change"))
             } else {
-                ""
+                String::new()
             }
         ),
         (_, None) => format!("This agent (account {account}) may read the system and change nothing else."),
@@ -1324,9 +1330,11 @@ fn boot_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut V
     if let (Some(root), Some(loader)) = (s["root_version"].as_str(), s["loader_version"].as_str()) {
         if version_newer(root, loader) {
             attention.push(format!(
-                "The root has a newer boot loader ({}) than the one on the EFI system partition ({}). `recboot-refresh.service` updates it after the next start that proves good, or the person does it: `sudo recboot refresh`.",
+                "The root has a newer boot loader ({}) than the one on the EFI system partition ({}). `{}` updates it after the next start that proves good, or the person does it: `{}`.",
                 word(root, 40),
-                word(loader, 40)
+                word(loader, 40),
+                if host::init() == host::Init::Openrc { "recboot-refresh" } else { "recboot-refresh.service" },
+                host::as_admin("recboot refresh")
             ));
         }
     }
@@ -1337,8 +1345,9 @@ fn boot_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut V
     ));
     if matches!(secure.as_str(), "on" | "setup-mode") && mok == "not-enrolled" {
         attention.push(format!(
-            "Secure Boot is {}, and this system's key is not enrolled in the firmware (MOK): the firmware may refuse to start what is signed with it. The key is on the EFI system partition (`enroll-…-key.cer`) for the person to enroll at the computer. `sudo recboot status` shows it.",
-            if secure == "on" { "on" } else { "in setup mode" }
+            "Secure Boot is {}, and this system's key is not enrolled in the firmware (MOK): the firmware may refuse to start what is signed with it. The key is on the EFI system partition (`enroll-…-key.cer`) for the person to enroll at the computer. `{}` shows it.",
+            if secure == "on" { "on" } else { "in setup mode" },
+            host::as_admin("recboot status")
         ));
     }
     let entries = s["firmware_entries"].as_array().cloned().unwrap_or_default();
@@ -1367,8 +1376,9 @@ fn boot_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut V
     }
     if !missing.is_empty() {
         attention.push(format!(
-            "A firmware boot entry points at a file that is not on the EFI system partition: {}. The computer may not start from it. The person can write the entries again: `sudo recboot refresh`.",
-            missing.join(", ")
+            "A firmware boot entry points at a file that is not on the EFI system partition: {}. The computer may not start from it. The person can write the entries again: `{}`.",
+            missing.join(", "),
+            host::as_admin("recboot refresh")
         ));
     }
     Ok(Part { lines, data: s })
@@ -1520,9 +1530,9 @@ fn network_part(caller: &Caller, standing: &Standing, full: bool) -> Found {
             format!(
                 "Firewall: {why} {}",
                 if standing.level >= Level::Change {
-                    "Root's helper could not read them either."
+                    "Root's helper could not read them either.".to_string()
                 } else {
-                    "With the level `change` (`sudo recmcp allow change`) root's helper reads them for this account; so does an active session at this computer."
+                    format!("With the level `change` (`{}`) root's helper reads them for this account; so does an active session at this computer.", host::as_admin("recmcp allow change"))
                 }
             )
         } else {

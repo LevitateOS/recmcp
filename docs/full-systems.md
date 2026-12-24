@@ -2,10 +2,14 @@
 
 Design, 2026-12-15, accepted by the owner the same day. Built on 2026-12-17: the
 three levels, the helper, the tools of section 4 and the instructions, for
-systems that run systemd. Not built: AcornOS (OpenRC, `doas`), a page for the
-grant, and what section 7 calls later. Section 3 also says where what is built
-is narrower than what was designed.
+systems that run systemd, and since 2026-12-24 for AcornOS (OpenRC, `doas`). Not
+built: a page for the grant, and what section 7 calls later. Section 3 also says
+where what is built is narrower than what was designed.
 What still needs `sudo`, because no tool does it yet, is in `docs/gaps.md`.
+
+The commands here are those of the systemd systems. On AcornOS `doas` stands for
+`sudo`, and `rc-service` and `rc-update` for `systemctl`; what else differs
+there is in `docs/acornos.md`.
 
 recmcp is the MCP server of AcornOCI, the container system. This design brings it
 to LevitateOS, EmberOS and AcornOS, which are made to be run by the person's own
@@ -46,12 +50,13 @@ logs, disks and the firewall.
   `--for 30d` and `--until-removed` are longer, `sudo recmcp allow none` takes it
   back, and `sudo recmcp allow` lists what is given.
 - The grant names one account. It is a root-owned file in `/var/lib/recmcp/`: both
-  roots share it, and no restored `/etc` brings it back. A sudo rule lets that
-  account start the root helper and nothing else.
-- The helper works in a unit of systemd, out of the account's reach, and reads the
-  grant there right before each operation. It knows the fixed list of operations,
+  roots share it, and no restored `/etc` brings it back. A rule of sudo (of doas
+  on AcornOS) lets that account start the root helper and nothing else.
+- The helper works out of the account's reach (in a unit of systemd; on AcornOS
+  it detaches itself) and reads the grant there right before each operation. It knows the fixed list of operations,
   checks every argument itself, and takes no command lines.
-- Each grant, run, stop and refusal without a grant is a line in the system log.
+- Each grant, run, stop and refusal without a grant is a line in the system log,
+  and on AcornOS also in `/var/log/recmcp.log`.
 - `prepare` installs only from the system's own recipe sources, because
   `recipe --system` reads no others. A recipe the agent wrote can be installed
   for the person, not for the system. Adding a system source stays with the
@@ -81,7 +86,8 @@ The helper runs as root for a caller who may be hostile, and some operations giv
 away more than their row in the table says. These stay with the person, and each
 refusal names the command (`src/limits.rs`):
 
-- **Services.** Templates, because the part after `@` goes into a command of
+- **Services** (AcornOS has its own list and a stricter rule, `docs/acornos.md`).
+  Templates, because the part after `@` goes into a command of
   root's. The parts of systemd, D-Bus, polkit, accounts, the audit and system
   logs, and everything of ours (`rec*`): they hold recmcp to its grant and write
   down what it did. Other programs that load firewall rules, and stopping or
@@ -232,8 +238,8 @@ what the caller says. recweb and the desktop apps show the same runs.
 `claude mcp add --scope user basalt -- ssh basalt recmcp`.
 
 **Order**
-1. LevitateOS and EmberOS. AcornOS follows: recweb's operations know systemd only,
-   and the helper has to work with `doas` and OpenRC.
+1. LevitateOS and EmberOS. AcornOS followed: recweb's operations knew systemd
+   only, and the helper had to work with `doas` and OpenRC (`docs/acornos.md`).
 2. `look` and `prepare` first, then `change`.
 3. Nothing is pushed while an image build runs, because every push to a pinned
    repository stops it.

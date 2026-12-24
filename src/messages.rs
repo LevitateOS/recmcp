@@ -14,6 +14,7 @@
 //! on its standard input, where no list of processes shows them.
 
 use crate::account;
+use crate::host;
 use crate::grant::{account_of, as_root, note, root_alone, write_whole};
 use crate::{clean, mcp, ops, qr};
 use anyhow::{Context, bail};
@@ -40,8 +41,20 @@ const PUBLIC: &str = "https://ntfy.sh";
 /// The longest message, in characters. ntfy makes a file of one over 4 KiB.
 pub(crate) const LONGEST: usize = 1000;
 /// The way to messages, for a refusal.
-pub(crate) const WAY_ON: &str =
-    "The person can set them up in a terminal: `sudo recmcp messages ntfy`.";
+fn way_on() -> String {
+    format!(
+        "The person can set them up in a terminal: `{}`.",
+        host::as_admin("recmcp messages ntfy")
+    )
+}
+
+/// What `--account` says of itself.
+fn account_help() -> String {
+    format!(
+        "The account, when it is not the one that used {}",
+        host::admin().name()
+    )
+}
 
 /// `UID.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,14 +88,12 @@ enum To {
         #[arg(long)]
         new: bool,
 
-        /// The account, when it is not the one that used sudo.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", help = account_help())]
         account: Option<String>,
     },
     /// Nowhere any more.
     Off {
-        /// The account, when it is not the one that used sudo.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", help = account_help())]
         account: Option<String>,
     },
 }
@@ -156,8 +167,8 @@ fn find(uid: u32) -> Result<Option<Channel>, String> {
 /// Send the agent's words to the person of this account.
 pub(crate) fn tell(text: &str, urgent: bool) -> Result<(), String> {
     let channel = find(account::euid())
-        .map_err(|why| format!("Messages to the person do not work here: {why}. {WAY_ON}"))?
-        .ok_or_else(|| format!("Messages to the person are not set up on this computer. {WAY_ON} Until then, say it in the chat."))?;
+        .map_err(|why| format!("Messages to the person do not work here: {why}. {}", way_on()))?
+        .ok_or_else(|| format!("Messages to the person are not set up on this computer. {} Until then, say it in the chat.", way_on()))?;
     let title = format!("{}: your agent", mcp::system());
     send(&channel, &title, text, urgent, Instant::now() + PATIENCE).map_err(|why| {
         format!(
@@ -181,8 +192,10 @@ pub fn tell_for(account: &str) -> Result<(), Untold> {
     let failed = |why: String| Untold::Failed(why);
     if account::euid() != 0 {
         return Err(failed(
-            "This needs root. Run `sudo recmcp tell --user NAME`, with the message on standard input."
-                .to_string(),
+            format!(
+                "This needs root. Run `{}`, with the message on standard input.",
+                host::as_admin("recmcp tell --user NAME")
+            ),
         ));
     }
     as_root().map_err(|why| failed(format!("{why:#}")))?;
@@ -201,10 +214,11 @@ pub fn tell_for(account: &str) -> Result<(), Untold> {
         ))
     })?;
     let channel = find(uid)
-        .map_err(|why| failed(format!("Messages to the person do not work here: {why}. {WAY_ON}")))?
+        .map_err(|why| failed(format!("Messages to the person do not work here: {why}. {}", way_on())))?
         .ok_or_else(|| {
             Untold::NotSetUp(format!(
-                "No messages are set up for this account. {WAY_ON}"
+                "No messages are set up for this account. {}",
+                way_on()
             ))
         })?;
     let text = message(until).map_err(failed)?;
@@ -325,7 +339,10 @@ pub fn main(asked: Asked) -> anyhow::Result<()> {
             To::Ntfy { .. } => "ntfy",
             To::Off { .. } => "off",
         };
-        bail!("This needs root. Run `sudo recmcp messages {word}`.");
+        bail!(
+            "This needs root. Run `{}`.",
+            host::as_admin(&format!("recmcp messages {word}"))
+        );
     }
     as_root()?;
     match to {
@@ -356,17 +373,30 @@ pub fn main(asked: Asked) -> anyhow::Result<()> {
 
 /// Whether messages are set up. An agent may read this, so it has no topic.
 fn say() -> anyhow::Result<()> {
-    let uid = match (account::euid(), std::env::var("SUDO_UID")) {
-        (0, Ok(uid)) => uid.parse().context("SUDO_UID is no number")?,
+    // Whoever became root for this: doas names them, sudo numbers them. The
+    // other one's variable could be anybody's.
+    let uid = match (account::euid(), host::admin()) {
+        (0, host::Admin::Sudo) => match std::env::var("SUDO_UID") {
+            Ok(uid) => uid.parse().context("SUDO_UID is no number")?,
+            Err(_) => 0,
+        },
+        (0, host::Admin::Doas) => match std::env::var("DOAS_USER") {
+            // Root itself is uid 0, as with sudo: no account of a person's.
+            Ok(name) if account::named(&name)?.is_some_and(|account| account.uid == 0) => 0,
+            Ok(_) => account_of(None)?.0,
+            Err(_) => 0,
+        },
         (uid, _) => uid,
     };
     match find(uid) {
         Ok(Some(channel)) => println!(
-            "Your agent can send you messages, through ntfy on {}.\n\nShow the topic and send a test message: sudo recmcp messages ntfy\nTurn them off: sudo recmcp messages off",
-            channel.server
+            "Your agent can send you messages, through ntfy on {}.\n\nShow the topic and send a test message: {}\nTurn them off: {}",
+            channel.server,
+            host::as_admin("recmcp messages ntfy"),
+            host::as_admin("recmcp messages off")
         ),
-        Ok(None) => println!("Your agent can send you no messages. {WAY_ON}"),
-        Err(why) => bail!("Messages do not work here: {why}. {WAY_ON}"),
+        Ok(None) => println!("Your agent can send you no messages. {}", way_on()),
+        Err(why) => bail!("Messages do not work here: {why}. {}", way_on()),
     }
     Ok(())
 }
@@ -448,10 +478,11 @@ fn ntfy(server: Option<String>, new: bool, account: Option<&str>) -> anyhow::Res
     ) {
         Ok(()) => println!("A test message was sent. It shows once you are subscribed."),
         Err(why) => bail!(
-            "It is set up, but the test message was not sent: {why}. Try again with `sudo recmcp messages ntfy`."
+            "It is set up, but the test message was not sent: {why}. Try again with `{}`.",
+            host::as_admin("recmcp messages ntfy")
         ),
     }
-    println!("\nTo turn them off: sudo recmcp messages off");
+    println!("\nTo turn them off: {}", host::as_admin("recmcp messages off"));
     Ok(())
 }
 

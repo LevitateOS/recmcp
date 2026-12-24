@@ -24,6 +24,7 @@ use crate::wire::{By, Failure, FailureKind, ListedRun, OutputLine, RunEnd, RunRe
 use crate::Surface;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 #[cfg(feature = "system")]
@@ -171,8 +172,44 @@ fn with_for(mut properties: Value, words: &str) -> Value {
 
 // ------------------------------------------------------------------- the list
 
-/// Every tool, in the order the host is told.
-pub static TOOLS: &[Tool] = &[
+/// Every tool, in the order the host is told, with the words of this system.
+pub static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
+    WRITTEN
+        .iter()
+        .map(|tool| Tool {
+            description: described(tool.description),
+            ..*tool
+        })
+        .collect()
+});
+
+/// A description as this system has it: its commands, and on OpenRC the names
+/// of its services and of its log's numbers.
+fn described(written: &'static str) -> &'static str {
+    #[allow(unused_mut)]
+    let mut text = crate::skills::here(written);
+    #[cfg(feature = "system")]
+    if crate::host::init() == crate::host::Init::Openrc {
+        text = text
+            .replace("(a unit, as `sshd.service`)", "(its name, as `sshd`)")
+            .replace("as journalctl numbers them", "as syslog numbers them");
+    }
+    if text == written {
+        written
+    } else {
+        // Once for each tool, for as long as the program runs.
+        text.leak()
+    }
+}
+
+/// Whether OpenRC keeps this system's services.
+#[cfg(feature = "system")]
+fn openrc() -> bool {
+    crate::host::init() == crate::host::Init::Openrc
+}
+
+/// The tools as they are written here.
+const WRITTEN: &[Tool] = &[
     Tool {
         name: "show",
         title: "Show a page",
@@ -430,8 +467,12 @@ pub static TOOLS: &[Tool] = &[
         input: || {
             obj(
                 json!({
-                    "service": text_schema("Only this unit."),
-                    "time": text_schema("Since when: `boot`, or a time as journalctl takes it, such as `-1h`, `yesterday` or `2026-12-15 10:00`."),
+                    "service": text_schema(if openrc() { "Only this service." } else { "Only this unit." }),
+                    "time": text_schema(if openrc() {
+                        "Since when: `boot`, or a time such as `-1h`, `yesterday` or `2026-12-15 10:00`."
+                    } else {
+                        "Since when: `boot`, or a time as journalctl takes it, such as `-1h`, `yesterday` or `2026-12-15 10:00`."
+                    }),
                     "importance": {"type": "integer", "minimum": 0, "maximum": 7, "description": "Only lines at this number and more urgent."},
                     "text": text_schema("Only lines that contain this text.")
                 }),
@@ -2044,7 +2085,7 @@ fn plan_source(op: &'static Op, args: Value) -> Result<Plan, Stop> {
     let everyone = args.get("place").and_then(Value::as_str) == Some("everyone");
     let here = if everyone { format!("for everyone on {}", mcp::system()) } else { at() };
     // What the person types: root's, for the system's own sources.
-    let sudo = if everyone { "sudo " } else { "" };
+    let sudo = if everyone { crate::skills::here("sudo ") } else { String::new() };
     let then = if everyone {
         "Recipes from it can then be installed for everyone, and Recipe runs them as root."
     } else {
@@ -2090,8 +2131,8 @@ fn plan_source(op: &'static Op, args: Value) -> Result<Plan, Stop> {
         // Asked about only for everyone: root fetches from the sources' addresses.
         "recipe.refresh" => {
             let (what, command) = match one("source") {
-                Some(source) => (format!("the list of the source {source}"), format!("sudo recipe refresh {source}")),
-                None => ("the lists of every remote source of the system".to_string(), "sudo recipe refresh".to_string()),
+                Some(source) => (format!("the list of the source {source}"), crate::skills::here("sudo ") + &format!("recipe refresh {source}")),
+                None => ("the lists of every remote source of the system".to_string(), crate::skills::here("sudo recipe refresh")),
             };
             plan_simple(
                 op,
@@ -2305,7 +2346,7 @@ fn paused(listed: &ListedRun) -> Option<(String, String)> {
     let running = plain_word(&text_of(facts, "running_root"), 2);
     let release = |key: &str| facts[key].as_array().into_iter().flatten().any(|change| change["kind"] == "release");
     let relation = text_of(facts, "relation");
-    let copy = "`prepare_root` with `what` `copy` and `discard` true changes nothing and answers with what would be lost and the command for the person, `sudo recab copy --discard-changes`. After they have run it, make the same call again.";
+    let copy = crate::skills::here("`prepare_root` with `what` `copy` and `discard` true changes nothing and answers with what would be lost and the command for the person, `sudo recab copy --discard-changes`. After they have run it, make the same call again.");
     let way = if !facts["copy"].is_null() {
         format!("Root {other} lacks something the running root {running} has, and recab is set to wait some days before it copies over it. To go on with a copy: `prepare_root` with `what` `copy`, follow it with `run_status`, then make the same call again. What root {other} holds now is then gone, so that is the person's choice.")
     } else if !facts["combine"].is_null() {

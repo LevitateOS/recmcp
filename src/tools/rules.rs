@@ -436,7 +436,7 @@ fn plain_answer(caller: &Caller, what: &str, words: &[&str], as_root: bool) -> O
         Err(Trouble::Sudo(why)) => {
             let account = account::no_administrator();
             let account = account.as_deref();
-            let command = format!("sudo recagent rules {}{}", words.join(" "), for_user(account));
+            let command = crate::host::as_admin(&format!("recagent rules {}{}", words.join(" "), for_user(account)));
             return Err(for_a_terminal(&why, &command, account));
         }
     };
@@ -450,7 +450,7 @@ fn plain_answer(caller: &Caller, what: &str, words: &[&str], as_root: bool) -> O
 
 /// The command for a terminal that adds a rule.
 fn add_command(name: &str, rule: &Rule, account: Option<&str>) -> String {
-    let mut line = format!("sudo recagent rules add {}", quoted(name));
+    let mut line = crate::host::as_admin(&format!("recagent rules add {}", quoted(name)));
     for each in &rule.options {
         line.push(' ');
         line.push_str(&quoted(each));

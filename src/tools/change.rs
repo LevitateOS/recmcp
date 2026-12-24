@@ -323,10 +323,14 @@ pub(super) fn undo_settings(arguments: &Value, caller: &Caller) -> Out {
 
 // --------------------------------------------------------------------- service
 
+/// A service's name without systemd's suffix, which OpenRC does not have.
+fn plain_name(unit: &str) -> &str {
+    unit.strip_suffix(".service").unwrap_or(unit)
+}
+
 /// What stops when this service does, where everybody would want to know.
 fn ends_with(unit: &str) -> Option<&'static str> {
-    let name = unit.strip_suffix(".service").unwrap_or(unit);
-    match name {
+    match plain_name(unit) {
         "sshd" | "ssh" | "dropbear" => {
             Some("Nobody can sign in over SSH any more. Connections that are open can end too.")
         }
@@ -436,18 +440,18 @@ pub(super) fn service(arguments: &Value, caller: &Caller) -> Out {
             ));
         }
         if crate::connection().is_some()
-            && matches!(
-                id.as_str(),
-                "sshd.service" | "ssh.service" | "NetworkManager.service"
-            )
+            && matches!(plain_name(&id), "sshd" | "ssh" | "NetworkManager")
         {
             told.push_str("\nThe agent that asks this is itself connected over SSH.");
         }
-    } else if matches!(id.as_str(), "sshd.service" | "ssh.service") {
+    } else if matches!(plain_name(&id), "sshd" | "ssh") {
         told.push_str("\nPeople with an account here can then sign in over the network.");
     }
     let (_, confirmed) = ask_and_do(caller, "service", plan, told, yes, no)?;
-    let mut lines = vec![format!("`systemctl {action} {id}` went well.")];
+    let mut lines = vec![format!(
+        "`{}` went well.",
+        crate::host::service_command(&action, &id)
+    )];
     lines.push(format!("`logs` with `service` `{id}` shows what it says."));
     done(&lines, confirmed, &action)
 }

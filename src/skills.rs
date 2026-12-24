@@ -48,6 +48,15 @@ const SOURCES: &[(&str, &str)] = &[
     skill!("container", "write-a-recipe"),
 ];
 
+/// A text of ours as this system has it. The texts, tool descriptions and
+/// skills, are written with `sudo`; where root's rights come from doas, the
+/// word is `doas`. It stands in them for nothing but the command.
+pub(crate) fn here(text: &str) -> String {
+    #[cfg(feature = "system")]
+    let text = &text.replace("sudo", crate::host::admin().name());
+    text.to_string()
+}
+
 /// One skill, read once.
 struct Skill {
     name: &'static str,
@@ -65,7 +74,7 @@ fn all() -> &'static [Skill] {
             .iter()
             .map(|(name, text)| {
                 // Kept for as long as the server runs, as what is packed in is.
-                let text: &'static str = fitted(text, crate::tools::has_rules()).leak();
+                let text: &'static str = here(&fitted(text, crate::tools::has_rules())).leak();
                 let (frontmatter, body) = split(text);
                 Skill {
                     name,
