@@ -51,8 +51,7 @@ logs, disks and the firewall.
   back, and `sudo recmcp allow` lists what is given.
 - The grant names one account. It is a root-owned file in `/var/lib/recmcp/`: both
   roots share it, and no restored `/etc` brings it back. A rule of sudo (on
-  AcornOS of doas, and of sudo too where it is there) lets that account start
-  the root helper and nothing else.
+  AcornOS of doas) lets that account start the root helper and nothing else.
 - The helper works out of the account's reach (in a unit of systemd; on AcornOS
   it detaches itself) and reads the grant there right before each operation. It knows the fixed list of operations,
   checks every argument itself, and takes no command lines.

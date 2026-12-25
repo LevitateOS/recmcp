@@ -2,12 +2,12 @@
 //! one grant per account, given and taken back with `recmcp allow`. Behind the
 //! feature `system`.
 //!
-//! A grant is files of root's. `/var/lib/recmcp/grants/UID.json` ([`Grant`])
+//! A grant is two files of root's. `/var/lib/recmcp/grants/UID.json` ([`Grant`])
 //! says what is allowed and until when. A rule of sudo's, or of doas's where
 //! OpenRC runs the system, lets the account start `recmcp root-helper`, and
-//! nothing else; where doas counts and sudo is there too, each has its rule.
-//! What the helper does is its own to decide ([`crate::helper`]), and it reads
-//! the grant each time. So a rule without its grant gives nothing.
+//! nothing else; what that does is the helper's to
+//! decide ([`crate::helper`]), and it reads the grant each time. So a rule
+//! without its grant gives nothing.
 //!
 //! Both roots of a system share `/etc` and `/var`, and with them every grant.
 //! recab saves `/etc` and can bring it back; so the rule may return after it
@@ -148,33 +148,16 @@ fn grant_file(uid: u32) -> PathBuf {
 
 /// The folder of the rules, and what comes after the number in a rule's name.
 /// doas reads no file there without that ending, and sudo none with a dot.
-fn rules(admin: Admin) -> (&'static str, &'static str) {
-    match admin {
+fn rules() -> (&'static str, &'static str) {
+    match host::admin() {
         Admin::Sudo => ("/etc/sudoers.d", ""),
         Admin::Doas => ("/etc/doas.d", ".conf"),
     }
 }
 
-fn rule_file(admin: Admin, uid: u32) -> PathBuf {
-    let (folder, ending) = rules(admin);
+fn rule_file(uid: u32) -> PathBuf {
+    let (folder, ending) = rules();
     Path::new(folder).join(format!("recmcp-{uid}{ending}"))
-}
-
-/// The tools that count here, each with a rule for a grant: the one this system
-/// goes by, and beside doas also sudo where it is there.
-fn counting() -> Vec<Admin> {
-    match host::admin() {
-        Admin::Doas if Path::new(&ops::tool("sudo")).exists() => vec![Admin::Doas, Admin::Sudo],
-        admin => vec![admin],
-    }
-}
-
-/// Where a rule may be. Beside doas also sudo's, when sudo is gone since.
-fn kept() -> &'static [Admin] {
-    match host::admin() {
-        Admin::Sudo => &[Admin::Sudo],
-        Admin::Doas => &[Admin::Doas, Admin::Sudo],
-    }
 }
 
 /// The grant of an account, as it counts now.
@@ -403,10 +386,15 @@ fn named_by_sudo() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Whether sudo or doas, whichever counts here, starts any program for this
-/// account without asking.
+/// Whether sudo or doas starts any program for this account without asking:
+/// the one this system goes by, and beside doas also sudo where it is there.
 fn free_sudo() -> bool {
-    counting().into_iter().any(free_with)
+    match host::admin() {
+        Admin::Doas if Path::new(&ops::tool("sudo")).exists() => {
+            free_with(Admin::Doas) || free_with(Admin::Sudo)
+        }
+        admin => free_with(admin),
+    }
 }
 
 /// Whether this one does. `true` is the program nobody writes a rule for, so a
@@ -741,88 +729,73 @@ fn give(grant: &Grant) -> anyhow::Result<()> {
                 path.display()
             ))
         })?;
-    // For each rule: what reads it, what says whether it understands it, and
-    // its folder. All are looked at before anything is written.
-    let mut checked = Vec::new();
-    for admin in counting() {
-        let doas = admin == Admin::Doas;
-        let reader = ops::tool(admin.name());
-        let checker = if doas {
-            reader.clone()
-        } else {
-            ops::tool("visudo")
-        };
-        for needed in [&checker, &reader] {
-            if !Path::new(needed).exists() {
-                return Err(wrong(format!(
-                    "{needed} is not here, and without it the rule for the helper could not be checked"
-                )));
-            }
+    // What reads the rules, and what says whether it understands one.
+    let doas = host::admin() == Admin::Doas;
+    let with = host::admin().name();
+    let reader = ops::tool(with);
+    let checker = if doas {
+        reader.clone()
+    } else {
+        ops::tool("visudo")
+    };
+    for needed in [&checker, &reader] {
+        if !Path::new(needed).exists() {
+            return Err(wrong(format!(
+                "{needed} is not here, and without it the rule for the helper could not be checked"
+            )));
         }
-        let (rules, _) = rules(admin);
-        let folder = root_alone(Path::new(rules)).map_err(wrong)?;
-        // That of doas is made where it is not there yet.
-        if !folder.is_dir() && (!doas || folder.exists()) {
-            return Err(wrong(format!("there is no {rules} for the rule")));
-        }
-        checked.push((admin, checker, folder));
     }
-    for (admin, _, folder) in &checked {
-        if *admin == Admin::Doas && !folder.exists() {
-            DirBuilder::new()
-                .mode(0o750)
-                .create(folder)
-                .with_context(|| format!("could not make {}", rules(*admin).0))?;
-        }
+    let (rules, _) = rules();
+    let folder = root_alone(Path::new(rules)).map_err(wrong)?;
+    if doas && !folder.exists() {
+        DirBuilder::new()
+            .mode(0o750)
+            .create(&folder)
+            .with_context(|| format!("could not make {rules}"))?;
+    }
+    if !folder.is_dir() {
+        return Err(wrong(format!("there is no {rules} for the rule")));
     }
 
     let Grant { uid, name, .. } = grant;
-    let write_rule = |admin: Admin, checker: &str| {
-        let doas = admin == Admin::Doas;
-        let with = admin.name();
-        let rule = if doas {
-            // The last rule that fits decides. Without `keepenv` and `setenv`
-            // the account names no variable for this one, and doas has nothing
-            // to do with another command or another argument.
-            format!("permit nopass {name} as root cmd {path} args {HELPER}\n")
-        } else {
-            // NOSETENV: whatever the other rules say, the account names no
-            // variable for this one.
-            format!("{name} ALL=(root) NOPASSWD: NOSETENV: {path} {HELPER}\n")
-        };
-        let rule = format!(
-            "# Written by `recmcp allow`, and removed by `recmcp allow none`.\n\
-             # What the helper does for {name} is in {}.\n\
-             {rule}",
-            grant_file(*uid).display()
-        );
-        // One rule that doas does not understand, and it does nothing for
-        // anybody.
-        write_whole(&rule_file(admin, *uid), rule.as_bytes(), 0o440, |new| {
-            let checked = Command::new(checker)
-                .args(if doas { &["-C"][..] } else { &["-c", "-f"] })
-                .arg(new)
-                .env_clear()
-                .env("LC_ALL", "C")
-                .stdin(Stdio::null())
-                .output()
-                .with_context(|| format!("{checker} could not check the {with} rule"))?;
-            if !checked.status.success() {
-                bail!(
-                    "{checker} does not accept the {with} rule: {}",
-                    String::from_utf8_lossy(&checked.stderr).trim()
-                );
-            }
-            Ok(())
-        })
+    let rule = if doas {
+        // The last rule that fits decides. Without `keepenv` and `setenv` the
+        // account names no variable for this one, and doas has nothing to do
+        // with another command or another argument.
+        format!("permit nopass {name} as root cmd {path} args {HELPER}\n")
+    } else {
+        // NOSETENV: whatever the other rules say, the account names no variable
+        // for this one.
+        format!("{name} ALL=(root) NOPASSWD: NOSETENV: {path} {HELPER}\n")
     };
-    let done = checked
-        .iter()
-        .try_for_each(|(admin, checker, _)| write_rule(*admin, checker))
-        .and_then(|()| {
-            let text = serde_json::to_string_pretty(grant)? + "\n";
-            write_whole(&grant_file(*uid), text.as_bytes(), 0o644, |_| Ok(()))
-        });
+    let rule = format!(
+        "# Written by `recmcp allow`, and removed by `recmcp allow none`.\n\
+         # What the helper does for {name} is in {}.\n\
+         {rule}",
+        grant_file(*uid).display()
+    );
+    // One rule that doas does not understand, and it does nothing for anybody.
+    let done = write_whole(&rule_file(*uid), rule.as_bytes(), 0o440, |new| {
+        let checked = Command::new(&checker)
+            .args(if doas { &["-C"][..] } else { &["-c", "-f"] })
+            .arg(new)
+            .env_clear()
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("{checker} could not check the {with} rule"))?;
+        if !checked.status.success() {
+            bail!(
+                "{checker} does not accept the {with} rule: {}",
+                String::from_utf8_lossy(&checked.stderr).trim()
+            );
+        }
+        Ok(())
+    })
+    .and_then(|()| {
+        let text = serde_json::to_string_pretty(grant)? + "\n";
+        write_whole(&grant_file(*uid), text.as_bytes(), 0o644, |_| Ok(()))
+    });
     if let Err(error) = done {
         // Neither the half of this one nor an older one that nobody asked for.
         let _ = remove(*uid, "taken back, because a new one could not be written");
@@ -839,8 +812,8 @@ fn give(grant: &Grant) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Take a grant back: the grant first, which ends it, then each rule, whatever
-/// came of the ones before. It counts at once; [`on_disk`] is for after a power cut.
+/// Take a grant back: the grant first, which ends it, then the rule, whatever
+/// came of the first. It counts at once; [`on_disk`] is for after a power cut.
 /// Whether there was anything.
 fn remove(uid: u32, why: &str) -> anyhow::Result<bool> {
     let gone = |path: &Path| match fs::remove_file(path) {
@@ -848,59 +821,42 @@ fn remove(uid: u32, why: &str) -> anyhow::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).with_context(|| format!("could not remove {}", path.display())),
     };
-    let grant = gone(&grant_file(uid));
-    let rules: Vec<_> = kept()
-        .iter()
-        .map(|&admin| gone(&rule_file(admin, uid)))
-        .collect();
+    let (grant, rule) = (gone(&grant_file(uid)), gone(&rule_file(uid)));
     let grant = grant?;
     if grant {
         note(uid, &format!("grant {why}"));
     }
-    rules
-        .into_iter()
-        .try_fold(grant, |any, rule| Ok(rule? || any))
+    Ok(rule? || grant)
 }
 
 /// Wait until what was removed is gone from the disk too, which can take a
 /// minute on a busy one.
 fn on_disk() -> anyhow::Result<()> {
-    let sync = |folder: &str| -> anyhow::Result<()> {
+    for folder in [GRANTS, rules().0] {
         match File::open(folder) {
             Ok(folder) => folder.sync_all()?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).with_context(|| format!("could not open {folder}")),
         }
-        Ok(())
-    };
-    // Each one is tried, whatever came of the others.
-    let synced: Vec<_> = std::iter::once(GRANTS)
-        .chain(kept().iter().map(|&admin| rules(admin).0))
-        .map(sync)
-        .collect();
-    synced.into_iter().collect()
+    }
+    Ok(())
 }
 
 /// The account numbers that have a grant or a rule. Only root sees the rules.
 fn numbers() -> BTreeSet<u32> {
-    let mut all: BTreeSet<u32> = fs::read_dir(GRANTS)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            name.to_str()?.strip_suffix(".json")?.parse().ok()
-        })
-        .collect();
-    for &admin in kept() {
-        let (folder, ending) = rules(admin);
-        let named = fs::read_dir(folder).into_iter().flatten().flatten();
-        all.extend(named.filter_map(|entry| {
-            let name = entry.file_name();
-            let number = name.to_str()?.strip_prefix("recmcp-")?;
-            number.strip_suffix(ending)?.parse::<u32>().ok()
-        }));
-    }
+    let numbers = |folder: &str, number: fn(&str) -> Option<&str>| -> Vec<u32> {
+        fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| number(entry.file_name().to_str()?)?.parse().ok())
+            .collect()
+    };
+    let mut all = BTreeSet::from_iter(numbers(GRANTS, |name| name.strip_suffix(".json")));
+    let (folder, _) = rules();
+    all.extend(numbers(folder, |name| {
+        name.strip_prefix("recmcp-")?.strip_suffix(rules().1)
+    }));
     all
 }
 
