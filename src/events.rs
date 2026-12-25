@@ -35,6 +35,7 @@
 //! gets one may do what this account's agent may do at any time.
 
 use crate::account::{euid, user_info};
+use crate::disks::{Disks, Full};
 use crate::grant::{self, Roots};
 use crate::host::{self, as_admin, Init};
 use crate::mcp::Wrong;
@@ -2022,104 +2023,7 @@ fn release(serial: u64, data: Value) -> Event {
     }
 }
 
-// ------------------------------------------------------------------- the disks
-
-/// How often the file systems are looked at: nothing tells when one fills up.
-const DISKS_EVERY: Duration = Duration::from_secs(60);
-/// Below this many percent a disk counts as no longer nearly full, so that one
-/// that goes up and down around the limit is not told each time.
-const ROOM_AGAIN: u64 = 88;
-
-struct Disks {
-    /// The devices that were nearly full at the last look. None before the
-    /// first: what is so then is not news.
-    full: Option<HashSet<String>>,
-    /// The ones that were nearly full at the first look, for `holding`.
-    held: Vec<Event>,
-    due: Instant,
-}
-
-/// One file system: its device, and where it is mounted.
-struct Mounted {
-    device: String,
-    at: PathBuf,
-}
-
-impl Disks {
-    fn new() -> Disks {
-        Disks {
-            full: None,
-            held: Vec::new(),
-            due: Instant::now(),
-        }
-    }
-
-    /// The file systems of this computer's own disks, each once.
-    fn mounted() -> Vec<Mounted> {
-        let table = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
-        let mut found: Vec<Mounted> = Vec::new();
-        for line in table.split(|byte| *byte == b'\n') {
-            let fields: Vec<&[u8]> = line.split(|byte| *byte == b' ').collect();
-            let Some(dash) = fields.iter().position(|field| *field == b"-") else {
-                continue;
-            };
-            let (Some(device), Some(at), Some(kind)) =
-                (fields.get(2), fields.get(4), fields.get(dash + 1))
-            else {
-                continue;
-            };
-            let kind = String::from_utf8_lossy(kind);
-            if !tools::real_disk(&kind) || far(&kind) {
-                continue;
-            }
-            let at = PathBuf::from(std::ffi::OsStr::from_bytes(&unescaped(at)));
-            // A person's stick: it is made to be filled, and its name, which a
-            // stranger may have given it, is part of the path.
-            if at.starts_with("/run/media") || at.starts_with("/media") {
-                continue;
-            }
-            let device = String::from_utf8_lossy(device).into_owned();
-            // The shortest of its places, as `df` names it.
-            match found.iter_mut().find(|known| known.device == device) {
-                Some(known) if at.as_os_str().len() < known.at.as_os_str().len() => known.at = at,
-                Some(_) => {}
-                None => found.push(Mounted { device, at }),
-            }
-        }
-        found
-    }
-}
-
-/// The file systems behind a network, where a look can wait for ever.
-fn far(kind: &str) -> bool {
-    matches!(
-        kind,
-        "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "ceph" | "9p" | "afs" | "lustre" | "autofs"
-    ) || (kind.starts_with("fuse.") && !matches!(kind, "fuse.ext4" | "fuse.ntfs" | "fuse.exfat"))
-}
-
-/// A path of `mountinfo`, where a space is `\040`.
-fn unescaped(text: &[u8]) -> Vec<u8> {
-    let mut plain = Vec::with_capacity(text.len());
-    let mut rest = text;
-    while let Some((first, more)) = rest.split_first() {
-        let code = (*first == b'\\' && more.len() >= 3)
-            .then(|| std::str::from_utf8(&more[..3]).ok())
-            .flatten()
-            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
-        match code {
-            Some(byte) => {
-                plain.push(byte);
-                rest = &more[3..];
-            }
-            None => {
-                plain.push(*first);
-                rest = more;
-            }
-        }
-    }
-    plain
-}
+// ------------------------------------------------------------------ the disks
 
 impl Source for Disks {
     fn wakes(&self) -> Option<RawFd> {
@@ -2131,45 +2035,7 @@ impl Source for Disks {
     }
 
     fn look(&mut self) -> Result<Vec<Event>, String> {
-        self.due = Instant::now() + DISKS_EVERY;
-        let mut events = Vec::new();
-        let mut full = HashSet::new();
-        for Mounted { device, at } in Disks::mounted() {
-            let Some(room) = Room::of(&at) else {
-                continue;
-            };
-            let was = self
-                .full
-                .as_ref()
-                .is_some_and(|full| full.contains(&device));
-            let nearly = tools::nearly_full(room.used, room.free);
-            let still = was && tools::percent(room.used, room.free) >= ROOM_AGAIN;
-            if nearly.is_none() && !still {
-                continue;
-            }
-            if let Some(percent) = nearly.filter(|_| !was) {
-                let now = unix_secs();
-                // What is so at the first look is not news.
-                let list = match self.full {
-                    Some(_) => &mut events,
-                    None => &mut self.held,
-                };
-                list.push(Event {
-                    id: short_hash(&format!("{DISK} {device} {now}")),
-                    at: now,
-                    data: json!({
-                        "mount": shown(&at),
-                        "percent": percent,
-                        "size_bytes": room.size,
-                        "free_bytes": room.free,
-                    }),
-                    cursor: None,
-                });
-            }
-            full.insert(device);
-        }
-        self.full = Some(full);
-        Ok(events)
+        Ok(Disks::look(self).into_iter().map(nearly_full).collect())
     }
 
     fn cursor(&mut self) -> Option<String> {
@@ -2177,51 +2043,15 @@ impl Source for Disks {
     }
 
     fn holding(&mut self) -> Result<Vec<Event>, String> {
-        self.look()?;
-        Ok(std::mem::take(&mut self.held))
+        Ok(Disks::holding(self).into_iter().map(nearly_full).collect())
     }
 }
 
-/// A path in plain characters.
-fn shown(path: &Path) -> String {
-    path.to_string_lossy()
-        .chars()
-        .take(200)
-        .map(|each| {
-            if each.is_ascii_alphanumeric() || "/._-+@:".contains(each) {
-                each
-            } else {
-                '?'
-            }
-        })
-        .collect()
-}
-
-/// The size of a file system as `df` counts it, in bytes.
-struct Room {
-    size: u64,
-    used: u64,
-    free: u64,
-}
-
-impl Room {
-    fn of(at: &Path) -> Option<Room> {
-        let path = std::ffi::CString::new(at.as_os_str().as_bytes()).ok()?;
-        let mut says: libc::statvfs = unsafe { std::mem::zeroed() };
-        if unsafe { libc::statvfs(path.as_ptr(), &mut says) } != 0 {
-            return None;
-        }
-        #[allow(clippy::unnecessary_cast)]
-        let (block, blocks, free, ours) = (
-            says.f_frsize as u64,
-            says.f_blocks as u64,
-            says.f_bfree as u64,
-            says.f_bavail as u64,
-        );
-        Some(Room {
-            size: blocks.saturating_mul(block),
-            used: blocks.saturating_sub(free).saturating_mul(block),
-            free: ours.saturating_mul(block),
-        })
+fn nearly_full(full: Full) -> Event {
+    Event {
+        id: short_hash(&format!("{DISK} {} {}", full.device, full.at)),
+        at: full.at,
+        data: full.data,
+        cursor: None,
     }
 }

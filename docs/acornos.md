@@ -111,8 +111,9 @@ Neither is taken from the log, because anybody could make one up there.
   there a fallback counts as news for a day, and a second restart on that day can
   tell it again.
 
-As on the other systems, an alert reaches an agent whose chat is open. Starting
-an agent by itself needs recagent, which AcornOS does not have.
+As on the other systems, an alert reaches an agent whose chat is open.
+`recagent rules` starts an agent by itself: recagent runs `recmcp events` as the
+account `recagent-events`, which has no rights.
 
 ## Connecting an agent program
 

@@ -13,23 +13,23 @@
 //! recab saves `/etc` and can bring it back; so the rule may return after it
 //! was taken away, and the grant may not.
 
-use crate::account::{self, close_from, euid, user_info};
+use crate::account::{euid, user_info};
 use crate::host::{self, as_admin, Admin, Init};
 use crate::ops;
+pub use crate::rights::this_as_admin;
+pub(crate) use crate::rights::{account_of, as_root, note, root_alone, typed, who_used, write_whole, User};
 use crate::run::unix_secs;
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
-use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -79,26 +79,6 @@ impl Level {
             _ => format!("The person can allow this account's agent to prepare the spare root, for 8 hours, in a terminal: `{}`. With change in place of prepare, the agent may also start the spare root, undo settings, manage services and restart: then one command is enough.", allow_command("prepare")),
         }
     }
-}
-
-/// What a person types after `sudo` to start this program: `recmcp` where
-/// sudo, which looks in the system's folders only, would find this one by that
-/// name, else its whole path. The rule [`give`] writes names whichever ran.
-pub fn typed() -> String {
-    let program = crate::program();
-    match (
-        fs::canonicalize(ops::tool("recmcp")),
-        fs::canonicalize(program),
-    ) {
-        (Ok(found), Ok(this)) if found == this => "recmcp".to_string(),
-        _ => program.display().to_string(),
-    }
-}
-
-/// `recmcp REST` as the person types it who has to be root for it, with `sudo`
-/// or `doas` ([`as_admin`]).
-pub fn this_as_admin(rest: &str) -> String {
-    as_admin(&format!("{} {rest}", typed()))
 }
 
 /// `recmcp allow WHAT` as the person types it.
@@ -467,76 +447,6 @@ fn free_with(admin: Admin) -> bool {
 
 // ------------------------------------------------------------- what is root's
 
-/// Where a path leads, if root alone decides that and what is there: each
-/// folder, link and file on the way is root's, and nobody else can write to it
-/// (an access list that lets somebody shows in the mode as well). Of what does
-/// not exist, the folders that do count: nobody else can make it.
-pub(crate) fn root_alone(path: &Path) -> Result<PathBuf, String> {
-    let mut here = PathBuf::from("/");
-    let mut ahead: Vec<OsString> = Vec::new();
-    let mut links = 0;
-    let shown = path.display();
-    if !path.is_absolute() {
-        return Err(format!("{shown} is not a whole path"));
-    }
-    let push = |ahead: &mut Vec<OsString>, path: &Path| {
-        ahead.extend(path.components().rev().filter_map(|part| match part {
-            Component::Normal(name) => Some(name.to_owned()),
-            Component::ParentDir => Some("..".into()),
-            _ => None,
-        }))
-    };
-    push(&mut ahead, path);
-    let others = |at: &Path, about: &fs::Metadata| {
-        if about.uid() != 0 {
-            return Err(format!(
-                "{} belongs to another account than root",
-                at.display()
-            ));
-        }
-        // A link has no mode of its own; its folder says who can replace it.
-        if !about.is_symlink() && about.mode() & 0o022 != 0 {
-            return Err(format!("others than root can write to {}", at.display()));
-        }
-        Ok(())
-    };
-    let look = |at: &Path| fs::symlink_metadata(at);
-    others(
-        &here,
-        &look(&here).map_err(|error| format!("/ cannot be read ({error})"))?,
-    )?;
-    while let Some(next) = ahead.pop() {
-        if next == ".." {
-            here.pop();
-            continue;
-        }
-        let at = here.join(&next);
-        let about = match look(&at) {
-            Ok(about) => about,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(ahead.iter().rev().fold(at, |at, part| at.join(part)));
-            }
-            Err(error) => return Err(format!("{} cannot be read ({error})", at.display())),
-        };
-        others(&at, &about)?;
-        if !about.is_symlink() {
-            here = at;
-            continue;
-        }
-        links += 1;
-        if links > 40 {
-            return Err(format!("{shown} leads through too many links"));
-        }
-        let target = fs::read_link(&at)
-            .map_err(|error| format!("{} cannot be read ({error})", at.display()))?;
-        if target.is_absolute() {
-            here = PathBuf::from("/");
-        }
-        push(&mut ahead, &target);
-    }
-    Ok(here)
-}
-
 /// How many roots this installation has, and with that where a change of the
 /// system's software goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -622,38 +532,16 @@ pub(crate) fn lock(path: &str, patience: Duration) -> io::Result<Option<File>> {
     Ok(Some(file))
 }
 
-/// One line in the system's log about what an account was given or did. The
-/// folders of runs keep the newest only, and this keeps all.
-pub(crate) fn note(uid: u32, what: &str) {
-    let name = user_info(uid).map_or("nobody".to_string(), |info| info.name);
-    let line = format!("recmcp[{}]: {name} ({uid}): {what}", std::process::id());
-    // What an agent sent stays one line.
-    let line = line.replace(
-        |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
-        " ",
-    );
-    if let Err(error) = record(&line) {
-        // `eprintln` would end the program where nobody reads it.
-        let _ = writeln!(io::stderr(), "recmcp: {RECORD} was not written: {error:#}");
-    }
-    // Not with the C library's `syslog`, which cuts a line off at 1 KiB.
-    let line = format!("<{}>{line}", libc::LOG_AUTHPRIV | libc::LOG_NOTICE);
-    let _ = UnixDatagram::unbound().and_then(|log| {
-        log.set_write_timeout(Some(Duration::from_secs(2)))?;
-        log.send_to(line.as_bytes(), "/dev/log")
-    });
-}
-
 /// The same lines in a file that root alone writes, where OpenRC runs the
 /// system: any account can write into the log there under any name, and that log
 /// cuts a line off at 255 bytes. Who may read the log may read this.
-const RECORD: &str = "/var/log/recmcp.log";
+pub(crate) const RECORD: &str = "/var/log/recmcp.log";
 /// Held while a full one gets its other name.
 const RECORDING: &str = "/run/recmcp-record.lock";
 /// Longer than this, it becomes `recmcp.log.1`, in place of the one before.
 const FULL: u64 = 1024 * 1024;
 
-fn record(line: &str) -> anyhow::Result<()> {
+pub(crate) fn record(line: &str) -> anyhow::Result<()> {
     if euid() != 0 || host::init() != Init::Openrc {
         return Ok(());
     }
@@ -811,78 +699,6 @@ pub fn allow(asked: Asked) -> anyhow::Result<()> {
     }
 }
 
-/// What this process got from whoever used sudo or doas, and needs none of: the
-/// programs it starts find their own way.
-pub(crate) fn as_root() -> anyhow::Result<()> {
-    unsafe { libc::umask(0o022) };
-    std::env::set_current_dir("/").context("could not go to /")?;
-    close_from(3).context("could not close the files this program was given")
-}
-
-/// Who used sudo or doas, as it says it: sudo by number, doas by name.
-pub(crate) enum User {
-    Number(u32),
-    Name(String),
-}
-
-/// Each of them sets its own variable itself, whatever the caller had in it,
-/// but may let the other one's through as the caller set it. On a system with
-/// sudo only sudo's counts. On one with doas either may have started this
-/// program, so a single one is from the tool that ran, and two leave it open:
-/// then, as with none, or with a number that is none, there is no answer.
-pub(crate) fn who_used() -> Option<User> {
-    let number = |uid: OsString| uid.to_str()?.parse().ok().map(User::Number);
-    let sudo = std::env::var_os("SUDO_UID");
-    match host::admin() {
-        Admin::Sudo => number(sudo?),
-        Admin::Doas => match (sudo, std::env::var_os("DOAS_USER")) {
-            (Some(uid), None) => number(uid),
-            (None, Some(name)) => name.into_string().ok().map(User::Name),
-            _ => None,
-        },
-    }
-}
-
-/// The account a grant is for: the one that was named, else the one that used
-/// sudo or doas ([`who_used`]).
-pub(crate) fn account_of(named: Option<&str>) -> anyhow::Result<(u32, String)> {
-    let with = host::admin().name();
-    let whose = || {
-        format!("Whose agent is it? Run this with {with} from that account, or name it with `--account NAME`.")
-    };
-    let user = match named {
-        Some(name) => User::Name(name.to_string()),
-        None => who_used().with_context(whose)?,
-    };
-    let (uid, name) = match user {
-        User::Name(name) => {
-            let account = account::named(&name)?
-                .ok_or_else(|| anyhow::anyhow!("There is no account `{name}` here."))?;
-            (account.uid, name)
-        }
-        User::Number(uid) => {
-            let info = user_info(uid).with_context(|| format!("{uid} is no account here."))?;
-            (uid, info.name)
-        }
-    };
-    if user_info(uid).map(|info| info.name).as_deref() != Some(name.as_str()) {
-        bail!("The account `{name}` shares its number {uid} with another one, so nobody could tell whose agent it is.");
-    }
-    // Root and the system's own below 1000; the passing ones of systemd, and
-    // `nobody`, at the top of the first 65536.
-    if uid < 1000 || (61184..=65535).contains(&uid) || uid == u32::MAX {
-        bail!("`{name}` is an account of the system's own, not a person's. Name a person's account: `--account NAME`.");
-    }
-    // These stand in the rules as they are. One in capitals would be an alias
-    // in sudo's, and others mean something else.
-    let first = |byte: u8| byte.is_ascii_lowercase() || byte == b'_';
-    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte);
-    if !name.bytes().next().is_some_and(first) || !name.bytes().all(plain) || name.len() > 64 {
-        bail!("The name `{name}` would mean something else in a {with} rule, so it can have no grant. An account with a name of small letters, digits, `_`, `.` and `-` can.");
-    }
-    Ok((uid, name))
-}
-
 /// Two at once would undo half of each other.
 fn one_at_a_time() -> anyhow::Result<File> {
     lock(ONE_AT_A_TIME, PATIENCE)
@@ -1020,46 +836,6 @@ fn give(grant: &Grant) -> anyhow::Result<()> {
         *uid,
         &format!("grant given, level {}, {until}", grant.level),
     );
-    Ok(())
-}
-
-/// A file that has its name only once it is whole, on the disk, and what
-/// `check` says it should be. Until then its name ends in `.new`: sudo reads no
-/// rule from a file with a dot in its name, and doas none without `.conf`.
-pub(crate) fn write_whole(
-    path: &Path,
-    bytes: &[u8],
-    mode: u32,
-    check: impl Fn(&Path) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    let mut new = path.as_os_str().to_owned();
-    new.push(".new");
-    let new = PathBuf::from(new);
-    let _ = fs::remove_file(&new);
-    let written = (|| {
-        // `create_new` follows no link.
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&new)?;
-        file.write_all(bytes)?;
-        file.set_permissions(Permissions::from_mode(mode))?;
-        file.sync_all()?;
-        check(&new)?;
-        fs::rename(&new, path)?;
-        sync_folder(path)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&new);
-    }
-    written.with_context(|| format!("could not write {}", path.display()))
-}
-
-fn sync_folder(path: &Path) -> anyhow::Result<()> {
-    if let Some(folder) = path.parent() {
-        File::open(folder)?.sync_all()?;
-    }
     Ok(())
 }
 

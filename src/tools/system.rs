@@ -8,6 +8,7 @@
 //! the command the person can type where there is none.
 
 use super::spare::Spare;
+use crate::disks::{nearly_full, real_disk};
 use super::{
     account_name, args, bad, bytes_words, go, nothing_reply, op_named, read, refused, reply, text_of, texts_of, word,
     world_for, Caller, Doc, Out, Plan, Verb,
@@ -1331,23 +1332,6 @@ fn services_part(caller: &Caller, full: bool, failed: &mut Vec<String>) -> Found
         }
     }
     Ok(Part { lines, data: list })
-}
-
-/// The file systems that are real disks, not what the system makes up.
-pub(crate) fn real_disk(fs_type: &str) -> bool {
-    !matches!(fs_type, "tmpfs" | "devtmpfs" | "ramfs" | "squashfs" | "erofs" | "iso9660" | "udf" | "overlay" | "efivarfs" | "proc" | "sysfs" | "cgroup2")
-}
-
-/// How full a file system is, as `df` says it: of what an ordinary account may
-/// use, because the rest is kept for root.
-pub(crate) fn percent(used: u64, free: u64) -> u64 {
-    let room = used.saturating_add(free);
-    if room == 0 { 0 } else { used.saturating_mul(100).div_ceil(room) }
-}
-
-/// How full it is, in percent, when that needs attention.
-pub(crate) fn nearly_full(used: u64, free: u64) -> Option<u64> {
-    Some(percent(used, free)).filter(|percent| *percent >= 90)
 }
 
 fn disks_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Found {

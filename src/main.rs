@@ -7,13 +7,8 @@
 
 use clap::{Parser, Subcommand};
 #[cfg(feature = "system")]
-use recmcp::{connect, events, grant, helper, messages};
-use recmcp::{account, mcp, ops, run, web, Surface};
-
-/// The container's ordinary account: whose software this is, and who runs
-/// everything here.
-#[cfg(not(feature = "system"))]
-const ACCOUNT: &str = "acorn";
+use recmcp::{connect, events, grant, helper};
+use recmcp::{account, mcp, messages, ops, run, web, Surface};
 
 static SURFACE: Surface = Surface {
     program: "recmcp",
@@ -79,15 +74,12 @@ enum Command {
     Connect(connect::Asked),
 
     /// Messages from your agent to you, away from the chat: set them up, or turn them off.
-    #[cfg(feature = "system")]
     Messages(messages::Asked),
 
     /// What happens on this computer, one JSON line each, until standard input closes. recagent runs it.
-    #[cfg(feature = "system")]
     Events,
 
     /// Send the message on standard input to the person of an account. recagent runs it, as root.
-    #[cfg(feature = "system")]
     Tell {
         /// The account, by name or number.
         #[arg(long, value_name = "NAME")]
@@ -123,11 +115,11 @@ fn main() -> anyhow::Result<()> {
         Some(Command::Allow(asked)) => grant::allow(asked),
         #[cfg(feature = "system")]
         Some(Command::Connect(asked)) => connect::main(asked),
-        #[cfg(feature = "system")]
         Some(Command::Messages(asked)) => messages::main(asked),
         #[cfg(feature = "system")]
         Some(Command::Events) => events::print(&SURFACE, cli.dev),
-        #[cfg(feature = "system")]
+        #[cfg(not(feature = "system"))]
+        Some(Command::Events) => recmcp::disks::print(),
         Some(Command::Tell { user }) => match messages::tell_for(&user) {
             Ok(()) => Ok(()),
             Err(messages::Untold::NotSetUp(why)) => {
@@ -151,7 +143,7 @@ fn main() -> anyhow::Result<()> {
         None => {
             #[cfg(not(feature = "system"))]
             if account::euid() == 0 && !cli.dev {
-                account::become_account(ACCOUNT)?;
+                account::become_account(account::CONTAINERS)?;
             }
             #[cfg(feature = "system")]
             if account::euid() == 0 {

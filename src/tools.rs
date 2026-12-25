@@ -36,7 +36,7 @@ mod spare;
 #[cfg(feature = "system")]
 mod system;
 #[cfg(feature = "system")]
-pub(crate) use system::{nearly_full, newer_release, percent, real_disk, rfc3339};
+pub(crate) use system::{newer_release, rfc3339};
 
 /// Whose tool it is. Known from the tool's name, and from nothing the caller
 /// says.

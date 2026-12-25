@@ -1,5 +1,5 @@
 //! Messages to the person, away from the chat: `recmcp messages`, which the
-//! person sets up, and what `tell_person` sends. Behind the feature `system`.
+//! person sets up, and what `tell_person` sends, which a container does not have.
 //!
 //! What is set up for an account is one file of root's,
 //! `/var/lib/recmcp/messages/UID.json`, that the account may read and not
@@ -15,7 +15,7 @@
 
 use crate::account;
 use crate::host;
-use crate::grant::{account_of, as_root, note, root_alone, write_whole};
+use crate::rights::{account_of, as_root, note, root_alone, who_used, write_whole, User};
 use crate::{clean, mcp, ops, qr};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -44,7 +44,7 @@ pub(crate) const LONGEST: usize = 1000;
 fn way_on() -> String {
     format!(
         "The person can set them up in a terminal: `{}`.",
-        crate::grant::this_as_admin("messages ntfy")
+        crate::rights::this_as_admin("messages ntfy")
     )
 }
 
@@ -164,6 +164,7 @@ fn find(uid: u32) -> Result<Option<Channel>, String> {
     Ok(Some(channel))
 }
 
+#[cfg(feature = "system")]
 /// Send the agent's words to the person of this account.
 pub(crate) fn tell(text: &str, urgent: bool) -> Result<(), String> {
     let channel = find(account::euid())
@@ -194,7 +195,7 @@ pub fn tell_for(account: &str) -> Result<(), Untold> {
         return Err(failed(
             format!(
                 "This needs root. Run `{}`, with the message on standard input.",
-                crate::grant::this_as_admin("tell --user NAME")
+                crate::rights::this_as_admin("tell --user NAME")
             ),
         ));
     }
@@ -341,7 +342,7 @@ pub fn main(asked: Asked) -> anyhow::Result<()> {
         };
         bail!(
             "This needs root. Run `{}`.",
-            crate::grant::this_as_admin(&format!("messages {word}"))
+            crate::rights::this_as_admin(&format!("messages {word}"))
         );
     }
     as_root()?;
@@ -373,27 +374,24 @@ pub fn main(asked: Asked) -> anyhow::Result<()> {
 
 /// Whether messages are set up. An agent may read this, so it has no topic.
 fn say() -> anyhow::Result<()> {
-    // Whoever became root for this: doas names them, sudo numbers them. The
-    // other one's variable could be anybody's.
-    let uid = match (account::euid(), host::admin()) {
-        (0, host::Admin::Sudo) => match std::env::var("SUDO_UID") {
-            Ok(uid) => uid.parse().context("SUDO_UID is no number")?,
-            Err(_) => 0,
-        },
-        (0, host::Admin::Doas) => match std::env::var("DOAS_USER") {
+    // Whoever became root for this, with sudo or doas.
+    let uid = match account::euid() {
+        0 if cfg!(not(feature = "system")) => account_of(None)?.0,
+        0 => match who_used() {
+            Some(User::Number(uid)) => uid,
             // Root itself is uid 0, as with sudo: no account of a person's.
-            Ok(name) if account::named(&name)?.is_some_and(|account| account.uid == 0) => 0,
-            Ok(_) => account_of(None)?.0,
-            Err(_) => 0,
+            Some(User::Name(name)) if account::named(&name)?.is_some_and(|account| account.uid == 0) => 0,
+            None if ["SUDO_UID", "DOAS_USER"].iter().all(|name| std::env::var_os(name).is_none()) => 0,
+            _ => account_of(None)?.0,
         },
-        (uid, _) => uid,
+        uid => uid,
     };
     match find(uid) {
         Ok(Some(channel)) => println!(
             "Your agent can send you messages, through ntfy on {}.\n\nShow the topic and send a test message: {}\nTurn them off: {}",
             channel.server,
-            crate::grant::this_as_admin("messages ntfy"),
-            crate::grant::this_as_admin("messages off")
+            crate::rights::this_as_admin("messages ntfy"),
+            crate::rights::this_as_admin("messages off")
         ),
         Ok(None) => println!("Your agent can send you no messages. {}", way_on()),
         Err(why) => bail!("Messages do not work here: {why}. {}", way_on()),
@@ -442,7 +440,11 @@ fn ntfy(server: Option<String>, new: bool, account: Option<&str>) -> anyhow::Res
         mcp::system().replace(' ', "-"),
         if plain { "&secure=false" } else { "" }
     );
-    println!("Your agent can now send messages to your phone.\n");
+    if cfg!(feature = "system") {
+        println!("Your agent can now send messages to your phone.\n");
+    } else {
+        println!("Your phone is now told when an agent starts by itself and when it ends.\n");
+    }
     println!("1. Install the app `ntfy` on your phone.");
     println!("2. Subscribe to your topic.");
     if io::stdout().is_terminal() {
@@ -479,10 +481,10 @@ fn ntfy(server: Option<String>, new: bool, account: Option<&str>) -> anyhow::Res
         Ok(()) => println!("A test message was sent. It shows once you are subscribed."),
         Err(why) => bail!(
             "It is set up, but the test message was not sent: {why}. Try again with `{}`.",
-            crate::grant::this_as_admin("messages ntfy")
+            crate::rights::this_as_admin("messages ntfy")
         ),
     }
-    println!("\nTo turn them off: {}", crate::grant::this_as_admin("messages off"));
+    println!("\nTo turn them off: {}", crate::rights::this_as_admin("messages off"));
     Ok(())
 }
 

@@ -23,7 +23,9 @@
 //! | `grant`, `helper` | with the feature `system`: what a person allowed the agent to change in the system, and the part that runs as root and holds it to that; `limits` is what it leaves to the person at every level |
 //! | `host` | with the feature `system`: systemd or OpenRC, sudo or doas, and the commands a person types for them |
 //! | `openrc`, `syslog`, `apart` | with the feature `system`: what OpenRC says of its services; the log that BusyBox keeps there; how the helper gets free of its caller where systemd does not do it |
-//! | `messages`, `qr` | with the feature `system`: messages to the person away from the chat, and the code that sets them up on a phone |
+//! | `disks` | which disks are nearly full; in a container, `recmcp events` |
+//! | `rights` | what a command that root runs for a person needs |
+//! | `messages`, `qr` | messages to the person away from the chat, and the code that sets them up on a phone |
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -33,6 +35,7 @@ pub mod account;
 mod apart;
 pub mod ask;
 pub mod clean;
+pub mod disks;
 #[cfg(feature = "system")]
 pub mod connect;
 #[cfg(feature = "system")]
@@ -41,21 +44,19 @@ pub mod events;
 pub mod grant;
 #[cfg(feature = "system")]
 pub mod helper;
-#[cfg(feature = "system")]
 pub mod host;
 #[cfg(feature = "system")]
 mod instructions;
 #[cfg(feature = "system")]
 mod limits;
 pub mod mcp;
-#[cfg(feature = "system")]
 pub mod messages;
 #[cfg(feature = "system")]
 mod openrc;
 pub mod ops;
 mod progress;
-#[cfg(feature = "system")]
 mod qr;
+mod rights;
 pub mod run;
 mod skills;
 #[cfg(feature = "system")]

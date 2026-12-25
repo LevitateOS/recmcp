@@ -269,6 +269,9 @@ fn own_path(home: &Path, inherited: Option<OsString>) -> OsString {
         .unwrap_or_else(|_| USUAL_PATH.into())
 }
 
+/// The one account of a person's that the container has.
+pub const CONTAINERS: &str = "acorn";
+
 pub(crate) fn close_from(first: u32) -> io::Result<()> {
     let closed =
         checked(unsafe { libc::syscall(libc::SYS_close_range, first, u32::MAX, 0) as i32 });
