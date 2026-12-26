@@ -122,10 +122,8 @@ fn at_once(caller: &Caller, op: &Op, args: &Value, names: &[String]) -> Result<Q
     if op.name == "recipe.remove" {
         let plain = names[0].rsplit(':').next().unwrap_or(&names[0]);
         let installed = read(caller, "recipe.installed", json!({"place": "everyone"}))?;
-        let version = installed["packages"]
-            .as_array()
+        let version = super::programs_in(&installed, super::Root::Changed)?
             .into_iter()
-            .flatten()
             .find(|package| text_of(package, "name") == plain)
             .map(|package| text_of(package, "version"))
             .unwrap_or_default();
@@ -251,10 +249,11 @@ pub(super) fn remove_everyone(caller: &Caller, names: Vec<String>, keep: bool) -
     }
     let plain = names[0].rsplit(':').next().unwrap_or(&names[0]).to_string();
     let installed = read(caller, "recipe.installed", json!({"place": "everyone"}))?;
-    if !installed["packages"].as_array().into_iter().flatten().any(|package| text_of(package, "name") == plain) {
+    if !super::programs_in(&installed, super::Root::Changed)?.iter().any(|package| text_of(package, "name") == plain) {
         return Err(refused(format!(
-            "`{}` is not installed for everyone, so there is nothing to remove. `installed` with `for` `everyone` lists what is.",
-            word(&plain, 80)
+            "`{}` is not installed for everyone{}, so there is nothing to remove. `installed` with `for` `everyone` lists what is.",
+            word(&plain, 80),
+            if grant::roots() == Ok(Roots::Two) { " in the spare root, where changes go" } else { "" }
         )));
     }
     begin(caller, "remove", "recipe.remove", json!({"place": "everyone", "name": names[0]}), "Removing for everyone:")

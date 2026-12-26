@@ -1354,9 +1354,64 @@ fn world(caller: &Caller) -> Result<World, Stop> {
     world_for(caller, false)
 }
 
+/// Which root's programs for everyone are meant, on a computer with two.
+#[derive(Clone, Copy)]
+enum Root {
+    /// What runs now.
+    Running,
+    /// What the next change goes into.
+    #[cfg(feature = "system")]
+    Changed,
+}
+
+/// The programs in Recipe's answer to `recipe.installed`. For an account, and
+/// for everyone on a computer with one root, it is one list. With two roots it
+/// is one for each, under `booted` and `other`. The release itself, which is
+/// in the system's list and is no program, is left out.
+fn programs_in(answer: &Value, root: Root) -> Result<Vec<&Value>, Stop> {
+    let two = match root {
+        Root::Running => &answer["booted"]["packages"],
+        #[cfg(feature = "system")]
+        Root::Changed => &answer["other"]["packages"],
+    };
+    let list = two.as_array().or_else(|| answer["packages"].as_array()).ok_or_else(|| {
+        Stop::from(Failure::new(FailureKind::Failed, "Recipe's list of installed programs has another form than this recmcp knows."))
+    })?;
+    Ok(list.iter().filter(|package| package["release"].as_bool() != Some(true)).collect())
+}
+
+/// Recipe's list of recipes. Its `state` is that of the account that asks, so
+/// for everyone it is put right from what the running system has.
+fn catalog(caller: &Caller, everyone: bool) -> Result<Value, Stop> {
+    if !everyone {
+        return read(caller, "recipe.list", json!({}));
+    }
+    let mut list = read(caller, "recipe.list", json!({"place": "everyone"}))?;
+    let answer = read(caller, "recipe.installed", json!({"place": "everyone"}))?;
+    let programs = programs_in(&answer, Root::Running)?;
+    // Two sources can have a recipe of one name: the program is the one of the
+    // file it was installed from, named as it was seen from the other root.
+    let from = |package: &Value, entry: &Value| {
+        package["name"] == entry["name"]
+            && matches!((package["recipe"].as_str(), entry["path"].as_str()), (Some(file), Some(path)) if file.ends_with(path) || path.ends_with(file))
+    };
+    let recipes = list["recipes"].as_array().cloned().unwrap_or_default();
+    let known: Vec<bool> = programs.iter().map(|package| recipes.iter().any(|entry| from(package, entry))).collect();
+    for entry in list["recipes"].as_array_mut().into_iter().flatten() {
+        let version = programs
+            .iter()
+            .zip(&known)
+            .find(|(package, known)| if **known { from(package, entry) } else { package["name"] == entry["name"] })
+            .map(|(package, _)| package["version"].clone());
+        entry["state"] = json!(if version.is_some() { "installed" } else { "none" });
+        entry["installed_version"] = version.unwrap_or(Value::Null);
+    }
+    Ok(list)
+}
+
 /// The catalog of this account's recipes, or of the system's own.
 fn world_for(caller: &Caller, everyone: bool) -> Result<World, Stop> {
-    let list = read(caller, "recipe.list", if everyone { json!({"place": "everyone"}) } else { json!({}) })?;
+    let list = catalog(caller, everyone)?;
     Ok(World {
         entries: list["recipes"].as_array().cloned().unwrap_or_default(),
         sources: list["sources"].as_array().cloned().unwrap_or_default(),
@@ -3142,7 +3197,7 @@ fn find_recipes(arguments: &Value, caller: &Caller) -> Out {
     let category = a.text("category")?.map(str::to_lowercase);
     let all = a.flag("all")?;
     let after = a.text("after")?;
-    let list = read(caller, "recipe.list", if everyone { json!({"place": "everyone"}) } else { json!({}) })?;
+    let list = catalog(caller, everyone)?;
     let mut matched: Vec<&Value> = list["recipes"]
         .as_array()
         .into_iter()
@@ -3405,8 +3460,13 @@ fn installed(arguments: &Value, caller: &Caller) -> Out {
         None
     };
     let mut asks: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // The system's list has no update beside a program, only this one has.
+    let mut newer: BTreeMap<String, String> = BTreeMap::new();
     for update in updates["updates"].as_array().into_iter().flatten() {
         let name = text_of(update, "name");
+        if let Some(to) = update["to"].as_str().filter(|_| everyone) {
+            newer.insert(name.clone(), to.to_string());
+        }
         if update["changes_known"].as_bool() == Some(false) {
             asks.insert(name, vec!["what is new is not known".to_string()]);
         } else if let Some(changes) = update["changes"].as_array().filter(|changes| !changes.is_empty()) {
@@ -3415,12 +3475,12 @@ fn installed(arguments: &Value, caller: &Caller) -> Out {
     }
     let mut programs = Vec::new();
     let mut block = String::new();
-    let packages = list["packages"].as_array().cloned().unwrap_or_default();
+    let packages = programs_in(&list, Root::Running)?;
     for package in packages.iter().take(60) {
         let name = text_of(package, "name");
         let mut item = json!({"name": name, "version": text_of(package, "version")});
         block.push_str(&format!("{} {}", word(&name, 80), word(&text_of(package, "version"), 40)));
-        if let Some(to) = package["update"]["to"].as_str() {
+        if let Some(to) = package["update"]["to"].as_str().or_else(|| newer.get(&name).map(String::as_str)) {
             item["update"] = json!({"to": to});
             block.push_str(&format!(" - update to {}", word(to, 40)));
             if let Some(list) = asks.get(&name) {
