@@ -5,7 +5,7 @@
 use crate::host::{self, Init};
 use crate::openrc;
 use crate::ops::{
-    self, bad_request, failed, readable, tool, wrong, Answer, Argument, Call, Context, Ctx, Kind,
+    self, firewalld, bad_request, failed, readable, tool, wrong, Answer, Argument, Call, Context, Ctx, Kind,
     Op, Prepared, Read, Schema, Single, Trouble, Who, READ_LIMIT,
 };
 use crate::wire::{By, EventSink, Failure, RunTask};
@@ -491,6 +491,7 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             after: call.text("after").map(str::to_string),
         })),
         "disks.read" => own(Own::Disks),
+        "network.read" if firewalld::instead() => firewalld::read_network(),
         "network.read" => own(Own::Network),
         "firewall.read" => firewall(&programs.recfirewall, words(&["state"]), READ_LIMIT),
         "firewall.check" => {
@@ -619,7 +620,7 @@ fn firewall(program: &Path, mut arguments: Vec<String>, limit: Duration) -> Prep
     Prepared::Read(Read::own_within(Recfirewall { command }, limit))
 }
 
-fn words(arguments: &[&str]) -> Vec<String> {
+pub(crate) fn words(arguments: &[&str]) -> Vec<String> {
     arguments.iter().map(|word| (*word).to_string()).collect()
 }
 
@@ -1033,7 +1034,7 @@ fn carries_by_name(unit: &str) -> bool {
             | "ssh.socket"
             | "recweb.service"
             | "recweb.socket"
-    )
+    ) || firewalld::keeps(unit)
 }
 
 fn is_template(unit: &str) -> bool {
@@ -1579,7 +1580,7 @@ fn from_lsblk(disks: &Value) -> Vec<Mount> {
 
 // ---------------------------------------------------------------- network.read
 
-fn network(read: &Ctx) -> Result<Value, Failure> {
+pub(crate) fn network(read: &Ctx) -> Result<Value, Failure> {
     let ip = tool("ip");
     let mut links = Vec::new();
     let mut why = None;
@@ -1649,7 +1650,7 @@ fn network(read: &Ctx) -> Result<Value, Failure> {
 /// A failed program in recmcp's own words: what it said when it ended with an
 /// exit status is its business, so only that it did not answer is told. What
 /// stopped it before that (not there, no time) is already ours.
-fn plain(problem: &Failure, program: &str) -> String {
+pub(crate) fn plain(problem: &Failure, program: &str) -> String {
     if problem.code.is_some() {
         format!("`{program}` ended with an error and gave no answer.")
     } else {

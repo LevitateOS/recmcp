@@ -143,6 +143,12 @@ level; with `change`, root's helper also looks at what the account cannot: the
 rules in force, who was refused and the rules of other programs. A preview
 (`preview`) needs no level and asks nobody.
 
+Where the program `recfirewall` is not installed (a release with firewalld), the
+one tool `firewall` takes the place of the three and opens or closes a port or a
+service through firewalld, and `system` shows firewalld's zone. Which it is, is
+looked at once at the start, and by root's helper for itself. This goes when no
+supported release has firewalld (`src/tools/firewalld.rs`, `src/ops/firewalld.rs`).
+
 `tell_person` sends the person a short message on their phone, for when they are
 not at the chat. It asks nobody, and it is off until the person sets it up:
 
@@ -379,7 +385,7 @@ recmcp as a child, so that this code exists once. Both commands are there only
 with the feature `system`, and neither speaks MCP or needs a session.
 
 `recmcp events` is run by root, or by an account that may read the system's log
-(the group `systemd-journal` or `wheel`; AcornOS has no recagent to run it). It prints one line of JSON for each
+(the group `systemd-journal` or `wheel`). It prints one line of JSON for each
 event, at once:
 
 ```

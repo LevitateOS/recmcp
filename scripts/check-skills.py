@@ -36,6 +36,11 @@ def bad(skill, text):
     problems.append(f"{skill}: {text}")
 
 
+# The skills and tools differ with the firewall: any file stands in for
+# recfirewall, and a path with nothing there is a system with firewalld.
+firewall = None
+
+
 def ask(binary, home, methods):
     lines = [
         json.dumps({"jsonrpc": "2.0", "id": i, "method": m, "params": {**p, "_meta": META}})
@@ -43,7 +48,7 @@ def ask(binary, home, methods):
     ]
     # `rules` is offered only where there is a recagent. Nothing is called here,
     # so any file stands in, and what the skills say about it is checked too.
-    env = {"PATH": os.environ["PATH"], "HOME": home, "RECAGENT_BIN": binary}
+    env = {"PATH": os.environ["PATH"], "HOME": home, "RECAGENT_BIN": binary, "RECMCP_RECFIREWALL": firewall or binary}
     out = subprocess.run(
         [binary, "--dev"], input="\n".join(lines) + "\n", capture_output=True, text=True, env=env, timeout=60
     ).stdout
@@ -166,6 +171,7 @@ def check_command(skill, line, programs):
 
 
 skipped = set()
+tools_of_the_build = set()
 
 
 def literal(value):
@@ -190,6 +196,7 @@ def main():
     if not skills:
         bad("-", "skills/list is empty")
     tools = {tool["name"]: tool for tool in tools_answer["result"]["tools"]}
+    tools_of_the_build.update(tools)
     words = set(tools)
     for tool in tools.values():
         words |= set(tool["inputSchema"].get("properties", {}))
@@ -263,7 +270,12 @@ def main():
     if problems:
         print("\n".join(problems))
         sys.exit(1)
-    print(f"{len(skills)} skills checked against {binary}")
+    with_ = "firewalld" if firewall else "recfirewall"
+    print(f"{len(skills)} skills checked against {binary}, with {with_}")
 
 
 main()
+# A container's build knows no firewall.
+if "system" in tools_of_the_build:
+    firewall = "/nonexistent"
+    main()

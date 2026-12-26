@@ -62,7 +62,7 @@ pub(super) fn ask_and_do(
 }
 
 /// The answer of a change that is done.
-fn done(lines: &[String], confirmed: ConfirmedBy, what: &str) -> Out {
+pub(super) fn done(lines: &[String], confirmed: ConfirmedBy, what: &str) -> Out {
     let mut doc = Doc::new();
     for line in lines {
         doc.line(line);
@@ -75,7 +75,7 @@ fn done(lines: &[String], confirmed: ConfirmedBy, what: &str) -> Out {
 }
 
 /// There was nothing to do, so nobody was asked.
-fn nothing(text: String) -> Out {
+pub(super) fn nothing(text: String) -> Out {
     let mut doc = Doc::new();
     doc.line(format!("{text} Nothing was changed, and nobody was asked."));
     reply(doc, json!({"done": "nothing", "confirmed_by": "nobody"}))

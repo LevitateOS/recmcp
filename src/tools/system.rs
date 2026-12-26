@@ -1400,6 +1400,11 @@ fn network_part(caller: &Caller, standing: &Standing, full: bool) -> Found {
             None => "There is no default route.".to_string(),
         }),
     }
+    if crate::ops::firewalld::instead() {
+        let network = super::firewalld::network(caller, standing).map_err(why)?;
+        super::firewalld::told(&network, standing, &mut lines);
+        return Ok(Part { lines, data: network });
+    }
     // `recfirewall state`, its own words; the connections are told either way.
     match super::firewall::state(caller, standing) {
         Ok(state) if state.get("error").is_none() => {

@@ -119,7 +119,7 @@ const TABLE: &[Row] = &[
 /// The arguments of operations of [`TABLE`] that only the person uses, with
 /// sudo in a terminal. No grant covers them.
 const THEIRS: &[&str] = &["allow_no_unlock"];
-type Row = (
+pub(crate) type Row = (
     &'static str,
     Option<Level>,
     Option<Level>,
@@ -133,6 +133,7 @@ const SETS: &[&[Op]] = &[
     ops::recipe::OPS,
     ops::recipe::OWN_SOURCES,
     ops::system::OPS,
+    ops::firewalld::OPS,
 ];
 
 /// The longest request, and how long it may take to come.
@@ -209,7 +210,13 @@ fn refused(text: impl Into<String>) -> Failure {
 /// Both sides ask: the server to say it before anybody is asked, the helper
 /// because nobody may have.
 fn row(name: &str, args: &Value) -> Result<(&'static Op, Level), Failure> {
-    let found = TABLE.iter().find(|row| row.0 == name);
+    // One firewall is here: recfirewall, or else firewalld.
+    let other = ops::firewalld::instead();
+    let found = TABLE
+        .iter()
+        .filter(|row| !(other && row.0.starts_with("firewall.")))
+        .chain(other.then_some(ops::firewalld::ROWS).into_iter().flatten())
+        .find(|row| row.0 == name);
     let op = SETS
         .iter()
         .flat_map(|set| set.iter())
@@ -810,6 +817,7 @@ fn carry_out(asked: Do, uid: u32) -> Result<Done, Failure> {
 fn changes_settings(op: &str, args: &Value) -> bool {
     match op {
         "firewall.change" => true,
+        _ if ops::firewalld::changes(op) => true,
         "services.do" => matches!(args["action"].as_str(), Some("enable" | "disable")),
         _ => false,
     }

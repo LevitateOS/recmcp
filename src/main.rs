@@ -22,6 +22,8 @@ static SURFACE: Surface = Surface {
         ops::recab::OPS,
         #[cfg(feature = "system")]
         ops::system::OPS,
+        #[cfg(feature = "system")]
+        ops::firewalld::OPS,
     ],
     files: &[],
     store: None,

@@ -45,8 +45,8 @@ the comment above `TABLE` say why they stay with the person.
 
 `docs/acornos.md` says how recmcp works there. What stays:
 
-- recagent is not on AcornOS, so no agent starts by itself and there is no
-  `rules`: an alert reaches an agent only while its chat is open.
+- recagent is on AcornOS too. Where it is not installed, no agent starts by itself
+  and there is no `rules`: an alert reaches an agent only while its chat is open.
 - The sender of a log line is not verified there: any account can write a line
   that looks like a service's. recmcp takes no alert from the log for that
   reason.

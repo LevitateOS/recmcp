@@ -133,6 +133,9 @@ pub fn serve_with(surface: Surface, options: Options, host_asks: bool) -> anyhow
         .map_err(|why| anyhow::anyhow!("The pages could not be made: {why}"))?;
     // Also once: whether there is a recagent to offer `rules` for.
     tools::has_rules();
+    // And which firewall is here.
+    #[cfg(feature = "system")]
+    crate::ops::firewalld::instead();
     let (input, output) = own_streams()?;
     let server = Arc::new(Server {
         pages,

@@ -42,6 +42,8 @@ pub mod container;
 pub mod recab;
 pub mod recipe;
 #[cfg(feature = "system")]
+pub mod firewalld;
+#[cfg(feature = "system")]
 pub mod system;
 
 // ------------------------------------------------------------------ the table

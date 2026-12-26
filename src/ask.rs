@@ -496,6 +496,7 @@ pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
             }
             command
         }
+        "network.port" | "network.service" => crate::ops::firewalld::in_terminal(op, args),
         "system.restart" => "reboot".to_string(),
         "recipes.put" => format!(
             "install -m 644 {name}.rhai /var/lib/recipe/recipes/{name}.rhai",

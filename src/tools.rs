@@ -32,6 +32,8 @@ mod change;
 #[cfg(feature = "system")]
 mod firewall;
 #[cfg(feature = "system")]
+mod firewalld;
+#[cfg(feature = "system")]
 mod rules;
 #[cfg(feature = "system")]
 mod spare;
@@ -698,6 +700,9 @@ const WRITTEN: &[Tool] = &[
         output: changed,
         run: change::service,
     },
+    // Offered in place of the three below where there is no recfirewall.
+    #[cfg(feature = "system")]
+    firewalld::TOOL,
     #[cfg(feature = "system")]
     Tool {
         name: "firewall_state",
@@ -1039,9 +1044,22 @@ const WRITTEN: &[Tool] = &[
 ];
 
 /// The tools this server offers: all but `rules` on a computer without
-/// recagent.
+/// recagent, and those of the firewall that is not here.
 pub(crate) fn offered() -> impl Iterator<Item = &'static Tool> {
-    TOOLS.iter().filter(|tool| tool.name != "rules" || has_rules())
+    TOOLS
+        .iter()
+        .filter(|tool| tool.name != "rules" || has_rules())
+        .filter(|tool| has_firewall_tool(tool.name))
+}
+
+/// The one firewall's tools: recfirewall's, or else the tool of firewalld.
+fn has_firewall_tool(name: &str) -> bool {
+    #[cfg(feature = "system")]
+    if name.starts_with("firewall") {
+        return (name == "firewall") == crate::ops::firewalld::instead();
+    }
+    let _ = name;
+    true
 }
 
 /// Whether recagent was here when the server started, and with it `rules`.

@@ -18,6 +18,7 @@ use crate::grant::{root_alone, roots, Roots};
 use crate::helper::{roots_json, RECEIPT, STORE};
 use crate::host::{self, as_admin, service_command, Init};
 use crate::openrc::{self, Ties};
+use crate::ops::firewalld;
 use crate::ops::{self, bad_request, failed};
 use crate::run;
 use crate::wire::{Failure, FailureKind};
@@ -313,6 +314,12 @@ pub(crate) fn service(action: &str, unit: &str, caller: u32) -> Result<Service, 
             "`{id}` is one that a program started for itself, as recmcp's own helper is"
         )));
     }
+    if matches!(action, "stop" | "disable") && firewalld::keeps(&id) {
+        return Err(no(
+            "without the firewall every port is open at once. `firewall` opens one of them"
+                .to_string(),
+        ));
+    }
     not_the_callers(found, caller).map_err(no)?;
     if matches!(action, "start" | "restart" | "enable") {
         others(std::slice::from_ref(&id), COME_ALONG, action, caller).map_err(no)?;
@@ -343,6 +350,12 @@ fn others(ids: &[String], along: &[&str], action: &str, caller: u32) -> Result<(
             unit.one("ActiveState"),
             "active" | "activating" | "reloading"
         )
+    };
+    let kept = |unit: &str| {
+        if firewalld::keeps(unit) {
+            return Some("without it every port is open at once");
+        }
+        kept(unit)
     };
     let mut seen: BTreeSet<String> = ids.iter().cloned().collect();
     let mut against = BTreeSet::new();
@@ -435,6 +448,9 @@ fn also(unit: &Unit, action: &str, caller: u32) -> Result<(), String> {
             for each in named.split_whitespace() {
                 if let Some(why) = kept(each) {
                     return Err(format!("`{each}` goes with it, and {why}"));
+                }
+                if firewalld::keeps(each) {
+                    return Err(format!("`{each}` goes with it"));
                 }
                 if each.contains(['@', '%']) {
                     return Err(format!("`{each}` goes with it, an instance of a template"));
@@ -717,7 +733,7 @@ fn kept_on_openrc(name: &str, ties: Option<&Ties>) -> Option<String> {
     }
     // Every program that loads rules of its own says so in this way.
     let stands_in = ties.is_some_and(|ties| ties.provides(name).contains("firewall"));
-    stands_in.then(|| "it throws away the rules of the firewall".to_string())
+    (stands_in && !firewalld::keeps(name)).then(|| "it throws away the rules of the firewall".to_string())
 }
 
 /// [`service`] where OpenRC runs the system.
@@ -745,6 +761,12 @@ fn service_on_openrc(action: &str, unit: &str) -> Result<Service, Failure> {
         return Err(no(format!(
             "a grant does not reach `{name}`, because {why}"
         )));
+    }
+    if matches!(action, "stop" | "disable") && firewalld::keeps(name) {
+        return Err(no(
+            "without the firewall every port is open at once. `firewall` opens one of them"
+                .to_string(),
+        ));
     }
     let recorded = recorded().map_err(no)?;
     ours(name, &script, &recorded).map_err(no)?;
@@ -795,7 +817,12 @@ fn along_on_openrc(
     if matches!(action, "stop" | "restart") {
         let ends = ties.go_along(&asked);
         for other in &ends {
-            if let Some(why) = kept_on_openrc(other, Some(ties)) {
+            let kept = if firewalld::keeps(other) {
+                Some("without it every port is open at once".to_string())
+            } else {
+                kept_on_openrc(other, Some(ties))
+            };
+            if let Some(why) = kept {
                 return Err(format!("`{other}` would stop with `{name}`, and {why}"));
             }
             look(other, "stops")?;

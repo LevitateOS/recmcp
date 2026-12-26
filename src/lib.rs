@@ -117,11 +117,25 @@ pub fn remember_connection() {
 #[cfg(feature = "system")]
 static RECAGENT: OnceLock<Option<PathBuf>> = OnceLock::new();
 
+/// A stand-in for recfirewall: `RECMCP_RECFIREWALL` with `--dev`.
+#[cfg(feature = "system")]
+static RECFIREWALL: OnceLock<Option<PathBuf>> = OnceLock::new();
+
 /// What `main` does before it serves with `--dev`.
 #[cfg(feature = "system")]
 pub fn remember_stand_ins() {
-    let named = std::env::var_os("RECAGENT_BIN").filter(|named| !named.is_empty());
-    let _ = RECAGENT.set(named.map(PathBuf::from));
+    let named = |variable| {
+        std::env::var_os(variable)
+            .filter(|named| !named.is_empty())
+            .map(PathBuf::from)
+    };
+    let _ = RECAGENT.set(named("RECAGENT_BIN"));
+    let _ = RECFIREWALL.set(named("RECMCP_RECFIREWALL"));
+}
+
+#[cfg(feature = "system")]
+pub(crate) fn recfirewall_stand_in() -> Option<&'static Path> {
+    RECFIREWALL.get().and_then(Option::as_deref)
 }
 
 #[cfg(feature = "system")]

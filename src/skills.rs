@@ -74,7 +74,12 @@ fn all() -> &'static [Skill] {
             .iter()
             .map(|(name, text)| {
                 // Kept for as long as the server runs, as what is packed in is.
-                let text: &'static str = here(&fitted(text, crate::tools::has_rules())).leak();
+                #[cfg(feature = "system")]
+                let firewalld = crate::ops::firewalld::instead();
+                #[cfg(not(feature = "system"))]
+                let firewalld = false;
+                let text: &'static str =
+                    here(&fitted(text, crate::tools::has_rules(), firewalld)).leak();
                 let (frontmatter, body) = split(text);
                 Skill {
                     name,
@@ -89,20 +94,28 @@ fn all() -> &'static [Skill] {
 
 /// A file as it is served. The lines between `<!-- rules -->` and
 /// `<!-- /rules -->` are about the tool `rules`, and left out where it is not
-/// offered. The two marks are left out everywhere.
-fn fitted(text: &str, rules: bool) -> String {
-    let mut inside = false;
+/// offered. Those of `recfirewall` and of `firewalld` are each left out where
+/// the other is the firewall. The marks are left out everywhere.
+fn fitted(text: &str, rules: bool, firewalld: bool) -> String {
+    let mut left_out = false;
     text.split_inclusive('\n')
-        .filter(|line| match line.trim_end() {
-            "<!-- rules -->" => {
-                inside = true;
-                false
-            }
-            "<!-- /rules -->" => {
-                inside = false;
-                false
-            }
-            _ => rules || !inside,
+        .filter(|line| {
+            let mark = line
+                .trim_end()
+                .strip_prefix("<!-- ")
+                .and_then(|line| line.strip_suffix(" -->"));
+            let (end, name) = match mark {
+                Some(mark) => (mark.starts_with('/'), mark.trim_start_matches('/')),
+                None => return !left_out,
+            };
+            let keep = match name {
+                "rules" => rules,
+                "recfirewall" => !firewalld,
+                "firewalld" => firewalld,
+                _ => return !left_out,
+            };
+            left_out = !end && !keep;
+            false
         })
         .collect()
 }
