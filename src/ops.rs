@@ -623,6 +623,12 @@ enum Work {
 /// commands it needs run through [`Ctx`], under the limit of the whole answer.
 pub trait Own: std::fmt::Debug + Send + Sync {
     fn compose(&self, ctx: &Ctx) -> Result<Value, Failure>;
+
+    /// The programs it starts, for root's helper, which looks at them before a
+    /// change. An answer that is a change has to name them.
+    fn programs(&self) -> Vec<&str> {
+        Vec::new()
+    }
 }
 
 /// What a JSON answer says about its own form, and which number this program
@@ -692,6 +698,14 @@ impl Read {
             seconds: READ_LIMIT.as_secs(),
             changes: false,
             work: Work::Own(Box::new(own)),
+        }
+    }
+
+    /// The same with a time limit of its own.
+    pub fn own_within(own: impl Own + 'static, limit: Duration) -> Read {
+        Read {
+            seconds: limit.as_secs(),
+            ..Read::own(own)
         }
     }
 
@@ -769,7 +783,7 @@ impl Read {
                 .map(String::as_str)
                 .collect(),
             Work::Lasting(command) => command.first().map(String::as_str).into_iter().collect(),
-            Work::Own(_) => Vec::new(),
+            Work::Own(own) => own.programs(),
         }
     }
 

@@ -975,6 +975,11 @@ impl Server {
         match answered {
             Ok(Ok(reply)) => replied(tool, reply, false),
             Ok(Err(Stop::Failed(failure))) => refused(tool, &failure),
+            Ok(Err(Stop::Answered(reply))) => {
+                let mut answer = replied(tool, *reply, false);
+                answer["isError"] = json!(true);
+                answer
+            }
             Ok(Err(Stop::No(text))) => replied(
                 tool,
                 Reply {

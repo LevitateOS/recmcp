@@ -1378,18 +1378,8 @@ fn disks_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Found
     Ok(Part { lines, data: disks })
 }
 
-/// The network and the firewall. Where the firewall does not tell this account
-/// what it lets in and the grant covers the firewall, root's helper reads it.
-pub(super) fn network(caller: &Caller, standing: &Standing) -> Result<Value, Stop> {
-    let own = read(caller, "network.read", json!({}))?;
-    if own["firewall"]["available"].as_bool() == Some(false) && standing.level >= Level::Change {
-        return Ok(helper::read("network.read").unwrap_or(own));
-    }
-    Ok(own)
-}
-
 fn network_part(caller: &Caller, standing: &Standing, full: bool) -> Found {
-    let network = network(caller, standing).map_err(why)?;
+    let mut network = read(caller, "network.read", json!({})).map_err(why)?;
     let mut lines = Vec::new();
     let links = network["links"].as_array().cloned().unwrap_or_default();
     for link in links.iter().filter(|link| full || text(link, "name") != "lo").take(if full { 40 } else { 6 }) {
@@ -1410,33 +1400,26 @@ fn network_part(caller: &Caller, standing: &Standing, full: bool) -> Found {
             None => "There is no default route.".to_string(),
         }),
     }
-    let firewall = &network["firewall"];
-    if firewall["available"].as_bool() == Some(true) {
-        let open: Vec<String> = firewall["open"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|entry| format!("{} ({})", word(text(entry, "name"), 40), texts_of(entry, "ports").join(" ")))
-            .collect();
-        lines.push(format!(
-            "Firewall, zone {}: lets in {}.",
-            word(text(firewall, "zone"), 40),
-            if open.is_empty() { "nothing".to_string() } else { open.join(", ") }
-        ));
-    } else {
-        let why = text(firewall, "why");
-        lines.push(if why == crate::ops::system::FIREWALL_UNREAD {
-            format!(
-                "Firewall: {why} {}",
-                if standing.level >= Level::Change {
-                    "Root's helper could not read them either.".to_string()
-                } else {
-                    grant::naming_this("With the level `change` (`sudo recmcp allow change`) root's helper reads them for this account; so does an active session at this computer.")
-                }
-            )
-        } else {
-            format!("Firewall: {}", super::sentence(why, 200))
-        });
+    // `recfirewall state`, its own words; the connections are told either way.
+    match super::firewall::state(caller, standing) {
+        Ok(state) if state.get("error").is_none() => {
+            lines.push(format!("Firewall: {}", word(text(&state, "message"), 600)));
+            let open = state["open"].as_array().cloned().unwrap_or_default();
+            if !open.is_empty() {
+                let each: Vec<String> = open
+                    .iter()
+                    .take(if full { 60 } else { 8 })
+                    .map(|one| format!("{} ({})", word(text(one, "port"), 20), word(text(one, "why"), 60)))
+                    .collect();
+                lines.push(format!("Open: {}. `firewall_state` has who may use each.", each.join(", ")));
+            }
+            network["firewall"] = state;
+        }
+        Ok(state) => {
+            lines.push(format!("Firewall: {}", word(text(&state["error"], "message"), 300)));
+            network["firewall"] = state;
+        }
+        Err(problem) => lines.push(format!("Firewall: could not be read: {}", why(problem))),
     }
     Ok(Part { lines, data: network })
 }

@@ -8,11 +8,12 @@ use crate::ops::{
     self, bad_request, failed, readable, tool, wrong, Answer, Argument, Call, Context, Ctx, Kind,
     Op, Prepared, Read, Schema, Single, Trouble, Who, READ_LIMIT,
 };
-use crate::wire::{EventSink, Failure, FailureKind, RunTask};
+use crate::wire::{By, EventSink, Failure, RunTask};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub static OPS: &[Op] = &[
     // recboot's own answer: schema 2 (`recboot status --json`). The EFI system
@@ -120,30 +121,54 @@ pub static OPS: &[Op] = &[
     },
     Op {
         name: "network.read",
-        arguments: &[Argument::new("port_used", PORT_NUMBER).optional()],
+        arguments: &[],
+        who: Who::Person,
+        answer: Answer::Json,
+        changes: false,
+        build,
+    },
+    // recfirewall's own answers, the errors too: an answer with `error`.
+    Op {
+        name: "firewall.read",
+        arguments: &[],
         who: Who::Best,
         answer: Answer::Json,
         changes: false,
         build,
     },
     Op {
-        name: "network.port",
+        name: "firewall.check",
         arguments: &[
-            Argument::new("open", Kind::Bool),
-            Argument::new("zone", ZONE),
-            Argument::new("port", PORT),
+            Argument::new("port", FIREWALL_PORT).optional(),
+            Argument::new("from", FIREWALL_ADDRESS).optional(),
         ],
-        who: Who::Root,
+        who: Who::Best,
         answer: Answer::Json,
-        changes: true,
+        changes: false,
+        build,
+    },
+    // `change --preview`, which needs no rights and changes nothing.
+    Op {
+        name: "firewall.preview",
+        arguments: &[
+            Argument::new("action", FIREWALL_ACTION).optional(),
+            Argument::new("port", FIREWALL_PORT).optional(),
+            Argument::new("from", FIREWALL_FROM).optional(),
+            Argument::new("why", Kind::Other(firewall_why)).optional(),
+        ],
+        who: Who::Person,
+        answer: Answer::Json,
+        changes: false,
         build,
     },
     Op {
-        name: "network.service",
+        name: "firewall.change",
         arguments: &[
-            Argument::new("open", Kind::Bool),
-            Argument::new("zone", ZONE),
-            Argument::new("name", SERVICE),
+            Argument::new("action", FIREWALL_ACTION).optional(),
+            Argument::new("port", FIREWALL_PORT).optional(),
+            Argument::new("from", FIREWALL_FROM).optional(),
+            Argument::new("why", Kind::Other(firewall_why)).optional(),
+            Argument::new("preview", Kind::Flag).optional(),
         ],
         who: Who::Root,
         answer: Answer::Json,
@@ -204,9 +229,10 @@ fn check_recipe_text(op: &Op, argument: &Argument, value: &Value) -> Result<Valu
 
 // What only these rows hold, beside the kinds every program has.
 const UNIT: Kind = Kind::Other(unit);
-const ZONE: Kind = Kind::Other(zone);
-const SERVICE: Kind = Kind::Other(service);
-const PORT: Kind = Kind::Other(port_and_protocol);
+const FIREWALL_ACTION: Kind = Kind::Other(firewall_action);
+const FIREWALL_PORT: Kind = Kind::Other(firewall_port);
+const FIREWALL_FROM: Kind = Kind::Other(firewall_from);
+const FIREWALL_ADDRESS: Kind = Kind::Other(firewall_address);
 const PORT_NUMBER: Kind = Kind::Other(port_number);
 const ACTION: Kind = Kind::Other(action);
 const PRIORITY: Kind = Kind::Other(priority);
@@ -223,36 +249,64 @@ fn unit(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
     Ok(Value::String(text.into()))
 }
 
-fn zone(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
-    let text = value
+// What recfirewall is given. It says what is wrong with a value in its own words,
+// with what to do next, so these only keep a value from being anything but one
+// word of the command line: the two that stand alone there never begin with `-`,
+// the others go as `--name=value`.
+fn firewall_action(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
+    value
         .as_str()
-        .ok_or_else(|| wrong(op, argument, "a zone"))?;
-    if !simple_name(text, 64) {
-        return Err(bad_request(format!("`{text}` is not a zone.")));
-    }
-    Ok(Value::String(text.into()))
+        .filter(|text| !text.starts_with('-') && readable(text, 32))
+        .map(|text| Value::String(text.into()))
+        .ok_or_else(|| wrong(op, argument, "`open` or `close`"))
 }
 
-fn service(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
-    let text = value
+fn firewall_port(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
+    value
         .as_str()
-        .ok_or_else(|| wrong(op, argument, "a firewall service"))?;
-    if !simple_name(text, 64) {
-        return Err(bad_request(format!("`{text}` is not a service.")));
-    }
-    Ok(Value::String(text.into()))
+        .filter(|text| {
+            !text.starts_with('-')
+                && text.len() <= 32
+                && text
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"/-".contains(&byte))
+        })
+        .map(|text| Value::String(text.into()))
+        .ok_or_else(|| wrong(op, argument, "a port and its protocol, as `8443/tcp`"))
 }
 
-fn port_and_protocol(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
-    let text = value
+fn firewall_address(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
+    value
         .as_str()
-        .ok_or_else(|| wrong(op, argument, "a port and its protocol"))?;
-    if !port(text) {
-        return Err(bad_request(format!(
-            "`{text}` is not a port and its protocol, as in `8443/tcp`."
-        )));
+        .filter(|text| !text.starts_with('-') && readable(text, 128))
+        .map(|text| Value::String(text.into()))
+        .ok_or_else(|| wrong(op, argument, "one address"))
+}
+
+/// A word or a list of addresses, as a list.
+fn firewall_from(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
+    let list = match value {
+        Value::Array(list) => list.iter().collect(),
+        one => vec![one],
+    };
+    if list.len() > 64 {
+        return Err(wrong(op, argument, "at most 64 addresses"));
     }
-    Ok(Value::String(text.into()))
+    list.into_iter()
+        .map(|each| {
+            firewall_address(op, argument, each)
+                .map_err(|_| wrong(op, argument, "a word or a list of addresses"))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Value::Array)
+}
+
+fn firewall_why(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
+    value
+        .as_str()
+        .filter(|text| readable(text, 1024))
+        .map(|text| Value::String(text.into()))
+        .ok_or_else(|| wrong(op, argument, "one line of at most 1024 bytes"))
 }
 
 fn port_number(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
@@ -318,26 +372,6 @@ pub(crate) fn unit_name(text: &str) -> bool {
         && text
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"@._:-+\\".contains(&byte))
-}
-
-fn simple_name(text: &str, most: usize) -> bool {
-    !text.is_empty()
-        && text.len() <= most
-        && !text.starts_with('-')
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
-}
-
-/// A port with its protocol: `8443/tcp`.
-fn port(text: &str) -> bool {
-    let Some((number, protocol)) = text.split_once('/') else {
-        return false;
-    };
-    // Digits only: `parse` takes a sign as well.
-    number.bytes().all(|byte| byte.is_ascii_digit())
-        && number.parse::<u16>().is_ok_and(|number| number != 0)
-        && matches!(protocol, "tcp" | "udp" | "sctp" | "dccp")
 }
 
 /// recweb's own answers of PLAN.md 3.2.
@@ -458,8 +492,27 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
         })),
         "disks.read" => own(Own::Disks),
         "network.read" => own(Own::Network),
-        "network.port" => firewall_change(call, Port::Port),
-        "network.service" => firewall_change(call, Port::Service),
+        "firewall.read" => firewall(&programs.recfirewall, words(&["state"]), READ_LIMIT),
+        "firewall.check" => {
+            let mut arguments = words(&["check"]);
+            if let Some(from) = call.text("from") {
+                arguments.push(format!("--from={from}"));
+            }
+            if let Some(port) = call.text("port") {
+                arguments.push(port.to_string());
+            }
+            firewall(&programs.recfirewall, arguments, READ_LIMIT)
+        }
+        "firewall.preview" => firewall(
+            &programs.recfirewall,
+            firewall_change(call, true),
+            READ_LIMIT,
+        ),
+        "firewall.change" => firewall(
+            &programs.recfirewall,
+            firewall_change(call, call.flag("preview")),
+            FIREWALL_LIMIT,
+        ),
         // recmcp itself writes it, run by root's helper; `--` keeps a text from
         // ever being read as an option.
         "recipes.put" => {
@@ -488,43 +541,82 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
     Ok(task)
 }
 
-/// The things `firewall-cmd` may open or close.
-enum Port {
-    Port,
-    Service,
+/// How long a change has. recfirewall waits up to 90 seconds each for another
+/// change, for its service and for the load, and puts the file back when the
+/// rules do not come into force: it is not to be cut off in the middle.
+const FIREWALL_LIMIT: Duration = Duration::from_secs(300);
+
+/// The arguments of `recfirewall change`. The action and the port stand by
+/// themselves, the rest as one word each.
+fn firewall_change(call: &Call, preview: bool) -> Vec<String> {
+    let mut arguments = words(&["change"]);
+    for name in ["action", "port"] {
+        if let Some(word) = call.text(name) {
+            arguments.push(word.to_string());
+        }
+    }
+    let from = call.texts("from");
+    if !from.is_empty() {
+        arguments.push(format!("--from={}", from.join(",")));
+    }
+    if let Some(why) = call.text("why") {
+        arguments.push(format!("--why={why}"));
+    }
+    if preview {
+        arguments.push("--preview".to_string());
+    }
+    // An agent's change may come through root's helper, which is in no AI's
+    // mark, so who asks is said here.
+    arguments.push(format!(
+        "--by={}",
+        if call.by() == By::Agent {
+            "agent"
+        } else {
+            "person"
+        }
+    ));
+    arguments
 }
 
-/// A firewall change, both at once and permanently: the permanent one is what
-/// the next start has too.
-fn firewall_change(call: &Call, what: Port) -> Prepared {
-    let open = call.given("open").unwrap_or(true);
-    let zone = call.text("zone").unwrap_or_default();
-    let at_zone = format!("--zone={zone}");
-    let change = match what {
-        Port::Port => {
-            let flag = if open { "--add-port" } else { "--remove-port" };
-            format!("{flag}={}", call.text("port").unwrap_or_default())
+/// One run of recfirewall with `--json`. What it answers is the answer, also
+/// when that is an error: `{"error": {...}}`, with what to do next.
+#[derive(Debug)]
+struct Recfirewall {
+    command: Vec<String>,
+}
+
+impl ops::Own for Recfirewall {
+    fn compose(&self, read: &Ctx) -> Result<Value, Failure> {
+        let out = read
+            .try_words(&self.command)
+            .map_err(Trouble::into_failure)?;
+        match serde_json::from_str::<Value>(&out.stdout) {
+            Ok(answer @ Value::Object(_)) if out.success() || answer.get("error").is_some() => {
+                Ok(answer)
+            }
+            _ if out.success() => {
+                Err(failed("recfirewall gave no answer that can be read.")
+                    .with_command(&self.command))
+            }
+            _ => Err(ops::what_it_said(&out)),
         }
-        Port::Service => {
-            let flag = if open {
-                "--add-service"
-            } else {
-                "--remove-service"
-            };
-            format!("{flag}={}", call.text("name").unwrap_or_default())
-        }
-    };
-    let firewall_cmd = tool("firewall-cmd");
-    Prepared::Read(Read::two(
-        Single::Nothing,
-        words(&[firewall_cmd.as_str(), at_zone.as_str(), change.as_str()]),
-        words(&[
-            firewall_cmd.as_str(),
-            at_zone.as_str(),
-            "--permanent",
-            change.as_str(),
-        ]),
-    ))
+    }
+
+    fn programs(&self) -> Vec<&str> {
+        self.command
+            .first()
+            .map(String::as_str)
+            .into_iter()
+            .collect()
+    }
+}
+
+fn firewall(program: &Path, mut arguments: Vec<String>, limit: Duration) -> Prepared {
+    // Before anything that stands by itself, so that none of those is read as it.
+    arguments.insert(1, "--json".to_string());
+    let mut command = vec![program.display().to_string()];
+    command.extend(arguments);
+    Prepared::Read(Read::own_within(Recfirewall { command }, limit))
 }
 
 fn words(arguments: &[&str]) -> Vec<String> {
@@ -693,7 +785,7 @@ fn compose(own: &Own, read: &Ctx, port_used: Option<u16>) -> Result<Value, Failu
         Own::Services => services(read, port_used),
         Own::Logs(query) => logs(read, query),
         Own::Disks => disks(read),
-        Own::Network => network(read, port_used),
+        Own::Network => network(read),
         Own::Release { state, release } => known_release(state, release),
     }
 }
@@ -929,8 +1021,8 @@ fn process_exists(pid: i32) -> bool {
 // -------------------------------------------------------------- services.list
 
 /// Units whose stopping or disabling takes this page away: the SSH daemon
-/// (the page may be reached through a tunnel), recweb itself, service and
-/// socket, and the firewall. The unit that listens on the page's port is
+/// (the page may be reached through a tunnel) and recweb itself, service and
+/// socket. The unit that listens on the page's port is
 /// added where it can be told.
 fn carries_by_name(unit: &str) -> bool {
     matches!(
@@ -941,7 +1033,6 @@ fn carries_by_name(unit: &str) -> bool {
             | "ssh.socket"
             | "recweb.service"
             | "recweb.socket"
-            | "firewalld.service"
     )
 }
 
@@ -1488,7 +1579,7 @@ fn from_lsblk(disks: &Value) -> Vec<Mount> {
 
 // ---------------------------------------------------------------- network.read
 
-fn network(read: &Ctx, port_used: Option<u16>) -> Result<Value, Failure> {
+fn network(read: &Ctx) -> Result<Value, Failure> {
     let ip = tool("ip");
     let mut links = Vec::new();
     let mut why = None;
@@ -1531,7 +1622,7 @@ fn network(read: &Ctx, port_used: Option<u16>) -> Result<Value, Failure> {
         }
         Err(problem) => why = Some(plain(&problem, "ip")),
     }
-    // The first default route: its gateway, and the interface it leaves by.
+    // The first default route's gateway.
     let default_route = read
         .run(&[ip.as_str(), "-j", "route"])
         .ok()
@@ -1548,55 +1639,12 @@ fn network(read: &Ctx, port_used: Option<u16>) -> Result<Value, Failure> {
         .as_ref()
         .and_then(|route| route.get("gateway").and_then(Value::as_str))
         .map(str::to_string);
-    let out_by = default_route
-        .as_ref()
-        .and_then(|route| route.get("dev").and_then(Value::as_str))
-        .map(str::to_string);
-    let firewall = firewall(read, out_by.as_deref(), port_used);
     value(NetworkRead {
         links,
         gateway,
         links_why: why,
-        firewall,
     })
 }
-
-/// An active zone, with the interfaces `--get-active-zones` gave it.
-struct ActiveZone {
-    name: String,
-    interfaces: Vec<String>,
-}
-
-/// `firewall-cmd --get-active-zones`: a line with the zone's name (and
-/// `(default)` for the default zone), then indented `interfaces:` and
-/// `sources:` lines.
-fn active_zones(text: &str) -> Vec<ActiveZone> {
-    let mut zones: Vec<ActiveZone> = Vec::new();
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if line.starts_with(char::is_whitespace) {
-            if let (Some(zone), Some(list)) =
-                (zones.last_mut(), line.trim().strip_prefix("interfaces:"))
-            {
-                zone.interfaces
-                    .extend(list.split_whitespace().map(str::to_string));
-            }
-        } else if let Some(name) = line.split_whitespace().next() {
-            zones.push(ActiveZone {
-                name: name.to_string(),
-                interfaces: Vec::new(),
-            });
-        }
-    }
-    zones
-}
-
-/// What `firewall` says, as `why`, when the firewall runs and this account may
-/// not read its rules (firewall-cmd asks polkit, which wants an active session).
-pub(crate) const FIREWALL_UNREAD: &str =
-    "The firewall runs, but its open ports cannot be read by this account at the moment.";
 
 /// A failed program in recmcp's own words: what it said when it ended with an
 /// exit status is its business, so only that it did not answer is told. What
@@ -1606,158 +1654,6 @@ fn plain(problem: &Failure, program: &str) -> String {
         format!("`{program}` ended with an error and gave no answer.")
     } else {
         problem.text.clone()
-    }
-}
-
-fn firewall_trouble(problem: &Failure) -> String {
-    let said = problem.text.to_lowercase();
-    if problem.kind == FailureKind::NeedsAdmin || said.contains("authorization failed") {
-        FIREWALL_UNREAD.to_string()
-    } else if said.contains("not running") {
-        "The firewall is not running.".to_string()
-    } else {
-        plain(problem, "firewall-cmd")
-    }
-}
-
-fn firewall(read: &Ctx, out_by: Option<&str>, port_used: Option<u16>) -> Firewall {
-    let firewall_cmd = tool("firewall-cmd");
-    let unavailable = |why: String, zone: Option<String>| Firewall {
-        available: false,
-        why: Some(why),
-        zone,
-        open: None,
-        zones: None,
-    };
-    let default_zone = match read.run(&[firewall_cmd.as_str(), "--get-default-zone"]) {
-        Ok(out) => out.stdout.trim().to_string(),
-        Err(problem) => return unavailable(firewall_trouble(&problem), None),
-    };
-    let mut active = match read.run(&[firewall_cmd.as_str(), "--get-active-zones"]) {
-        Ok(out) => active_zones(&out.stdout),
-        Err(problem) => return unavailable(firewall_trouble(&problem), Some(default_zone)),
-    };
-    if active.is_empty() {
-        active.push(ActiveZone {
-            name: default_zone.clone(),
-            interfaces: Vec::new(),
-        });
-    }
-    // The zone the default route's interface is in comes first, then the
-    // default zone, then the rest as the firewall named them.
-    let rank = |zone: &ActiveZone| -> u8 {
-        if out_by.is_some_and(|dev| zone.interfaces.iter().any(|each| each == dev)) {
-            0
-        } else if zone.name == default_zone {
-            1
-        } else {
-            2
-        }
-    };
-    active.sort_by_key(rank);
-
-    let mut known_ports: HashMap<String, Vec<String>> = HashMap::new();
-    let mut zones = Vec::new();
-    for zone in &active {
-        let at_zone = format!("--zone={}", zone.name);
-        let listed = |what: &str| -> Result<Vec<String>, String> {
-            match read.run(&[firewall_cmd.as_str(), at_zone.as_str(), what]) {
-                Ok(out) => Ok(out.stdout.split_whitespace().map(str::to_string).collect()),
-                // `firewall-cmd --list-…` is what needs administrator access
-                // on a system that does not let everyone read the rules: say
-                // so rather than show an empty firewall.
-                Err(problem) => Err(firewall_trouble(&problem)),
-            }
-        };
-        let names = match listed("--list-services") {
-            Ok(names) => names,
-            Err(why) => return unavailable(why, Some(active[0].name.clone())),
-        };
-        let ports = match listed("--list-ports") {
-            Ok(ports) => ports,
-            Err(why) => return unavailable(why, Some(active[0].name.clone())),
-        };
-        let mut open = Vec::new();
-        for name in names {
-            let ports_of = known_ports
-                .entry(name.clone())
-                .or_insert_with(|| {
-                    let info = format!("--info-service={name}");
-                    read.run(&[firewall_cmd.as_str(), info.as_str()])
-                        .ok()
-                        .map(|out| service_ports(&out.stdout))
-                        .unwrap_or_default()
-                })
-                .clone();
-            let carries_page = carries(&ports_of, &name, port_used);
-            open.push(Open {
-                kind: OpenKind::Service,
-                name,
-                ports: ports_of,
-                carries_page,
-            });
-        }
-        for port in ports {
-            let carries_page = carries(std::slice::from_ref(&port), &port, port_used);
-            open.push(Open {
-                kind: OpenKind::Port,
-                name: port.clone(),
-                ports: vec![port],
-                carries_page,
-            });
-        }
-        zones.push(Zone {
-            zone: zone.name.clone(),
-            default: zone.name == default_zone,
-            interfaces: zone.interfaces.clone(),
-            open,
-        });
-    }
-    Firewall {
-        available: true,
-        why: None,
-        zone: Some(zones[0].zone.clone()),
-        open: Some(zones[0].open.clone()),
-        zones: Some(zones),
-    }
-}
-
-/// The ports a firewalld service opens, from `--info-service`: its `ports:`
-/// line, as `22/tcp 80/tcp`.
-fn service_ports(info: &str) -> Vec<String> {
-    info.lines()
-        .find_map(|line| line.trim().strip_prefix("ports:"))
-        .map(|ports| ports.split_whitespace().map(str::to_string).collect())
-        .unwrap_or_default()
-}
-
-/// Whether closing this entry takes this page away: it opens the port the
-/// page is served on (this page is TCP), or it is the firewalld service this
-/// console ships.
-fn carries(ports: &[String], name: &str, port_used: Option<u16>) -> bool {
-    if name == "recweb" {
-        return true;
-    }
-    let Some(port) = port_used else {
-        return false;
-    };
-    ports.iter().any(|each| covers(each, port))
-}
-
-/// Whether `22/tcp`, or a range as in `8000-9000/tcp`, holds this TCP port.
-fn covers(entry: &str, port: u16) -> bool {
-    let Some((numbers, protocol)) = entry.trim().split_once('/') else {
-        return false;
-    };
-    if protocol != "tcp" {
-        return false;
-    }
-    match numbers.split_once('-') {
-        Some((from, to)) => matches!(
-            (from.parse::<u16>(), to.parse::<u16>()),
-            (Ok(from), Ok(to)) if from <= port && port <= to
-        ),
-        None => numbers.parse::<u16>() == Ok(port),
     }
 }
 
@@ -1818,6 +1714,7 @@ pub struct Programs {
     pub recab: PathBuf,
     pub recupdate: PathBuf,
     pub recboot: PathBuf,
+    pub recfirewall: PathBuf,
     pub reboot: PathBuf,
     /// One root or two: `/usr/lib/recab/immutable` or
     /// `/var/lib/recab/installation.json` exists, as `releaseInstaller()`
@@ -1850,6 +1747,7 @@ impl Programs {
             recab: named("RECAB", PathBuf::from(tool("recab"))),
             recupdate: named("RECUPDATE", PathBuf::from(tool("recupdate"))),
             recboot: named("RECBOOT", PathBuf::from(tool("recboot"))),
+            recfirewall: named("RECFIREWALL", PathBuf::from(tool("recfirewall"))),
             reboot: named("REBOOT", PathBuf::from(tool("reboot"))),
             ab,
             recupdate_state: named("RECUPDATE_STATE", PathBuf::from("/var/lib/recupdate")),
@@ -2004,7 +1902,7 @@ pub struct Mount {
     pub free: u64,
 }
 
-/// `network.read`: addresses, the gateway, and what the firewall lets in.
+/// `network.read`: addresses and the gateway. The firewall is `firewall.read`'s.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkRead {
     pub links: Vec<Link>,
@@ -2014,7 +1912,6 @@ pub struct NetworkRead {
     /// Why `links` and `gateway` are empty, when `ip` failed: its own words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links_why: Option<String>,
-    pub firewall: Firewall,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2024,48 +1921,4 @@ pub struct Link {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac: Option<String>,
     pub addresses: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Firewall {
-    pub available: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub why: Option<String>,
-    /// The zone the page is changed in: the active zone that has the default
-    /// route's interface, else the default zone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zone: Option<String>,
-    /// What that zone lets in.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub open: Option<Vec<Open>>,
-    /// Every active zone, that one first.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zones: Option<Vec<Zone>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Zone {
-    pub zone: String,
-    /// True for the firewall's default zone.
-    pub default: bool,
-    pub interfaces: Vec<String>,
-    pub open: Vec<Open>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Open {
-    pub kind: OpenKind,
-    /// The service's name, or the port as written.
-    pub name: String,
-    /// The ports this opens, as `"22/tcp"`.
-    pub ports: Vec<String>,
-    /// Closing this takes this page away.
-    pub carries_page: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum OpenKind {
-    Service,
-    Port,
 }

@@ -37,13 +37,13 @@ pub(crate) fn text(here: &str) -> String {
             "recab keeps two roots: changes of the system go into the spare one (`prepare_root`, `install` with `for` `everyone`) and are started from there (`start_root`, `restart`). Call `system` first.",
             "- `look`, always: read everything, and change this account's own software (`for` `me`).\n\
              - `prepare`, from `sudo recmcp allow prepare`: fill the spare root. The running system stays as it is, and nobody is asked each time.\n\
-             - `change`, from `sudo recmcp allow change`: everything `prepare` allows, and `start_root`, `undo_settings`, `service`, `firewall` and `restart`: one command is enough for all.\n\
+             - `change`, from `sudo recmcp allow change`: everything `prepare` allows, and `start_root`, `undo_settings`, `service`, `firewall_change` and `restart`: one command is enough for all.\n\
              Both roots share /etc and /home: going back to the other root undoes no setting and brings back no file.",
         ),
         Ok(Roots::One) => (
             "It has one root, so `install` with `for` `everyone`, and `prepare_root` with `what` `update` for a new release, change the running system at once, after the person says yes. Call `system` first.",
             "- `look`, always: read everything, and change this account's own software (`for` `me`).\n\
-             - `change`, from `sudo recmcp allow change`: also software and releases for everyone, `service`, `firewall` and `restart`. There is no other root to go back to.",
+             - `change`, from `sudo recmcp allow change`: also software and releases for everyone, `service`, `firewall_change` and `restart`. There is no other root to go back to.",
         ),
         Err(_) => (
             "Whether it has one root or two could not be told, so these tools change only this account's own software for now; `system` says why. Call `system` first.",

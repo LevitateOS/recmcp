@@ -130,12 +130,18 @@ differs is in [docs/acornos.md](docs/acornos.md).
 | | Two roots | One root |
 | --- | --- | --- |
 | `sudo recmcp allow prepare` | reads what each root has of its own (`root_changes`) and fills the spare root: `prepare_root`, `recover` (finishes or undoes a system change that a power cut or a crash cut off), and `install`, `update` and `remove` with `for` `everyone`. Nothing there is active until the computer starts into it | there is no spare root, so this level is not given |
-| `sudo recmcp allow change` | also `start_root`, `undo_settings`, `service`, `firewall`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` | `install`, `update`, `remove`, `recover` and `prepare_root` with `what` `update` (`recupdate apply`), in the running system, and `service`, `firewall`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` |
+| `sudo recmcp allow change` | also `start_root`, `undo_settings`, `service`, `firewall_change`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` | `install`, `update`, `remove`, `recover` and `prepare_root` with `what` `update` (`recupdate apply`), in the running system, and `service`, `firewall_change`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` |
 
 With two roots, the settings in `/etc` are saved before the first lasting change
 of services or the firewall (again after an hour without one, or a restart).
 `sudo recab status` lists the save points, and `sudo recab settings restore NAME`
 brings one back.
+
+`firewall_state`, `firewall_check` and `firewall_change` run `recfirewall state`,
+`check` and `change` and pass on what it answers, the errors too. Reading needs no
+level; with `change`, root's helper also looks at what the account cannot: the
+rules in force, who was refused and the rules of other programs. A preview
+(`preview`) needs no level and asks nobody.
 
 `tell_person` sends the person a short message on their phone, for when they are
 not at the chat. It asks nobody, and it is off until the person sets it up:

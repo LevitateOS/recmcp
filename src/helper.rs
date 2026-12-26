@@ -105,9 +105,14 @@ const TABLE: &[Row] = &[
     ("recipe.cleanup", PREPARE, CHANGE, &["place", "what"]),
     ("recipe.cleanup-logs", PREPARE, CHANGE, &["place"]),
     ("services.do", CHANGE, CHANGE, &["action", "unit"]),
-    ("network.read", CHANGE, CHANGE, &[]),
-    ("network.port", CHANGE, CHANGE, &["open", "zone", "port"]),
-    ("network.service", CHANGE, CHANGE, &["open", "zone", "name"]),
+    ("firewall.read", CHANGE, CHANGE, &[]),
+    ("firewall.check", CHANGE, CHANGE, &["port", "from"]),
+    (
+        "firewall.change",
+        CHANGE,
+        CHANGE,
+        &["action", "port", "from", "why"],
+    ),
     ("recipes.put", CHANGE, CHANGE, &["name", "text"]),
     ("system.restart", CHANGE, CHANGE, &[]),
 ];
@@ -141,7 +146,8 @@ const TALKING: u32 = 10;
 const ANSWERING: u32 = 90;
 const WAITING: u32 = 100;
 /// The same two for the reads of both roots in full, which have
-/// [`ops::UPSTREAM_LIMIT`].
+/// [`ops::UPSTREAM_LIMIT`], and for a change of the firewall, which has as long
+/// and a save of the settings before it.
 const COMPARING: u32 = 330;
 const WAITING_FOR_COMPARING: u32 = 340;
 /// How long recab may take to save the settings before a change. With the
@@ -454,7 +460,7 @@ fn pass_on() -> Result<Vec<u8>, Failure> {
     let uid = who_asks(None)?;
     grant::can_work().map_err(|why| refused(format!("Nothing was changed: {why}.")))?;
     let mut request = hear()?;
-    at_most(if compares(&request) {
+    at_most(if takes_long(&request) {
         WAITING_FOR_COMPARING
     } else {
         WAITING
@@ -563,10 +569,11 @@ fn pass_on_apart(uid: u32, request: &[u8]) -> Result<Vec<u8>, Failure> {
 }
 
 /// Whether the request is one of the reads of both roots in full.
-fn compares(request: &[u8]) -> bool {
+fn takes_long(request: &[u8]) -> bool {
     matches!(
         serde_json::from_slice(request),
-        Ok(Request::Do(Do { op, .. })) if op == "recab.changes" || op == "recab.copy-plan"
+        // recfirewall has its own waits, longer than [`ANSWERING`].
+        Ok(Request::Do(Do { op, .. })) if op == "recab.changes" || op == "recab.copy-plan" || op == "firewall.change"
     )
 }
 
@@ -575,7 +582,7 @@ fn answer(account: Option<u32>) -> Result<Done, Failure> {
     at_most(ANSWERING);
     let uid = who_asks(account)?;
     let heard = hear()?;
-    if compares(&heard) {
+    if takes_long(&heard) {
         at_most(COMPARING);
     }
     let request = serde_json::from_slice(&heard).map_err(|_| {
@@ -802,7 +809,7 @@ fn carry_out(asked: Do, uid: u32) -> Result<Done, Failure> {
 /// so starting the other one does not undo it.
 fn changes_settings(op: &str, args: &Value) -> bool {
     match op {
-        "network.port" | "network.service" => true,
+        "firewall.change" => true,
         "services.do" => matches!(args["action"].as_str(), Some("enable" | "disable")),
         _ => false,
     }
@@ -1374,9 +1381,14 @@ fn reachable(grant: &Grant) -> Result<(), Failure> {
 /// Read with root's rights what this account may not read itself. Of the
 /// reads [`TABLE`] has `recab.status`, `recab.changes` and
 /// `recab.copy-plan` (they read both roots), `recboot.status` (the EFI system
-/// partition may be mounted for root alone), and `network.read`: firewalld tells an
-/// ordinary account its zones and not what they let in.
+/// partition may be mounted for root alone), and `firewall.read` and
+/// `firewall.check`: an ordinary account cannot see the rules in force.
 pub fn read(name: &'static str) -> Result<Value, Failure> {
+    read_with(name, Value::Null)
+}
+
+/// [`read`] with arguments.
+pub fn read_with(name: &'static str, args: Value) -> Result<Value, Failure> {
     let reads = SETS
         .iter()
         .flat_map(|set| set.iter())
@@ -1386,7 +1398,7 @@ pub fn read(name: &'static str) -> Result<Value, Failure> {
     }
     ask(&Request::Do(Do {
         op: name.to_string(),
-        args: Value::Null,
+        args,
         by: By::Agent,
         confirmed_by: None,
     }))

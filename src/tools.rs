@@ -30,6 +30,8 @@ use std::time::Duration;
 #[cfg(feature = "system")]
 mod change;
 #[cfg(feature = "system")]
+mod firewall;
+#[cfg(feature = "system")]
 mod rules;
 #[cfg(feature = "system")]
 mod spare;
@@ -698,9 +700,25 @@ const WRITTEN: &[Tool] = &[
     },
     #[cfg(feature = "system")]
     Tool {
-        name: "firewall",
+        name: "firewall_state",
+        title: "What may reach this computer",
+        description: "What can reach this computer over a network, and why: the firewall (recfirewall) in one answer. `open` has each opening with who it is for, what it is for and the program that listens (null: nothing uses it, so it may be closed). `listening_but_closed` has the programs that wait for connections which the firewall refuses, usually the answer to `I installed it and cannot reach it`. `refused_lately` has who was turned away in the last hour, and `other_rules` what Podman and other programs open past the firewall. `active` says whether the rules in force are those of its file (`matches`, `differs`, `missing`: everything is open, `unknown`: not looked at), and `next` what to do then. It changes nothing and asks nobody.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({}), &[]),
+        output: firewall_state_out,
+        run: firewall::firewall_state,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "firewall_change",
         title: "Open or close a port",
-        description: "Opens or closes one port, or one service the firewall knows by name, now and after a restart. `system` with `part` `network` says what is open. The person is asked first. It needs the level `change` (`sudo recmcp allow change`). With two roots the settings in /etc are saved before the first such change; `sudo recab settings restore NAME` brings them back (`sudo recab status` lists the names).",
+        description: "Opens a port in the firewall of this computer, or closes it, now and after a restart. `open` needs `from`, who may connect, and `why`, what it is for. `from` has no default: ask the person when you do not know who should reach it, and prefer the narrowest that works. `preview` true says what would change, with its warnings, and changes nothing and asks nobody. `close` takes `port` alone and closes that whole opening for everyone it is open to. Without `preview` the person is asked first, and it needs the level `change` (`sudo recmcp allow change`). With two roots the settings in /etc are saved before the first such change; `sudo recab settings restore NAME` brings them back (`sudo recab status` lists the names). `firewall_state` says what is open.",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -711,16 +729,47 @@ const WRITTEN: &[Tool] = &[
         input: || {
             obj(
                 json!({
-                    "action": {"type": "string", "enum": ["open", "close"]},
-                    "port": text_schema("The port and its protocol, as `8443/tcp`. This or `service`."),
-                    "service": text_schema("A service of the firewall, as `https`. This or `port`."),
-                    "zone": text_schema("The zone of the firewall. Without it: the one this computer's network is in.")
+                    "action": {"type": "string", "enum": ["open", "close"], "description": "`open` lets connections in, `close` stops letting them in."},
+                    "port": text_schema("The port and its protocol, as `8096/tcp` or `53/udp`, or a range, `6000-6010/tcp`."),
+                    "from": {
+                        "anyOf": [
+                            {"type": "string"},
+                            {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 64}
+                        ],
+                        "description": "Who may connect; needed for `open`, and there is no default. `private`: devices with private addresses, which is the network the computer is in, at home and also in a café. `anywhere`: every network the computer is in, also the internet if it reaches the computer. `multicast`: udp only, discovery on the network such as mDNS. Or addresses, one or a list: [\"192.168.1.20\", \"10.8.0.0/24\", \"fd00::/64\"]. A name of a network is not taken."
+                    },
+                    "why": text_schema("Needed for `open`: one line that says what it is for, as `Jellyfin for the television`, so that whoever looks later knows whether it may be closed."),
+                    "preview": {"type": "boolean", "description": "true: only say what would change."}
                 }),
-                &["action"],
+                &["action", "port"],
             )
         },
-        output: changed,
-        run: change::firewall,
+        output: firewall_change_out,
+        run: firewall::firewall_change,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "firewall_check",
+        title: "Why a device cannot connect",
+        description: "Answers one question, `can a device connect to this port, and if not, what stops it?`, and stops at the first thing that does: nothing listens (`cause` `not_listening`), the program listens for this computer only so no firewall change will help (`this_computer_only`), no opening covers the port or this address (`no_opening`, with the `firewall_change` call that would in `next`), another program's rules (`other_rules`), or nothing on this computer (`nothing_here`: look at the network between). With `from` it also says whether that device was really refused in the last hour. It reads the rules and sends no packets, changes nothing and asks nobody.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+        input: || {
+            obj(
+                json!({
+                    "port": text_schema("One port and its protocol, as `8096/tcp` or `53/udp`; no range."),
+                    "from": text_schema("The address of the device that cannot connect, as `192.168.1.20`, if it is known. Not a word such as `private`, and no list.")
+                }),
+                &["port"],
+            )
+        },
+        output: firewall_check_out,
+        run: firewall::firewall_check,
     },
     #[cfg(feature = "system")]
     Tool {
@@ -1043,6 +1092,54 @@ fn obj(properties: Value, required: &[&str]) -> Value {
 
 fn out(properties: Value, required: &[&str]) -> Value {
     json!({"type": "object", "properties": properties, "required": required})
+}
+
+/// What recfirewall's answers share: what to do next, and, where the call
+/// failed, the error in place of the rest.
+#[cfg(feature = "system")]
+fn firewall_out(mut properties: Value, required: &[&str]) -> Value {
+    properties["next"] = json!({"type": "array", "items": {"type": "object"}});
+    properties["error"] = json!({"type": "object", "properties": {
+        "kind": {"type": "string"}, "message": {"type": "string"}, "argument": {"type": "string"},
+        "line": {"type": ["integer", "null"]}, "next": {"type": "array"}
+    }});
+    out(properties, required)
+}
+
+#[cfg(feature = "system")]
+fn firewall_state_out() -> Value {
+    firewall_out(
+        json!({
+            "active": {"type": "string"}, "reason": {"type": "string"}, "locked": {"type": ["boolean", "null"]},
+            "open": {"type": "array"}, "listening_but_closed": {"type": "array"},
+            "other_rules": {"type": ["array", "null"]}, "refused_lately": {"type": ["array", "null"]},
+            "file_mistake": {"type": "object"}, "left_from_firewalld": {"type": "array"}
+        }),
+        &["active", "open"],
+    )
+}
+
+#[cfg(feature = "system")]
+fn firewall_change_out() -> Value {
+    firewall_out(
+        json!({
+            "changed": {"type": "boolean"}, "preview": {"type": "boolean"}, "listening": {"type": ["string", "null"]},
+            "before": {"type": "array"}, "after": {"type": "array"}, "confirmed_by": {"type": "string"}
+        }),
+        &["changed", "preview", "before", "after"],
+    )
+}
+
+#[cfg(feature = "system")]
+fn firewall_check_out() -> Value {
+    firewall_out(
+        json!({
+            "cause": {"type": "string"}, "port": {"type": "string"}, "from": {"type": ["string", "null"]},
+            "listening": {"type": ["string", "null"]}, "open": {"type": "array"},
+            "refused_lately": {"type": ["array", "null"]}, "active": {"type": "string"}
+        }),
+        &["cause", "port"],
+    )
 }
 
 /// The answer of the tools in `tools/change.rs`.

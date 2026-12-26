@@ -91,9 +91,8 @@ refusal names the command (`src/limits.rs`):
   Templates, because the part after `@` goes into a command of
   root's. The parts of systemd, D-Bus, polkit, accounts, the audit and system
   logs, and everything of ours (`rec*`): they hold recmcp to its grant and write
-  down what it did. Other programs that load firewall rules, and stopping or
-  disabling `firewalld`, which would open every port at once. Root shells. The
-  same goes for a service that would stop one of these.
+  down what it did; recfirewall is one of these. Other programs that load
+  firewall rules. Root shells. The same goes for a service that would stop one of these.
 - **Services that run what a person can write.** The agent writes as that person,
   so it would decide what root does, or what the service's own account does. This
   is asked of the service, and of each one that starts, stops or is enabled along
@@ -123,8 +122,9 @@ refusal names the command (`src/limits.rs`):
   in a terminal: the helper takes the locks of recab and Recipe and holds them
   until the restart. It is refused in the first two minutes after a start too, so
   that no program can keep the computer restarting.
-- **The firewall** opens and closes one port, or one service firewalld knows, in
-  one zone. It makes no zones, rules or forwards.
+- **The firewall** opens and closes what `recfirewall change` does: a port or a
+  range, for private addresses, everyone or listed addresses. It makes no other
+  rules and no forwards.
 
 ### What this does not protect
 
@@ -158,7 +158,8 @@ level `prepare` and asks nobody, and takes no `name`.
 | `start_root` | Starts the spare root at the next boot, once; takes that back; or keeps the running root as the default | change |
 | `undo_settings` | Sets one file in `/etc` back to what the system ships; applies at the next boot | change |
 | `service` | Starts, stops, restarts, enables or disables a service | change |
-| `firewall` | Opens or closes a port or a service | change |
+| `firewall_state`, `firewall_check` | What can reach this computer and why; why a device cannot connect | look |
+| `firewall_change` | Opens or closes a port (`recfirewall change`) | change |
 | `put_recipe` | Puts a recipe the agent wrote into the system's own recipe folder (`local:NAME` for everyone), after Recipe validated it | change |
 | `restart` | Restarts the computer | change |
 | `tell_person` | Sends the person a message on their phone, once they set that up | look |

@@ -1,5 +1,5 @@
 //! The tools of the level `change`: the root that starts next, one setting
-//! back to what the system ships, a service, the firewall, a restart. Behind the
+//! back to what the system ships, a service, a restart. Behind the
 //! feature `system`.
 //!
 //! Each of them asks the person, with what can be known about this one change,
@@ -8,7 +8,7 @@
 //! is missing; that there is nothing to do; and only then the question.
 
 use super::spare::Spare;
-use super::system::{changes_in, listed, network, root_read, status};
+use super::system::{changes_in, listed, root_read, status};
 use super::{
     account_name, args, bad, confirmed_name, confirmed_words, failed, go, op_named, plain_word,
     question, read, refused, reply, text_of, texts_of, word, Caller, Doc, Out, Plan, Stop,
@@ -16,13 +16,12 @@ use super::{
 use crate::ask::{in_terminal, ConfirmedBy, Question};
 use crate::grant::{self, Roots};
 use crate::ops;
-use crate::wire::Failure;
 use crate::{helper, limits, mcp, run};
 use serde_json::{json, Value};
 
 /// One change that may be asked about: its operation and checked arguments. An
 /// error names what is missing, as the grant.
-fn may(caller: &Caller, name: &str, change: Value) -> Result<Plan, Stop> {
+pub(super) fn may(caller: &Caller, name: &str, change: Value) -> Result<Plan, Stop> {
     let op = op_named(caller, name)?;
     let checked = ops::check(op, &change, caller.side.by())?;
     helper::may(op, &checked.args())?;
@@ -39,7 +38,7 @@ fn may(caller: &Caller, name: &str, change: Value) -> Result<Plan, Stop> {
 
 /// Ask and do it. `told` is the question without its last line, the command.
 /// The answer is the helper's, and who said yes.
-fn ask_and_do(
+pub(super) fn ask_and_do(
     caller: &Caller,
     tool: &'static str,
     mut plan: Plan,
@@ -410,151 +409,6 @@ pub(super) fn service(arguments: &Value, caller: &Caller) -> Out {
     done(&lines, confirmed, &action)
 }
 
-// -------------------------------------------------------------------- firewall
-
-/// Whether `22/tcp`, or a range as `1000-2000/tcp`, has this port in it.
-fn holds(entry: &str, port: u16, protocol: &str) -> bool {
-    let Some((numbers, said)) = entry.split_once('/') else {
-        return false;
-    };
-    let (from, to) = numbers.split_once('-').unwrap_or((numbers, numbers));
-    said == protocol
-        && from.parse::<u16>().is_ok_and(|from| from <= port)
-        && to.parse::<u16>().is_ok_and(|to| port <= to)
-}
-
-pub(super) fn firewall(arguments: &Value, caller: &Caller) -> Out {
-    let a = args(
-        arguments,
-        "firewall",
-        &["action", "port", "service", "zone"],
-    )?;
-    let open = match a.need("action")? {
-        "open" => true,
-        "close" => false,
-        _ => return Err(bad("`action` is `open` or `close`.")),
-    };
-    let (kind, name) = match (a.text("port")?, a.text("service")?) {
-        (Some(port), None) => ("port", port.to_string()),
-        (None, Some(service)) => ("service", service.to_string()),
-        _ => return Err(bad("Name a `port`, as `8443/tcp`, or a `service` of the firewall, as `https`: one of the two.")),
-    };
-    let named = a.text("zone")?.map(str::to_string);
-    let (op, key) = if kind == "port" {
-        ("network.port", "port")
-    } else {
-        ("network.service", "name")
-    };
-    let change = |zone: &str| json!({"open": open, "zone": zone, key: name});
-    // What is wrong with the names comes before what is missing, and both
-    // before the firewall is asked anything.
-    may(caller, op, change(named.as_deref().unwrap_or("public")))?;
-
-    let firewall = network(caller, &grant::standing())?["firewall"].clone();
-    let Some(zone) = named.or_else(|| firewall["zone"].as_str().map(str::to_string)) else {
-        return Err(refused(format!(
-            "Nothing was changed: the firewall did not say which zone the network is in: {} Name the `zone` to go on without that.",
-            super::sentence(&text_of(&firewall, "why"), 300)
-        )));
-    };
-    let plan = may(caller, op, change(&zone))?;
-    // What this zone lets in now; None where this account may not see it.
-    let now: Option<Vec<Value>> = firewall["zones"].as_array().and_then(|zones| {
-        let zone = zones
-            .iter()
-            .find(|each| each["zone"].as_str() == Some(&zone))?;
-        zone["open"].as_array().cloned()
-    });
-    let this = |entry: &&Value| {
-        entry["kind"].as_str() == Some(kind) && entry["name"].as_str() == Some(name.as_str())
-    };
-    let entry = now.as_ref().and_then(|now| now.iter().find(this));
-    let port = name
-        .split_once('/')
-        .and_then(|(port, protocol)| Some((port.parse::<u16>().ok()?, protocol)));
-    if !open && now.is_some() && entry.is_none() {
-        let through = now.iter().flatten().find(|entry| {
-            port.is_some_and(|(port, protocol)| {
-                texts_of(entry, "ports")
-                    .iter()
-                    .any(|each| holds(each, port, protocol))
-            })
-        });
-        return match through {
-            Some(entry) => Err(refused(format!(
-                "Nothing was changed: zone {zone} lets {name} in through {} `{}`, so closing the port alone would close nothing. Close that instead.",
-                if entry["kind"].as_str() == Some("service") { "the service" } else { "the ports" },
-                word(&text_of(entry, "name"), 60)
-            ))),
-            None => nothing(format!("Zone {zone} does not let the {kind} `{name}` in.")),
-        };
-    }
-
-    let mut told = format!(
-        "{} {kind} of the firewall of {}:\n{name}, in zone {zone}\n",
-        if open { "Open a" } else { "Close a" },
-        mcp::system()
-    );
-    let ports = entry
-        .map(|entry| texts_of(entry, "ports"))
-        .unwrap_or_default();
-    if !open && kind == "service" && !ports.is_empty() {
-        told.push_str(&format!(
-            "It is open now, with {}.\n",
-            ports
-                .iter()
-                .map(|port| plain_word(port, 30))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    if now.is_none() {
-        told.push_str("What this zone lets in now could not be read.\n");
-    }
-    told.push_str(if open {
-        "Whoever reaches this computer over a network in that zone can then reach what listens there. It holds at once and after a restart."
-    } else {
-        "Nobody can reach it over a network in that zone any more. It holds at once and after a restart."
-    });
-    let touches = |wanted: u16| match port {
-        Some((port, protocol)) => protocol == "tcp" && port == wanted,
-        None => ports.iter().any(|each| holds(each, wanted, "tcp")),
-    };
-    let mine = crate::connection();
-    let ssh = touches(22) || name == "ssh" || mine.is_some_and(touches);
-    if ssh && open {
-        told.push_str("\nThis is the way in over SSH.");
-    } else if ssh {
-        told.push_str(
-            "\nThis is the way in over SSH: nobody can sign in over the network after it.",
-        );
-        if mine.is_some() {
-            told.push_str(" The agent that asks this is itself connected that way, and can lose its connection.");
-        }
-    }
-    let (_, confirmed) = ask_and_do(
-        caller,
-        "firewall",
-        plan,
-        told,
-        if open { "Open it" } else { "Close it" },
-        if open {
-            "Do not open it"
-        } else {
-            "Do not close it"
-        },
-    )
-    .map_err(half_done)?;
-    done(
-        &[format!(
-            "The {kind} `{name}` is {} in zone {zone}, now and after a restart.",
-            if open { "open" } else { "closed" }
-        )],
-        confirmed,
-        if open { "open" } else { "close" },
-    )
-}
-
 // ------------------------------------------------------------------ put_recipe
 
 /// Where Recipe has the system's own recipes, `local` for everyone.
@@ -672,20 +526,6 @@ pub(super) fn put_recipe(arguments: &Value, caller: &Caller) -> Out {
         confirmed,
         "put",
     )
-}
-
-/// The change is made twice, for now and for the next starts. Where only the
-/// second went wrong, the first holds.
-fn half_done(stop: Stop) -> Stop {
-    match stop {
-        Stop::Failed(Failure { kind, text, command: Some(command), code }) if command.contains("--permanent") => Stop::Failed(Failure {
-            kind,
-            text: format!("{text}\nThe change holds now, and not after a restart of the firewall or the computer: only writing it down went wrong."),
-            command: Some(command),
-            code,
-        }),
-        other => other,
-    }
 }
 
 // --------------------------------------------------------------------- restart

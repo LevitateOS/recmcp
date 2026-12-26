@@ -111,10 +111,6 @@ const KEPT: &[(&str, &str)] = &[
     ("user*", "it holds the sessions of the people signed in"),
 ];
 
-/// The firewall may be started. Stopping it opens every port at once, where
-/// `network.port` opens one that the person sees.
-const FIREWALL: &str = "firewalld.service";
-
 fn kept(unit: &str) -> Option<&'static str> {
     KEPT.iter()
         .find(
@@ -317,14 +313,6 @@ pub(crate) fn service(action: &str, unit: &str, caller: u32) -> Result<Service, 
             "`{id}` is one that a program started for itself, as recmcp's own helper is"
         )));
     }
-    let ends = matches!(action, "stop" | "disable");
-    if ends && id == FIREWALL {
-        return Err(no(
-            "without the firewall every port is open at once. `firewall` opens one of them"
-                .to_string(),
-        ));
-    }
-
     not_the_callers(found, caller).map_err(no)?;
     if matches!(action, "start" | "restart" | "enable") {
         others(std::slice::from_ref(&id), COME_ALONG, action, caller).map_err(no)?;
@@ -344,8 +332,7 @@ pub(crate) fn service(action: &str, unit: &str, caller: u32) -> Result<Service, 
 }
 
 /// That nothing a grant does not reach stops with these: what needs them goes
-/// with them, and what cannot run beside them goes when they start, as
-/// firewalld does for nftables. And that no service which starts or stops along
+/// with them, and what cannot run beside them goes when they start. And that no service which starts or stops along
 /// runs what the caller wrote: its commands run with it, also those for its end.
 fn others(ids: &[String], along: &[&str], action: &str, caller: u32) -> Result<(), String> {
     const MOST: usize = 400;
@@ -356,12 +343,6 @@ fn others(ids: &[String], along: &[&str], action: &str, caller: u32) -> Result<(
             unit.one("ActiveState"),
             "active" | "activating" | "reloading"
         )
-    };
-    let kept = |unit: &str| {
-        if unit == FIREWALL {
-            return Some("without it every port is open at once");
-        }
-        kept(unit)
     };
     let mut seen: BTreeSet<String> = ids.iter().cloned().collect();
     let mut against = BTreeSet::new();
@@ -454,9 +435,6 @@ fn also(unit: &Unit, action: &str, caller: u32) -> Result<(), String> {
             for each in named.split_whitespace() {
                 if let Some(why) = kept(each) {
                     return Err(format!("`{each}` goes with it, and {why}"));
-                }
-                if each == FIREWALL {
-                    return Err(format!("`{each}` goes with it"));
                 }
                 if each.contains(['@', '%']) {
                     return Err(format!("`{each}` goes with it, an instance of a template"));
@@ -710,7 +688,6 @@ const KEPT_BY_OPENRC: &[(&str, &str)] = &[
 ];
 /// The runlevels that make the system ready and that end it.
 const KEPT_RUNLEVELS: [&str; 3] = ["sysinit", "boot", "shutdown"];
-const FIREWALL_ON_OPENRC: &str = "firewalld";
 
 /// Why a grant does not reach a service of this name.
 fn kept_on_openrc(name: &str, ties: Option<&Ties>) -> Option<String> {
@@ -740,8 +717,7 @@ fn kept_on_openrc(name: &str, ties: Option<&Ties>) -> Option<String> {
     }
     // Every program that loads rules of its own says so in this way.
     let stands_in = ties.is_some_and(|ties| ties.provides(name).contains("firewall"));
-    (stands_in && name != FIREWALL_ON_OPENRC)
-        .then(|| "it throws away the rules of the firewall".to_string())
+    stands_in.then(|| "it throws away the rules of the firewall".to_string())
 }
 
 /// [`service`] where OpenRC runs the system.
@@ -769,12 +745,6 @@ fn service_on_openrc(action: &str, unit: &str) -> Result<Service, Failure> {
         return Err(no(format!(
             "a grant does not reach `{name}`, because {why}"
         )));
-    }
-    if matches!(action, "stop" | "disable") && name == FIREWALL_ON_OPENRC {
-        return Err(no(
-            "without the firewall every port is open at once. `firewall` opens one of them"
-                .to_string(),
-        ));
     }
     let recorded = recorded().map_err(no)?;
     ours(name, &script, &recorded).map_err(no)?;
@@ -825,12 +795,7 @@ fn along_on_openrc(
     if matches!(action, "stop" | "restart") {
         let ends = ties.go_along(&asked);
         for other in &ends {
-            let kept = if other == FIREWALL_ON_OPENRC {
-                Some("without it every port is open at once".to_string())
-            } else {
-                kept_on_openrc(other, Some(ties))
-            };
-            if let Some(why) = kept {
+            if let Some(why) = kept_on_openrc(other, Some(ties)) {
                 return Err(format!("`{other}` would stop with `{name}`, and {why}"));
             }
             look(other, "stops")?;

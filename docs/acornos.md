@@ -61,8 +61,8 @@ refused until it has ended.
   `rc-update add|del NAME default`. `sshd` and `sshd.service` both work as a name.
 - **Kept for the person:** everything in the runlevels `sysinit`, `boot` and
   `shutdown`, and `syslog`, `klogd`, `dbus`, `elogind`, `polkit`, `auditd`,
-  `crond`, `local`, `udev*`, `user*` and `rec*`. The firewall may be started and
-  not stopped. Services that start or stop along with one are checked too.
+  `crond`, `local`, `udev*`, `user*` and `rec*`. `rec*` holds recfirewall too.
+  Services that start or stop along with one are checked too.
 - **Stricter than on systemd:** an OpenRC service is a shell script, and nobody
   can tell for certain what a script will run. So the helper takes only services
   that came with AcornOS, unchanged, or with software installed for everyone. It

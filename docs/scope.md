@@ -30,10 +30,12 @@ LevitateOS's `docs/ai-accounts.md`; recmcp gives the knowledge.
 ## Today's tools held against the test
 
 - `restart` stays: it knows about the two roots and about who is signed in.
-- `service` and `firewall` mostly wrap ordinary commands. They can go once `sudo`
-  works inside the mark, and not before: until then they are the only way an
-  agent has. What they add today, the settings save point before the first
-  lasting change, then needs another place.
+- `service` mostly wraps an ordinary command. It can go once `sudo` works inside
+  the mark, and not before: until then it is the only way an agent has. What it
+  adds today, the settings save point before the first lasting change, then needs
+  another place.
+- `firewall_state`, `firewall_change` and `firewall_check` stay: the firewall
+  here is recfirewall, a way of this computer's own, which it has to tell.
 
 ## A message to the person
 

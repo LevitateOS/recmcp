@@ -1,7 +1,8 @@
 # What recmcp does not do yet on a full system
 
 Written 2026-12-20, from the commands of the rec* programs that administer an
-installed system (Recipe, recab, recupdate, recboot), held against the tools of
+installed system (Recipe, recab, recupdate, recboot, and
+since 2026-12-26 recfirewall), held against the tools of
 the full-system build and the rows of the helper's `TABLE` (`src/helper.rs`).
 There is no open gap: every command of these programs is either a tool or left
 out on purpose below, and what is left out still needs `sudo` (on AcornOS
@@ -19,6 +20,9 @@ the comment above `TABLE` say why they stay with the person.
   accounts and sudo rules.
 - `recab settings save`: no tool; the helper takes one by itself before the
   first lasting change of services or the firewall.
+- `recfirewall load`, after an edit of `/etc/recfirewall.toml` by hand
+  (`firewall_change` writes and loads by itself), and `recfirewall hold`, which
+  only the init system starts.
 - `recab boot-other --unchecked`, which starts a root that recab found broken.
   (`--older`, which starts a sound root that lacks changes, is `start_root` with
   `older`.)

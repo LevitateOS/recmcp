@@ -215,6 +215,9 @@ impl Allowed {
 pub enum Stop {
     /// It failed, or was refused: `isError`.
     Failed(Failure),
+    /// It failed, and the program that answered says more than a `Failure`
+    /// holds: `isError`, with this answer.
+    Answered(Box<crate::tools::Reply>),
     /// The person said no. That is an ordinary answer, in these words.
     No(String),
     /// A no that nobody can have given: too fast. It says so, and is no yes.
@@ -406,14 +409,6 @@ pub(crate) fn quoted(word: &str) -> String {
 pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
     let set = |name: &str| args.get(name).and_then(Value::as_bool) == Some(true);
     let text = |name: &str| args.get(name).and_then(Value::as_str).unwrap_or_default();
-    let firewall = |what: &str, name: &str| {
-        let change = format!(
-            "firewall-cmd --zone={} --{}-{what}={name}",
-            text("zone"),
-            if set("open") { "add" } else { "remove" }
-        );
-        format!("{change} && {} --permanent", as_admin(&change))
-    };
     let takes = || {
         let mut words = String::new();
         for (key, root) in [("take_a", "A"), ("take_b", "B")] {
@@ -480,8 +475,27 @@ pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
                 .join(" ")
         ),
         "services.do" => service_command(text("action"), text("unit")),
-        "network.port" => firewall("port", text("port")),
-        "network.service" => firewall("service", text("name")),
+        "firewall.change" => {
+            let mut command = format!(
+                "recfirewall change {} {}",
+                text("action"),
+                quoted(text("port"))
+            );
+            let from: Vec<&str> = args
+                .get("from")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if !from.is_empty() {
+                command.push_str(&format!(" --from={}", quoted(&from.join(","))));
+            }
+            if !text("why").is_empty() {
+                command.push_str(&format!(" --why={}", quoted(text("why"))));
+            }
+            command
+        }
         "system.restart" => "reboot".to_string(),
         "recipes.put" => format!(
             "install -m 644 {name}.rhai /var/lib/recipe/recipes/{name}.rhai",
