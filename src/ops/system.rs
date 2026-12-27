@@ -12,6 +12,7 @@ use crate::wire::{By, EventSink, Failure, RunTask};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -83,6 +84,16 @@ pub static OPS: &[Op] = &[
     Op {
         name: "services.list",
         arguments: &[Argument::new("port_used", PORT_NUMBER).optional()],
+        who: Who::Person,
+        answer: Answer::Json,
+        changes: false,
+        build,
+    },
+    // For the tool `system`: the same services and states, without what makes
+    // systemd read every unit file it has.
+    Op {
+        name: "services.states",
+        arguments: &[Argument::new("enabled", Kind::Flag).optional()],
         who: Who::Person,
         answer: Answer::Json,
         changes: false,
@@ -386,6 +397,10 @@ enum Own {
     },
     Who,
     Services,
+    /// `enabled`: ask whether the services in use start with the computer.
+    ServiceStates {
+        enabled: bool,
+    },
     Logs(LogQuery),
     Disks,
     Network,
@@ -461,6 +476,9 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
         "system.who" => own(Own::Who),
         "system.restart" => read(&programs.reboot, Vec::new(), Single::Nothing),
         "services.list" => own(Own::Services),
+        "services.states" => own(Own::ServiceStates {
+            enabled: call.flag("enabled"),
+        }),
         "services.do" => {
             let action = call.text("action").unwrap_or_default();
             let unit = call.text("unit").unwrap_or_default();
@@ -814,6 +832,7 @@ fn compose(own: &Own, read: &Ctx, port_used: Option<u16>) -> Result<Value, Failu
         Own::About { ab } => about(read, *ab),
         Own::Who => who(read),
         Own::Services => services(read, port_used),
+        Own::ServiceStates { enabled } => service_states(read, *enabled),
         Own::Logs(query) => logs(read, query),
         Own::Disks => disks(read),
         Own::Network => network(read),
@@ -1188,36 +1207,34 @@ fn services_on_openrc(read: &Ctx, port_used: Option<u16>) -> Result<Value, Failu
     })
 }
 
-fn services(read: &Ctx, port_used: Option<u16>) -> Result<Value, Failure> {
-    if host::init() == Init::Openrc {
-        return services_on_openrc(read, port_used);
-    }
-    let systemctl = tool("systemctl");
-    let units = match read.run(&[
-        systemctl.as_str(),
+/// The services systemd has loaded, as `systemctl list-units` gives them.
+fn loaded_units(read: &Ctx, systemctl: &str) -> Result<Vec<Value>, Failure> {
+    let units = read.run(&[
+        systemctl,
         "list-units",
         "--type=service",
         "--all",
         "--output=json",
         "--no-pager",
-    ]) {
-        Ok(out) => out,
-        Err(problem) => {
-            return value(ServicesList::Missing {
-                available: false,
-                why: plain(&problem, "systemctl"),
-            })
-        }
-    };
-    let listed: Vec<Value> = serde_json::from_str(units.stdout.trim()).unwrap_or_default();
+    ])?;
+    Ok(serde_json::from_str(units.stdout.trim()).unwrap_or_default())
+}
+
+/// What `systemctl list-unit-files` says of the unit files with these names,
+/// or of every one without names. systemd looks through all links for each
+/// file it is asked about, which takes a millisecond or more.
+fn file_states(read: &Ctx, systemctl: &str, names: &[&str]) -> BTreeMap<String, String> {
+    let mut argv = vec![
+        systemctl,
+        "list-unit-files",
+        "--type=service",
+        "--output=json",
+        "--no-pager",
+        "--",
+    ];
+    argv.extend(names);
     let unit_files = read
-        .run(&[
-            systemctl.as_str(),
-            "list-unit-files",
-            "--type=service",
-            "--output=json",
-            "--no-pager",
-        ])
+        .run(&argv)
         .ok()
         .and_then(|out| serde_json::from_str::<Value>(out.stdout.trim()).ok())
         .and_then(|value| value.as_array().cloned())
@@ -1237,6 +1254,24 @@ fn services(read: &Ctx, port_used: Option<u16>) -> Result<Value, Failure> {
             .unwrap_or("unknown");
         files.insert(unit.to_string(), state.to_string());
     }
+    files
+}
+
+fn services(read: &Ctx, port_used: Option<u16>) -> Result<Value, Failure> {
+    if host::init() == Init::Openrc {
+        return services_on_openrc(read, port_used);
+    }
+    let systemctl = tool("systemctl");
+    let listed = match loaded_units(read, &systemctl) {
+        Ok(listed) => listed,
+        Err(problem) => {
+            return value(ServicesList::Missing {
+                available: false,
+                why: plain(&problem, "systemctl"),
+            })
+        }
+    };
+    let files = file_states(read, &systemctl, &[]);
     let enabled_of = |unit: &str| -> String {
         files
             .get(unit)
@@ -1311,6 +1346,234 @@ fn services(read: &Ctx, port_used: Option<u16>) -> Result<Value, Failure> {
         available: true,
         services: services.into_values().collect(),
     })
+}
+
+/// What [`service_states`] says of a service whose `enabled` was not asked.
+const NOT_ASKED: &str = "not-asked";
+/// From how many names on systemd is asked about every unit file at once: a
+/// command line has a limit.
+const MANY_NAMES: usize = 2000;
+
+/// The same services as [`services`], with the same states and restarts, in a
+/// fraction of the time: the names of the unit files come from the folders, and
+/// a service that was never loaded has no description. With `enabled`, systemd
+/// is asked about the services that are in use and those that can be `enabled`;
+/// every other one says [`NOT_ASKED`] and is not `enabled`. Where the folders do
+/// not tell it for certain, this is [`services`].
+fn service_states(read: &Ctx, enabled: bool) -> Result<Value, Failure> {
+    if host::init() == Init::Openrc {
+        return services_on_openrc(read, None);
+    }
+    let systemctl = tool("systemctl");
+    let listed = match loaded_units(read, &systemctl) {
+        Ok(listed) => listed,
+        Err(problem) => {
+            return value(ServicesList::Missing {
+                available: false,
+                why: plain(&problem, "systemctl"),
+            })
+        }
+    };
+    let Some(files) = UnitFiles::read(read, &systemctl) else {
+        return services(read, None);
+    };
+    let mut services: BTreeMap<String, Service> = BTreeMap::new();
+    for entry in &listed {
+        let text = |name: &str| {
+            entry
+                .get(name)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let unit = text("unit");
+        if unit.is_empty() || is_template(&unit) {
+            continue;
+        }
+        let file = files.of(&unit);
+        match text("load").as_str() {
+            "not-found" if !files.names.contains(&unit) => continue,
+            // systemd has a file that is not here: it was removed since, or
+            // this program sees other folders than systemd does.
+            "loaded" if file.is_none() => return self::services(read, None),
+            _ => {}
+        }
+        services.insert(
+            unit.clone(),
+            Service {
+                description: text("description"),
+                active: text("active"),
+                sub: text("sub"),
+                enabled: NOT_ASKED.to_string(),
+                carries_page: carries_by_name(&unit),
+                restarts: None,
+                unit,
+            },
+        );
+    }
+    for unit in files.names.iter().filter(|unit| !is_template(unit)) {
+        services.entry(unit.clone()).or_insert_with(|| Service {
+            description: String::new(),
+            active: "inactive".to_string(),
+            sub: "dead".to_string(),
+            enabled: NOT_ASKED.to_string(),
+            carries_page: carries_by_name(unit),
+            restarts: None,
+            unit: unit.clone(),
+        });
+    }
+    if enabled {
+        let asked: BTreeMap<String, Option<String>> = services
+            .values()
+            .filter(|service| match service.active.as_str() {
+                "inactive" => files
+                    .of(&service.unit)
+                    .is_some_and(|file| files.linked.contains(file)),
+                _ => service.sub != "exited",
+            })
+            .map(|service| {
+                (
+                    service.unit.clone(),
+                    files.of(&service.unit).map(str::to_string),
+                )
+            })
+            .collect();
+        let names: BTreeSet<&str> = asked.values().flatten().map(String::as_str).collect();
+        let names: Vec<&str> = names.into_iter().collect();
+        let states = match names.len() {
+            0 => BTreeMap::new(),
+            1..MANY_NAMES => file_states(read, &systemctl, &names),
+            _ => file_states(read, &systemctl, &[]),
+        };
+        for (unit, file) in &asked {
+            if let Some(service) = services.get_mut(unit) {
+                let state = file.as_ref().and_then(|file| states.get(file));
+                service.enabled = state.cloned().unwrap_or_else(|| "unknown".to_string());
+            }
+        }
+    }
+    for (unit, restarts) in restarts_of(read, &systemctl) {
+        if let Some(service) = services.get_mut(&unit) {
+            service.restarts = Some(restarts);
+        }
+    }
+    value(ServicesList::Available {
+        available: true,
+        services: services.into_values().collect(),
+    })
+}
+
+/// The folder where `systemctl enable` makes its links: only a unit that a link
+/// in it names can be `enabled`.
+const ENABLED_LINKS: &str = "/etc/systemd/system";
+
+/// The service files in systemd's folders, by name.
+struct UnitFiles {
+    /// Every name `systemctl list-unit-files` has.
+    names: BTreeSet<String>,
+    /// Those that may be `enabled`, and more: what a link in [`ENABLED_LINKS`]
+    /// names, and every file that is itself a link.
+    linked: BTreeSet<String>,
+}
+
+impl UnitFiles {
+    /// None where a folder cannot be read, or systemd does not say which it has.
+    fn read(read: &Ctx, systemctl: &str) -> Option<UnitFiles> {
+        let out = read
+            .run(&[systemctl, "show", "--property=UnitPath", "--no-pager"])
+            .ok()?;
+        let folders: Vec<&str> = out
+            .stdout
+            .trim()
+            .strip_prefix("UnitPath=")?
+            .split(' ')
+            .collect();
+        // A folder with an odd name is quoted.
+        if folders
+            .iter()
+            .any(|folder| !folder.starts_with('/') || folder.contains('\\'))
+        {
+            return None;
+        }
+        let mut found = UnitFiles {
+            names: BTreeSet::new(),
+            linked: BTreeSet::new(),
+        };
+        for folder in folders {
+            for (name, kind) in names_in(Path::new(folder))? {
+                if is_service_file(&name) && (kind.is_file() || kind.is_symlink()) {
+                    if kind.is_symlink() {
+                        found.linked.insert(name.clone());
+                    }
+                    found.names.insert(name);
+                }
+            }
+        }
+        for (name, kind) in names_in(Path::new(ENABLED_LINKS))? {
+            let path = Path::new(ENABLED_LINKS).join(&name);
+            if kind.is_symlink() {
+                let behind = std::fs::read_link(&path).ok()?;
+                found.linked.extend(
+                    behind
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned()),
+                );
+            } else if kind.is_dir()
+                && [".wants", ".requires", ".upholds"]
+                    .iter()
+                    .any(|end| name.ends_with(end))
+            {
+                for (name, _) in names_in(&path)? {
+                    found.linked.extend(template_of(&name));
+                    found.linked.insert(name);
+                }
+            }
+        }
+        Some(found)
+    }
+
+    /// The file that tells whether a service is enabled: its own, or that of
+    /// its template.
+    fn of(&self, unit: &str) -> Option<&str> {
+        self.names
+            .get(unit)
+            .or_else(|| self.names.get(&template_of(unit)?))
+            .map(String::as_str)
+    }
+}
+
+/// What a folder holds, and nothing where there is no such folder. None where
+/// it cannot be read.
+fn names_in(folder: &Path) -> Option<Vec<(String, std::fs::FileType)>> {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Some(Vec::new())
+        }
+        Err(_) => return None,
+    };
+    entries
+        .map(|entry| {
+            let entry = entry.ok()?;
+            Some((
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.file_type().ok()?,
+            ))
+        })
+        .collect()
+}
+
+/// Whether systemd takes a file of this name for a service: it passes over
+/// every other.
+fn is_service_file(name: &str) -> bool {
+    name.len() < 256
+        && !name.starts_with('@')
+        && name.strip_suffix(".service").is_some_and(|stem| {
+            !stem.is_empty()
+                && stem
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"@:-_.\\".contains(&byte))
+        })
 }
 
 /// How often systemd restarted each loaded service by itself, where it did.
