@@ -674,19 +674,22 @@ const SLACK: usize = 200;
 /// The command of `logs.read`, in journalctl's own options.
 ///
 /// journalctl refuses `--since` together with `--cursor` or `--after-cursor`,
-/// and has no option for older lines. So:
-/// - First page: the filters and `-n 200`.
-/// - Newer lines (`after`): `--after-cursor=C -n 200`. `--since` is left out:
-///   what is newer than a line that passed it passes too. `--boot` stays,
-///   journalctl takes it with a cursor.
-/// - Older lines (`before`), with no time filter or with `boot`: the page is
-///   read backwards from the cursor, `--cursor=C --reverse -n 201`, which starts
-///   with the cursor's own entry.
-/// - Older lines with a time filter: `--since=X --until=@SECONDS.MICROS
-///   --reverse`, where the moment is the cursor entry's own (`until`, from
-///   [`cursor_moment`]), with [`SLACK`] lines more; `logs` drops everything up
-///   to and including the cursor's entry.
-///   In both of the last two the page is turned round to oldest first.
+/// and has no option for older lines. The order it writes in is always asked
+/// for: left to itself, `-n` writes oldest first, but with `--grep` it implies
+/// `--reverse`, with a cursor too (systemd 257 and 262). So:
+/// - Newer lines (`after`): `--after-cursor=C --lines=+200`, the first 200
+///   behind the cursor, oldest first; `--grep` implies nothing with `+`.
+///   `--since` is left out: what is newer than a line that passed it passes
+///   too. `--boot` stays, journalctl takes it with a cursor.
+/// - Everything else is read backwards, `--reverse`, and `logs` turns the page
+///   round to oldest first:
+///   - First page: the filters and `-n 200`.
+///   - Older lines (`before`), with no time filter or with `boot`:
+///     `--cursor=C -n 201`, which starts with the cursor's own entry.
+///   - Older lines with a time filter: `--since=X --until=@SECONDS.MICROS`,
+///     where the moment is the cursor entry's own (`until`, from
+///     [`cursor_moment`]), with [`SLACK`] lines more; `logs` drops everything
+///     up to and including the cursor's entry.
 fn log_command(query: &LogQuery, until: Option<&str>) -> Vec<String> {
     let mut arguments = vec![
         tool("journalctl"),
@@ -714,28 +717,27 @@ fn log_command(query: &LogQuery, until: Option<&str>) -> Vec<String> {
         // is what the line contains.
         arguments.push(format!("--grep={}", literal(text)));
     }
+    if let Some(after) = &query.after {
+        arguments.push(format!("--after-cursor={after}"));
+        arguments.push(format!("--lines=+{PAGE}"));
+        return arguments;
+    }
+    let mut count = PAGE;
     if let Some(before) = &query.before {
         match until {
             Some(until) => {
                 arguments.push(format!("--until={until}"));
-                arguments.push("--reverse".to_string());
-                arguments.push("-n".to_string());
-                arguments.push((PAGE + 1 + SLACK).to_string());
+                count += 1 + SLACK;
             }
             None => {
                 arguments.push(format!("--cursor={before}"));
-                arguments.push("--reverse".to_string());
-                arguments.push("-n".to_string());
-                arguments.push((PAGE + 1).to_string());
+                count += 1;
             }
         }
-    } else {
-        if let Some(after) = &query.after {
-            arguments.push(format!("--after-cursor={after}"));
-        }
-        arguments.push("-n".to_string());
-        arguments.push(PAGE.to_string());
     }
+    arguments.push("--reverse".to_string());
+    arguments.push("-n".to_string());
+    arguments.push(count.to_string());
     arguments
 }
 
@@ -1317,21 +1319,31 @@ fn listener_group(read: &Ctx, port: u16, wanted: impl Fn(&str) -> bool) -> Optio
 /// who sent a line; this log takes the sender's word for it.
 const UNVERIFIED: &str = "The name before each line is what its sender called itself. This log does not check it: any account of this computer can write a line here under any name.";
 
+/// Said when the lines of one service were asked for: OpenRC keeps what a
+/// start script prints at start-up in a file of its own, which every account may read.
+const AT_START_UP: &str = "What a service's start script printed while the computer started is in `/var/log/rc.log`: `tail -n 200 /var/log/rc.log` in a shell, without root.";
+
 /// [`logs`] where OpenRC runs the system.
 fn logs_on_openrc(read: &Ctx, query: &LogQuery) -> Result<Value, Failure> {
     match crate::syslog::read(read, query) {
-        Ok(found) => value(LogsRead::Available {
-            available: true,
-            partial: found.only_since.is_some(),
-            lines: found.lines,
-            note: Some(match found.only_since {
-                Some(since) => format!(
-                    "{UNVERIFIED} Looking through the log took too long, so what is older than {} was left out. A later `time` helps.",
+        Ok(found) => {
+            let mut note = UNVERIFIED.to_string();
+            if let Some(since) = found.only_since {
+                note += &format!(
+                    " Looking through the log took too long, so what is older than {} was left out. A later `time` helps.",
                     crate::grant::moment(since)
-                ),
-                None => UNVERIFIED.to_string(),
-            }),
-        }),
+                );
+            }
+            if query.unit.is_some() {
+                note = format!("{note} {AT_START_UP}");
+            }
+            value(LogsRead::Available {
+                available: true,
+                partial: found.only_since.is_some(),
+                lines: found.lines,
+                note: Some(note),
+            })
+        }
         Err(Ok(why)) => value(LogsRead::Missing {
             available: false,
             why,
@@ -1436,6 +1448,9 @@ fn logs(read: &Ctx, query: &LogQuery) -> Result<Value, Failure> {
                 }
             }
         }
+    }
+    // All but the newer lines were read newest first.
+    if query.after.is_none() {
         lines.truncate(PAGE);
         lines.reverse();
     }

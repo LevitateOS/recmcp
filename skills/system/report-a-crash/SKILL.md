@@ -11,7 +11,7 @@ You draft, the person decides. Nothing is sent without their yes to the exact te
 
 On LevitateOS and EmberOS (systemd):
 
-- `logs(text=") of user", time="-1h")`, without `importance`: one line gives the signal (`Process 1234 (recab) of user 0 terminated abnormally with signal 11/SEGV, processing...`), another says `dumped core`. The name is cut at 15 characters. When the answer says that not all are shown, the newest may be missing: ask again with a shorter `time`.
+- `logs(text=") of user", time="-1h")`, without `importance`: one line gives the signal (`Process 1234 (recab) of user 0 terminated abnormally with signal 11/SEGV, processing...`), another says `dumped core`. The name is cut at 15 characters.
 - `logs` cuts the second line before most of the stack. All of it is in `coredumpctl --no-pager info 1234`, with the number of the process, from a shell. An account outside the group `wheel` sees only its own programs there: an administrator has to look for the others. Take only the path of the program, the signal and the stack from it (step 3).
 - EmberOS, and LevitateOS without a desktop, may log no stack. Write "no stack recorded".
 

@@ -1500,7 +1500,7 @@ pub(super) fn logs(arguments: &Value, caller: &Caller) -> Out {
     ));
     doc.quoted("the logs of this system", &block, ROOM);
     if shown < lines.len() || lines.len() >= 200 {
-        doc.line("There may be more. Narrow it with `time`, `service`, `importance` or `text`.");
+        doc.line("There may be older ones. `service`, `importance` or `text` make fewer lines match, so older ones fit.");
     }
     reply(doc, json!({"lines": lines.len(), "shown": shown, "partial": partial}))
 }
