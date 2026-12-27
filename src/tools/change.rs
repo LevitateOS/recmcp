@@ -535,26 +535,29 @@ pub(super) fn restart(arguments: &Value, caller: &Caller) -> Out {
     let plan = may(caller, "system.restart", json!({}))?;
     limits::restart()?;
     let mut told = format!("Restart the computer {}:\n", mcp::system());
-    let mut people: Vec<String> = read(caller, "system.who", json!({}))?["others"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|each| {
-            format!(
-                "{} ({})",
-                plain_word(&text_of(each, "user"), 40),
-                plain_word(&text_of(each, "from"), 60)
-            )
-        })
-        .collect();
-    people.sort();
-    people.dedup();
-    told.push_str(&match people.len() {
-        0 => "Nobody is on record as signed in. ".to_string(),
-        more => format!(
+    let who = read(caller, "system.who", json!({}))?;
+    let people = who["others"].as_array().map(|others| {
+        let mut people: Vec<String> = others
+            .iter()
+            .map(|each| {
+                format!(
+                    "{} ({})",
+                    plain_word(&text_of(each, "user"), 40),
+                    plain_word(&text_of(each, "from"), 60)
+                )
+            })
+            .collect();
+        people.sort();
+        people.dedup();
+        people
+    });
+    told.push_str(&match people {
+        None => "Who is signed in could not be told. ".to_string(),
+        Some(people) if people.is_empty() => "Nobody is on record as signed in. ".to_string(),
+        Some(people) => format!(
             "Signed in now: {}{}. ",
-            people[..more.min(8)].join(", "),
-            if more > 8 { " and more" } else { "" }
+            people[..people.len().min(8)].join(", "),
+            if people.len() > 8 { " and more" } else { "" }
         ),
     });
     told.push_str("Every program ends, and what is not saved is lost.\n");

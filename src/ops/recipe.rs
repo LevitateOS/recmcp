@@ -450,7 +450,7 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
         // `recipe info` says which file the recipe is; the answer is that file.
         "recipe.read" => read(
             &programs.recipe,
-            with_catalog(words(&["info", name]), programs, everyone),
+            with_catalog(words(&["info", name, "--json"]), programs, everyone),
             Single::RecipeText,
             READ_LIMIT,
         ),
@@ -771,16 +771,13 @@ fn run(
     })
 }
 
-/// `recipe.read`: the file the `Recipe:` line of `recipe info` names. A name
+/// `recipe.read`: the file that `path` of `recipe info --json` names. A name
 /// that was asked for never becomes a path on its own; only the path Recipe
-/// printed is opened.
+/// gave is opened. Its text for people is not read: a description stands in it
+/// as the recipe wrote it, lines and all.
 pub(super) fn file_behind_info(argv: &[String], stdout: &str) -> Result<Value, Failure> {
-    let text = without_colour(stdout);
-    let path = text
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("Recipe:"))
-        .map(str::trim)
-        .filter(|path| path.starts_with('/'));
+    let info = super::json_answer(argv, stdout, JSON_SCHEMA)?;
+    let path = info["path"].as_str().filter(|path| path.starts_with('/'));
     let Some(path) = path else {
         return Err(failed("`recipe info` did not say which file it is.").with_command(argv));
     };
@@ -794,26 +791,4 @@ pub(super) fn file_behind_info(argv: &[String], stdout: &str) -> Result<Value, F
     })?;
     let contents = String::from_utf8_lossy(&bytes).into_owned();
     Ok(Value::String(contents))
-}
-
-/// The text without the colour escapes `recipe info` writes for a terminal.
-fn without_colour(text: &str) -> String {
-    let mut plain = String::with_capacity(text.len());
-    let mut characters = text.chars();
-    while let Some(character) = characters.next() {
-        if character != '\u{1b}' {
-            plain.push(character);
-            continue;
-        }
-        // `ESC [ 1 ; 31 m`: the parameters, then one letter.
-        if characters.next() != Some('[') {
-            continue;
-        }
-        for parameter in characters.by_ref() {
-            if parameter.is_ascii_alphabetic() {
-                break;
-            }
-        }
-    }
-    plain
 }

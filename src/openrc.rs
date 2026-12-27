@@ -120,6 +120,13 @@ pub(crate) fn settings(name: &str) -> Vec<PathBuf> {
     files
 }
 
+/// A script's text with the service's name where it stands as a variable.
+pub(crate) fn with_name(text: &str, name: &str) -> String {
+    ["${RC_SVCNAME}", "$RC_SVCNAME", "${SVCNAME}", "$SVCNAME"]
+        .iter()
+        .fold(text.to_string(), |text, variable| text.replace(variable, name))
+}
+
 /// What a service says it is, in its `description=` line. The name may stand in
 /// it as a variable; of one with anything else to work out nothing is said.
 pub(crate) fn description(name: &str) -> String {
@@ -138,11 +145,7 @@ pub(crate) fn description(name: &str) -> String {
         .iter()
         .find_map(|quote| said.strip_prefix(*quote)?.split(*quote).next())
         .unwrap_or(said);
-    let said = ["${RC_SVCNAME}", "$RC_SVCNAME", "${SVCNAME}", "$SVCNAME"]
-        .iter()
-        .fold(said.to_string(), |said, variable| {
-            said.replace(variable, name)
-        });
+    let said = with_name(said, name);
     if said.contains(['$', '`']) {
         return String::new();
     }

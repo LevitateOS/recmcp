@@ -44,7 +44,7 @@ logs, disks and the firewall.
 | --- | --- | --- |
 | **look** (always there) | Read roots, releases, software, services, logs, disks and network, as far as the person may. Change the person's own software, after a question. | As today |
 | **prepare** | Also: copy the running root to the spare one, install a release there, and install, update or remove system software there | The spare root is spoiled and has to be copied again. Accounts and first-time files of software installed there stay in `/etc` and `/var` |
-| **change** | Also: start, stop and enable services, open and close ports, set a file in `/etc` back, choose the root that starts next, restart. With one root also: install, update and remove software for everyone | The running system stops doing its work |
+| **change** | Also: start, stop and enable services, open and close ports, set a file in `/etc` back, choose the root that starts next, restart. Write recipes into the system and add or remove its recipe sources. With one root also: install, update and remove software for everyone | Recipes run as root, so a program of the account can get lasting root |
 
 - `sudo recmcp allow prepare` or `sudo recmcp allow change` gives it for 8 hours.
   `--for 30d` and `--until-removed` are longer, `sudo recmcp allow none` takes it
@@ -59,13 +59,14 @@ logs, disks and the firewall.
   and on AcornOS also in `/var/log/recmcp.log` (`root:wheel` 0640, renamed to
   `recmcp.log.1` at 1 MB).
 - `prepare` installs only from the system's own recipe sources, because
-  `recipe --system` reads no others. A recipe the agent wrote can be installed
-  for the person, not for the system. Adding a system source stays with the
-  person.
+  `recipe --system` reads no others. With this level a recipe the agent wrote can
+  be installed for the person, not for the system, and adding a system source
+  stays with the person. The level `change` gives the agent both (`put_recipe`,
+  and `change_sources` with `for` `everyone`), each after a question in the chat.
 - Both roots share `/etc` and `/var`. Software installed in the spare root may bring
   an account of its own, such as `postgres`, and first-time files. Those are there
-  at once and stay when the root is copied again. They come from the system's own
-  recipes, never from the agent.
+  at once and stay when the root is copied again. They come from the system's
+  recipes, which `prepare` does not let the agent write.
 - Recipe runs a system recipe again from the paths and with the options it has on
   record. So the helper refuses while somebody other than root can write to one of
   them, for instance after a person installed for everyone from a folder in their

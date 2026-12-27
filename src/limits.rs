@@ -3,7 +3,9 @@
 //! table. Behind the feature `system`.
 //!
 //! The level is for a system that has to be run: its services, its firewall,
-//! its settings, a restart. It is no way to root's rights, and no way around
+//! its settings, a restart. It also takes recipes and recipe sources for the
+//! system, and recipes run as root, so it is no wall against root's rights.
+//! What is limited here is to be no further way to them, and no way around
 //! what limits and records the level itself. So for each change there is one
 //! question here: can somebody who sends any arguments they like, as often as
 //! they like, get more from it than its name says?
@@ -930,8 +932,9 @@ fn each_nobody_elses(name: &str, files: Vec<PathBuf>) -> Result<(), String> {
             _ => ops::read_regular(&file)
                 .map_err(|why| format!("{} cannot be read ({why})", file.display()))?,
         };
-        // Without comments, and with the lines whole that go on in the next one.
-        let whole = String::from_utf8_lossy(&text)
+        // With the service's own name in place of the variable for it, without
+        // comments, and with the lines whole that go on in the next one.
+        let whole = openrc::with_name(&String::from_utf8_lossy(&text), name)
             .lines()
             .filter(|line| !line.trim_start().starts_with('#'))
             .collect::<Vec<_>>()

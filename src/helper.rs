@@ -32,9 +32,9 @@
 //! A change is a run, which goes on by itself, or a command that has ended when
 //! the answer comes ([`Prepared::Read`] that changes something). Both take the
 //! same way: the grant, the one lock, the checks, the grant again, the line in
-//! the log. One of OpenRC's own commands may go on after the answer
-//! ([`ops::Read::lasting`]): then this process stays until it has ended, and
-//! keeps the lock. What an operation may be asked for beyond its arguments, such as
+//! the log. A command for a service (`systemctl`, or one of OpenRC's) may go on
+//! after the answer ([`ops::Read::lasting`]): then this process stays until it
+//! has ended, and keeps the lock. What an operation may be asked for beyond its arguments, such as
 //! which services, is in [`limits`].
 //!
 //! [`read`], [`may`], `start`, `change` and `stop` are the other side: what the

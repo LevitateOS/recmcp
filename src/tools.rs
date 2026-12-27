@@ -3006,21 +3006,11 @@ fn step_of(listed: &ListedRun) -> (Option<String>, Option<Value>) {
         return (None, None);
     }
     let mut step = Step::default();
-    let mut from = 1;
-    for _ in 0..40 {
-        let Ok(look) = run::read(&listed.record.id, from, Duration::ZERO, &|| false) else {
-            break;
-        };
-        for line in &look.lines {
-            if let OutputLine::Event { event, .. } = line {
-                step.hear(&listed.record.op, event);
-            }
+    let _ = run::each_line(&listed.record.id, |line| {
+        if let OutputLine::Event { event, .. } = &line {
+            step.hear(&listed.record.op, event);
         }
-        if !look.more {
-            break;
-        }
-        from = look.next;
-    }
+    });
     (step.step, step.progress)
 }
 
@@ -3134,14 +3124,11 @@ fn run_view(id: &str, after: Option<u64>, wait: Duration, cancelled: &dyn Fn() -
     if !run::valid_run_id(id) {
         return Err(bad("That is not a run's number. `run_status` without `run` lists them."));
     }
-    let lines_of = |look: &run::Look| -> Vec<(u64, String)> {
-        let recipes = look.run.record.op.starts_with("recipe.");
-        look.lines.iter().filter_map(|line| render_line(line, recipes)).collect()
-    };
     let (listed, shown, next, more) = match after {
         Some(after) => {
             let look = run::read(id, after + 1, wait, cancelled)?;
-            let shown = lines_of(&look);
+            let recipes = look.run.record.op.starts_with("recipe.");
+            let shown: Vec<(u64, String)> = look.lines.iter().filter_map(|line| render_line(line, recipes)).collect();
             // What was read and not shown is read all the same.
             (look.run, shown, look.next.saturating_sub(1).max(after), look.more)
         }
@@ -3150,23 +3137,26 @@ fn run_view(id: &str, after: Option<u64>, wait: Duration, cancelled: &dyn Fn() -
             run::read(id, u64::MAX, wait, cancelled)?;
             // Its end first: behind an end every line can be read.
             let look = run::read(id, u64::MAX, Duration::ZERO, &|| false)?;
-            let mut all: Vec<(u64, String)> = Vec::new();
-            let mut from = 1;
-            for _ in 0..60 {
-                let page = run::read(id, from, Duration::ZERO, &|| false)?;
-                all.extend(lines_of(&page));
-                from = page.next;
-                if !page.more {
-                    break;
+            let recipes = look.run.record.op.starts_with("recipe.");
+            let mut newest: VecDeque<(u64, String)> = VecDeque::new();
+            let mut last = 0;
+            run::each_line(id, |line| {
+                let (OutputLine::Event { n, .. } | OutputLine::Text { n, .. }) = &line;
+                last = *n;
+                if let Some(shown) = render_line(&line, recipes) {
+                    newest.push_back(shown);
+                    if newest.len() > 40 {
+                        newest.pop_front();
+                    }
                 }
-            }
-            let mut shown = all.split_off(all.len().saturating_sub(40));
+            })?;
+            let mut shown = Vec::from(newest);
             let (mut room, mut first) = (LINES_MAX, shown.len());
             while first > 0 && shown[first - 1].1.len().min(LINE_SHOWN) < room {
                 first -= 1;
                 room -= shown[first].1.len().min(LINE_SHOWN) + 1;
             }
-            (look.run, shown.split_off(first), from.saturating_sub(1), false)
+            (look.run, shown.split_off(first), last, false)
         }
     };
     let mut facts = run_facts(&listed);

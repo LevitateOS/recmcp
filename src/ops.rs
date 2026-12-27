@@ -663,7 +663,7 @@ pub enum Single {
     JsonOrText,
     /// The command changed something; the answer is `{}`.
     Nothing,
-    /// `recipe info`'s text, whose `Recipe:` line names the file to answer.
+    /// `recipe info --json`, whose `path` names the file to answer.
     RecipeText,
 }
 
@@ -713,7 +713,8 @@ impl Read {
 
     /// A change of one command that goes on when the time is up, and whose own
     /// programs are left alone when it ends: OpenRC's `rc-service` is itself what
-    /// stops a service, where `systemctl` only has it done. The answer is `{}`.
+    /// stops a service, and `systemctl`, which only has it done, would be given up
+    /// on while its job goes on. The answer is `{}`.
     pub fn lasting(command: Vec<String>, limit: Duration) -> Read {
         Read {
             seconds: limit.as_secs(),

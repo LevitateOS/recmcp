@@ -589,7 +589,7 @@ pub struct Asked {
 enum Choice {
     /// Copy the running system to the spare root, install a release there, and install, update and remove system software there
     Prepare,
-    /// Also: start the spare root, undo settings, start and stop services, open and close ports, restart. With one root: install, update and remove system software
+    /// Also: write recipes into the system and add or remove recipe sources for everyone (recipes run as root), start the spare root, undo settings, start and stop services, open and close ports, restart. With one root: install, update and remove system software
     Change,
     /// Nothing any more
     None,
@@ -944,12 +944,14 @@ fn explain(grant: &Grant) {
 
 It asks you in the chat before each of these:
 - install, update and remove software for everyone, in the running system
+- write a recipe of its own into the system's recipes
+- add and remove sources of recipes for everyone
 - start, stop, restart, enable and disable services
 - open and close ports of the firewall
 - restart the computer
 
-This installation has one root, so there is no other one to go back to. At worst the
-running system stops doing its work."
+This installation has one root, so there is no other one to go back to. Recipes run as
+root, so at worst a program of this account gets root on this computer for good."
         ),
         (Level::Change, _) => format!(
             "The agent of `{name}` may change this system, {until}.
@@ -959,6 +961,8 @@ It asks you in the chat before each of these:
 - set a file in /etc back to what the system ships, at the next start
 - start, stop, restart, enable and disable services
 - open and close ports of the firewall
+- write a recipe of its own into the system's recipes
+- add and remove sources of recipes for everyone
 - restart the computer
 
 It can do this without asking you:
@@ -966,9 +970,9 @@ It can do this without asking you:
 - install a release there, which starts once at the next boot
 - install, update and remove software for everyone there
 
-At worst the running system stops doing its work. Software installed in the spare root
-can add accounts of its own to /etc and first files of its own to /var, and both roots
-share those."
+Recipes run as root, so at worst a program of this account gets root on this computer
+for good. Software installed in the spare root can add accounts of its own to /etc and
+first files of its own to /var, and both roots share those."
         ),
         _ => format!(
             "The agent of `{name}` may prepare the spare root of this system, {until}.

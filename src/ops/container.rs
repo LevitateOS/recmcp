@@ -1250,11 +1250,12 @@ impl Own for Write {
                 format!("{} was changed by something else while it was being written. Nothing was written. Read it again, then write.", at.display()),
             ));
         }
+        let rename = || unsafe { libc::renameat(dir.as_raw_fd(), temporary.as_ptr(), dir.as_raw_fd(), c_name.as_ptr()) };
         let done = if replaced {
-            unsafe { libc::renameat(dir.as_raw_fd(), temporary.as_ptr(), dir.as_raw_fd(), c_name.as_ptr()) }
+            rename()
         } else {
             // Not over a file that appeared meanwhile.
-            unsafe {
+            let done = unsafe {
                 libc::syscall(
                     libc::SYS_renameat2,
                     dir.as_raw_fd(),
@@ -1263,6 +1264,13 @@ impl Own for Write {
                     c_name.as_ptr(),
                     libc::RENAME_NOREPLACE,
                 ) as i32
+            };
+            // Some file systems, such as network and Windows drives, take no
+            // flag for a rename. There, look once more and then rename.
+            if done != 0 && matches!(errno(), libc::EINVAL | libc::ENOSYS) && stat_at(&dir, &c_name).is_none() {
+                rename()
+            } else {
+                done
             }
         };
         if done != 0 {

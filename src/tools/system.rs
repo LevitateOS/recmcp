@@ -795,7 +795,7 @@ pub(super) fn system(arguments: &Value, caller: &Caller) -> Out {
         found.push(("boot", "Boot", boot_part(caller, &standing, full, &mut attention)));
     }
     if wants("services") {
-        found.push(("services", "Services", services_part(caller, full, &mut failed_units)));
+        found.push(("services", "Services", services_part(caller, full, &mut failed_units, &mut attention)));
     }
     if wants("disks") {
         found.push(("disks", "Disks", disks_part(caller, full, &mut attention)));
@@ -1300,7 +1300,7 @@ fn boot_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut V
     Ok(Part { lines, data: s })
 }
 
-fn services_part(caller: &Caller, full: bool, failed: &mut Vec<String>) -> Found {
+fn services_part(caller: &Caller, full: bool, failed: &mut Vec<String>, attention: &mut Vec<String>) -> Found {
     let list = read(caller, "services.list", json!({})).map_err(why)?;
     if list["available"].as_bool() == Some(false) {
         return Err(super::sentence(&text_of(&list, "why"), 300));
@@ -1308,6 +1308,16 @@ fn services_part(caller: &Caller, full: bool, failed: &mut Vec<String>) -> Found
     let services: Vec<&Value> = list["services"].as_array().into_iter().flatten().collect();
     let by = |active: &str| services.iter().filter(|service| text(service, "active") == active).count();
     failed.extend(services.iter().filter(|service| text(service, "active") == "failed").map(|service| text(service, "unit").to_string()));
+    // OpenRC's: stopped by somebody, or failed at the start; nothing tells which.
+    let down: Vec<String> = services.iter().filter(|service| text(service, "sub") == "stopped-or-failed").map(|service| word(text(service, "unit"), 80)).collect();
+    if !down.is_empty() {
+        attention.push(format!(
+            "{}: {}{}. `logs` with `service` may say why.",
+            if down.len() == 1 { "One service starts with the computer and does not run now".to_string() } else { format!("{} services start with the computer and do not run now", down.len()) },
+            down[..down.len().min(12)].join(", "),
+            if down.len() > 12 { " and more" } else { "" }
+        ));
+    }
     let mut lines = vec![format!(
         "{} services: {} running, {} failed, {} not running.",
         services.len(),
@@ -1338,7 +1348,11 @@ fn disks_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Found
     let mut lines = Vec::new();
     let mounts: Vec<&Value> = disks["mounts"].as_array().into_iter().flatten().filter(|mount| real_disk(text(mount, "type"))).collect();
     for mount in mounts.iter().take(if full { 60 } else { 8 }) {
-        let (size, used, free) = (mount["size"].as_u64().unwrap_or(0), mount["used"].as_u64().unwrap_or(0), mount["free"].as_u64().unwrap_or(0));
+        let size = mount["size"].as_u64().unwrap_or(0);
+        let (Some(used), Some(free)) = (mount["used"].as_u64(), mount["free"].as_u64()) else {
+            lines.push(format!("{} ({}): {}, how full is not known", word(text(mount, "target"), 80), word(text(mount, "type"), 20), bytes_words(size)));
+            continue;
+        };
         lines.push(format!(
             "{} ({}): {} of {} used, {} free",
             word(text(mount, "target"), 80),
@@ -1373,7 +1387,10 @@ fn disks_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Found
         walk(&disks["disks"], 0, &mut lines);
     }
     if let Some(why) = disks["why"].as_str() {
-        lines.push(format!("The disks could not be listed: {}", super::sentence(why, 200)));
+        // `df` worked when it said of any mount how much is used; then `why` is `lsblk`'s.
+        let sized = disks["mounts"].as_array().into_iter().flatten().any(|mount| mount["used"].is_u64());
+        let what = if sized { "The disks could not be listed" } else { "How full the disks are could not be read" };
+        lines.push(format!("{what}: {}", super::sentence(why, 200)));
     }
     Ok(Part { lines, data: disks })
 }

@@ -461,7 +461,7 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
         "services.do" => {
             let action = call.text("action").unwrap_or_default();
             let unit = call.text("unit").unwrap_or_default();
-            if host::init() == Init::Openrc {
+            let command = if host::init() == Init::Openrc {
                 // The name begins with a letter, a digit or `_`.
                 let name = openrc::name_of(unit).ok_or_else(|| {
                     bad_request(format!("`{unit}` is no name of a service here."))
@@ -473,14 +473,14 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
                 };
                 let mut command = vec![tool(program)];
                 command.extend(words(&arguments));
-                return Ok(Prepared::Read(Read::lasting(command, READ_LIMIT)));
-            }
-            // `--` keeps a unit from ever being read as an option.
-            read(
-                Path::new(&tool("systemctl")),
-                words(&[action, "--", unit]),
-                Single::Nothing,
-            )
+                command
+            } else {
+                // `--` keeps a unit from ever being read as an option.
+                let mut command = vec![tool("systemctl")];
+                command.extend(words(&[action, "--", unit]));
+                command
+            };
+            Prepared::Read(Read::lasting(command, READ_LIMIT))
         }
         "logs.read" => own(Own::Logs(LogQuery {
             unit: call.text("unit").map(str::to_string),
@@ -961,14 +961,67 @@ fn load() -> [f64; 3] {
 const UTMP_RECORD: usize = 384;
 const USER_PROCESS: i16 = 7;
 
-/// Who is signed in, from the login records themselves: the file is read and
-/// the records are decoded here (`who` prints dates in the user's locale, and
-/// a static program has no `getutxent`). An entry counts while its process is
-/// still there. The asking person's own sessions are listed like any other:
+/// Who is signed in. The asking person's own sessions are listed like any other:
 /// recweb's own sign-ins are not in these records, so there is no present
 /// session of theirs to leave out, and a second terminal of theirs is worth
 /// showing before a restart.
 fn who(_read: &Ctx) -> Result<Value, Failure> {
+    let mut others = if host::init() == Init::Openrc {
+        // Nothing writes utmp there. The login service, elogind, keeps a file
+        // for each session.
+        from_elogind(Path::new("/run/systemd/sessions"))
+    } else {
+        from_utmp()
+    };
+    if let Some(others) = &mut others {
+        others.sort_by_key(|entry| entry.since);
+    }
+    value(WhoElseList { others })
+}
+
+/// The sessions of people in elogind's files: not the login screen's, and not
+/// one that was signed out of and still has a process running. None where the
+/// folder cannot be read.
+fn from_elogind(folder: &Path) -> Option<Vec<WhoElse>> {
+    let mut others = Vec::new();
+    for entry in std::fs::read_dir(folder).ok()?.flatten() {
+        // The pipes beside the files are no regular files and are refused.
+        let Ok(bytes) = ops::read_regular(&entry.path()) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let get = |key: &str| {
+            text.lines()
+                .filter_map(|line| line.split_once('='))
+                .find(|(name, _)| *name == key)
+                .map_or("", |(_, value)| value)
+        };
+        let user = get("USER");
+        if user.is_empty() || get("CLASS") != "user" || get("STATE") == "closing" {
+            continue;
+        }
+        // A session with no terminal and no host, as a desktop's, is told by
+        // the program that signed it in.
+        let from = ["REMOTE_HOST", "TTY", "SERVICE"]
+            .into_iter()
+            .map(get)
+            .find(|value| !value.is_empty())
+            .unwrap_or_default();
+        others.push(WhoElse {
+            user: user.to_string(),
+            line: get("TTY").to_string(),
+            from: from.to_string(),
+            since: get("REALTIME").parse::<u64>().unwrap_or(0) / 1_000_000,
+        });
+    }
+    Some(others)
+}
+
+/// The sessions in the login records themselves: the file is read and the
+/// records are decoded here (`who` prints dates in the user's locale, and a
+/// static program has no `getutxent`). An entry counts while its process is
+/// still there. None where the file cannot be read.
+fn from_utmp() -> Option<Vec<WhoElse>> {
     let mut bytes = None;
     for path in ["/run/utmp", "/var/run/utmp"] {
         match ops::read_regular(Path::new(path)) {
@@ -980,7 +1033,7 @@ fn who(_read: &Ctx) -> Result<Value, Failure> {
         }
     }
     let mut others = Vec::new();
-    for record in bytes.unwrap_or_default().as_chunks::<UTMP_RECORD>().0 {
+    for record in bytes?.as_chunks::<UTMP_RECORD>().0 {
         let kind = i16::from_ne_bytes([record[0], record[1]]);
         if kind != USER_PROCESS {
             continue;
@@ -1003,8 +1056,7 @@ fn who(_read: &Ctx) -> Result<Value, Failure> {
             since: u64::try_from(seconds).unwrap_or(0),
         });
     }
-    others.sort_by_key(|entry| entry.since);
-    value(WhoElseList { others })
+    Some(others)
 }
 
 /// The text of a NUL-padded field.
@@ -1024,8 +1076,8 @@ fn process_exists(pid: i32) -> bool {
 // -------------------------------------------------------------- services.list
 
 /// Units whose stopping or disabling takes this page away: the SSH daemon
-/// (the page may be reached through a tunnel) and recweb itself, service and
-/// socket. The unit that listens on the page's port is
+/// (the page may be reached through a tunnel), recweb itself, service and
+/// socket, and NetworkManager, which keeps the network. The unit that listens on the page's port is
 /// added where it can be told.
 fn carries_by_name(unit: &str) -> bool {
     matches!(
@@ -1036,6 +1088,7 @@ fn carries_by_name(unit: &str) -> bool {
             | "ssh.socket"
             | "recweb.service"
             | "recweb.socket"
+            | "NetworkManager.service"
     ) || firewalld::keeps(unit)
 }
 
@@ -1498,15 +1551,24 @@ fn disks(read: &Ctx) -> Result<Value, Failure> {
         .unwrap_or_else(|| Value::Array(Vec::new()));
     // `df` ends with 1 when one mount cannot be looked at; what it did list
     // still counts.
+    // `-l` leaves network drives out before their size is asked: one whose
+    // other end is gone would hold `df` until the limit.
     let df = tool("df");
-    let mut mounts = match read.try_run(&[
+    let (mut mounts, unsized_why) = match read.try_run(&[
         df.as_str(),
+        "-l",
         "-B1",
         "--output=source,fstype,size,used,avail,target",
     ]) {
-        Ok(out) => from_df(&out.stdout),
-        Err(_) => Vec::new(),
+        Ok(out) => {
+            let mounts = from_df(&out.stdout);
+            let why = (mounts.is_empty() && !out.success())
+                .then(|| ops::what_it_said(&out).text);
+            (mounts, why)
+        }
+        Err(problem) => (Vec::new(), Some(plain(&problem.into_failure(), "df"))),
     };
+    let why = unsized_why.or(why);
     if mounts.is_empty() {
         mounts = from_lsblk(&disks);
     }
@@ -1535,8 +1597,8 @@ fn from_df(text: &str) -> Vec<Mount> {
             fs_type: fs_type.to_string(),
             target,
             size: size.parse().unwrap_or(0),
-            used: used.parse().unwrap_or(0),
-            free: free.parse().unwrap_or(0),
+            used: used.parse().ok(),
+            free: free.parse().ok(),
         });
     }
     mounts
@@ -1579,8 +1641,8 @@ fn from_lsblk(disks: &Value) -> Vec<Mount> {
                     .to_string(),
                 target,
                 size: node.get("size").and_then(Value::as_u64).unwrap_or(0),
-                used: 0,
-                free: 0,
+                used: None,
+                free: None,
             });
         }
     }
@@ -1819,21 +1881,24 @@ pub struct Swap {
     pub free: u64,
 }
 
-/// `system.who`: every session in the machine's login records (utmp) whose
-/// process is still there, this person's own other sessions included. The
+/// `system.who`: every session in the machine's login records (utmp, or
+/// elogind's files where OpenRC runs the system) that is still there, this person's own other sessions included. The
 /// browser sign-ins of recweb are not in those records, so there is nothing of
 /// the asking person's own present session to leave out.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WhoElseList {
-    pub others: Vec<WhoElse>,
+    /// Null when the records could not be read.
+    pub others: Option<Vec<WhoElse>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WhoElse {
     pub user: String,
-    /// The terminal, as `pts/1` or `tty1`.
+    /// The terminal, as `pts/1` or `tty1`; on OpenRC empty where the session
+    /// has none.
     pub line: String,
-    /// Where from: the host or address, else the terminal.
+    /// Where from: the host or address, else the terminal, else the program
+    /// that signed the person in.
     pub from: String,
     /// Unix seconds.
     pub since: u64,
@@ -1893,13 +1958,15 @@ pub struct LogLine {
     pub text: String,
 }
 
-/// `disks.read`: lsblk's tree, and what is mounted where.
+/// `disks.read`: lsblk's tree, and the mounts of this computer's own disks and
+/// memory; network drives are not listed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DisksRead {
     /// lsblk's own `blockdevices` tree.
     pub disks: Value,
     pub mounts: Vec<Mount>,
-    /// Why `disks` is empty, when `lsblk` failed: its own words.
+    /// Why `df` could not say how full the mounts are, or else why `disks` is
+    /// empty, when `lsblk` failed: the program's own words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }
@@ -1912,10 +1979,12 @@ pub struct Mount {
     pub target: String,
     /// Bytes.
     pub size: u64,
+    /// Bytes; left out, as `free` is, when `df` could not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<u64>,
     /// Bytes.
-    pub used: u64,
-    /// Bytes.
-    pub free: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free: Option<u64>,
 }
 
 /// `network.read`: addresses and the gateway. The firewall is `firewall.read`'s.

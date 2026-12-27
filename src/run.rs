@@ -773,6 +773,28 @@ pub fn read(
     }
 }
 
+/// Every whole line a run has written, in order, in one reading of its output
+/// (at most [`OUTPUT_LIMIT`]).
+pub(crate) fn each_line(id: &str, mut hear: impl FnMut(OutputLine)) -> Result<(), Failure> {
+    let (dir, _) = locate(id)?;
+    let Ok(file) = File::open(dir.join("output.jsonl")) else {
+        return Ok(());
+    };
+    let mut reader = BufReader::new(file);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        let read = reader.read_until(b'\n', &mut buffer).unwrap_or(0);
+        // Nothing more, or half a line that the run is still writing.
+        if read == 0 || !buffer.ends_with(b"\n") {
+            return Ok(());
+        }
+        if let Ok(line) = serde_json::from_slice::<OutputLine>(&buffer) {
+            hear(line);
+        }
+    }
+}
+
 /// The number of one line of a run.
 fn number(line: &OutputLine) -> u64 {
     match line {
