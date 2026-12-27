@@ -530,23 +530,31 @@ impl Sink {
         };
         self.bytes += bytes.len() as u64 + 1;
         if self.bytes > OUTPUT_LIMIT {
-            self.capped = true;
-            let cut = OutputLine::Text {
-                n: self.n,
-                at: unix_secs(),
-                text: "Output stopped here: this run reached 16 MiB.".to_string(),
-            };
-            if let Ok(bytes) = serde_json::to_vec(&cut) {
-                let _ = self.file.write_all(&bytes);
-                let _ = self.file.write_all(b"\n");
-                let _ = self.file.flush();
-            }
-            self.n += 1;
+            self.stop();
             return;
         }
         let _ = self.file.write_all(&bytes);
         let _ = self.file.write_all(b"\n");
         let _ = self.file.flush();
+        self.n += 1;
+    }
+
+    /// The run reached [`OUTPUT_LIMIT`]: say so, and keep nothing after it.
+    fn stop(&mut self) {
+        if self.capped {
+            return;
+        }
+        self.capped = true;
+        let cut = OutputLine::Text {
+            n: self.n,
+            at: unix_secs(),
+            text: "Output stopped here: this run reached 16 MiB.".to_string(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&cut) {
+            let _ = self.file.write_all(&bytes);
+            let _ = self.file.write_all(b"\n");
+            let _ = self.file.flush();
+        }
         self.n += 1;
     }
 
@@ -560,15 +568,30 @@ impl Sink {
 }
 
 /// Read one stream, line by line: JSON events when they come there, anything
-/// else as text.
+/// else as text. All of it is read, so that the command is never left waiting,
+/// but of a line no more is held than the folder could keep.
 fn pump(stream: impl Read, sink: &Mutex<Sink>, events: bool) {
     let mut reader = BufReader::new(stream);
     let mut buffer = Vec::new();
     loop {
         buffer.clear();
-        match reader.read_until(b'\n', &mut buffer) {
+        match (&mut reader)
+            .take(OUTPUT_LIMIT + 1)
+            .read_until(b'\n', &mut buffer)
+        {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
+        }
+        if buffer.len() as u64 > OUTPUT_LIMIT {
+            // Too long for the folder by itself. What the command says on its
+            // other stream before this line ends still comes before the stop.
+            let ended = buffer.ends_with(b"\n");
+            buffer = Vec::new();
+            if !ended && reader.skip_until(b'\n').is_err() {
+                break;
+            }
+            sink.lock().unwrap().stop();
+            continue;
         }
         let text = String::from_utf8_lossy(&buffer);
         let text = text.trim_end_matches(['\r', '\n']);
