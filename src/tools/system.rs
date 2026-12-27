@@ -1343,7 +1343,7 @@ fn boot_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut V
 const MANY_RESTARTS: u64 = 10;
 
 fn services_part(caller: &Caller, full: bool, failed: &mut Vec<String>, attention: &mut Vec<String>) -> Found {
-    let list = read(caller, "services.list", json!({})).map_err(why)?;
+    let list = read(caller, "services.states", json!({ "enabled": full })).map_err(why)?;
     if list["available"].as_bool() == Some(false) {
         return Err(super::sentence(&text_of(&list, "why"), 300));
     }
