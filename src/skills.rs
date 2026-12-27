@@ -39,6 +39,7 @@ const SOURCES: &[(&str, &str)] = &[
     skill!("system", "change-with-recab"),
     skill!("system", "update-the-system"),
     skill!("system", "find-what-is-wrong"),
+    skill!("system", "report-a-crash"),
     skill!("system", "write-a-recipe"),
     skill!("system", "react-to-events"),
 ];

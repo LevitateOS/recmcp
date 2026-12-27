@@ -304,9 +304,10 @@ Recipe and recab, and the percent of a download, at most once a second.
 
 The skills are short instructions for the work an agent does here, in the Agent
 Skills format: `skills/system/` for a full system (software with Recipe, changing the
-system with recab, updating the whole system, finding out what is wrong, writing a
-recipe, reacting to events) and `skills/container/` for the container (software and
-writing a recipe). They are packed into the program (`src/skills.rs`), and a host
+system with recab, updating the whole system, finding out what is wrong, reporting
+a crash of our own programs, writing a recipe, reacting to events) and
+`skills/container/` for the container (software and writing a recipe). They are
+packed into the program (`src/skills.rs`), and a host
 that speaks the extension `io.modelcontextprotocol/skills` of 2026-07-28 gets them
 with `skills/list` and `skills/get`, and the files by `resources/read` (and
 `resources/directory/read`), with sizes and SHA-256 digests. The older versions have
