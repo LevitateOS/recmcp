@@ -26,12 +26,16 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// How much of a run's output the folder keeps.
+/// How much of a run's output the folder keeps. The stream that goes over it
+/// stops there; the other one may still use [`SPARE`].
 const OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
+/// Room beyond [`OUTPUT_LIMIT`] for the other stream, once one has stopped: an
+/// error after too much output is mostly still kept.
+const SPARE: u64 = 256 * 1024;
 /// How much of a command's standard output is kept as its answer.
 const ANSWER_LIMIT: u64 = 4 * 1024 * 1024;
 /// How many runs a folder keeps.
@@ -370,7 +374,7 @@ fn run(task: &RunTask, root: bool, dir: &Path, begun: Begun) {
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
-            sink.lock().unwrap().text(&format!(
+            sink.lock().unwrap().say(&format!(
                 "`{}` could not start: {error}",
                 shown(&task.command)
             ));
@@ -456,19 +460,21 @@ fn run(task: &RunTask, root: bool, dir: &Path, begun: Begun) {
         thread::sleep(pause);
         pause = (pause * 3 / 2).min(LONGEST_PAUSE);
     }
-    // Held until the process ends: no line comes after the end.
-    let mut last = None;
-    let answer = if out.is_finished() && err.is_finished() {
+    let finished = out.is_finished() && err.is_finished();
+    let answer = if finished {
         let _ = err.join();
         out.join().unwrap_or_default()
     } else {
-        let mut sink = sink.lock().unwrap();
-        sink.text(
-            "Stopped. A program that had detached itself still held the output, and may still run.",
-        );
-        last = Some(sink);
         None
     };
+    // Held until the process ends: no line comes after the end.
+    let mut last = sink.lock().unwrap_or_else(PoisonError::into_inner);
+    if !finished {
+        last.say(
+            "Stopped. A program that had detached itself still held the output, and may still run.",
+        );
+    }
+    last.close();
     pid.store(0, Ordering::SeqCst);
     let (code, signal) = match status {
         Ok(status) => (status.code(), status.signal()),
@@ -567,7 +573,8 @@ struct Sink {
     file: File,
     n: u64,
     bytes: u64,
-    capped: bool,
+    /// The line that says that one of the two streams stopped, once it has.
+    stopped: Option<u64>,
     /// The last write failed, so half a line may stand at the end.
     broken: bool,
 }
@@ -583,7 +590,7 @@ impl Sink {
             file,
             n: 1,
             bytes: 0,
-            capped: false,
+            stopped: None,
             broken: false,
         }
     }
@@ -601,54 +608,79 @@ impl Sink {
             .is_err();
     }
 
-    fn write(&mut self, line: OutputLine) {
-        if self.capped {
-            return;
-        }
+    /// One line of a stream. False when it no longer fits: that is said in its
+    /// place, and the stream it came from writes nothing after it.
+    #[must_use]
+    fn write(&mut self, line: OutputLine) -> bool {
         let Ok(bytes) = serde_json::to_vec(&line) else {
-            return;
+            return true;
         };
-        self.bytes += bytes.len() as u64 + 1;
-        if self.bytes > OUTPUT_LIMIT {
-            self.stop();
-            return;
+        let length = bytes.len() as u64 + 1;
+        let room = match self.stopped {
+            Some(_) => OUTPUT_LIMIT + SPARE,
+            None => OUTPUT_LIMIT,
+        };
+        if self.bytes + length > room {
+            if self.stopped.is_some() {
+                self.say("The command's other output stopped here too: there is no room left.");
+            } else {
+                self.stopped = Some(self.n);
+                self.say("Output stopped here: this run reached 16 MiB.");
+            }
+            return false;
         }
+        self.bytes += length;
         self.put(bytes);
         self.n += 1;
+        true
     }
 
-    /// The run reached [`OUTPUT_LIMIT`]: say so, and keep nothing after it.
-    fn stop(&mut self) {
-        self.capped = true;
-        let cut = OutputLine::Text {
-            n: self.n,
-            at: unix_secs(),
-            text: "Output stopped here: this run reached 16 MiB.".to_string(),
-        };
-        if let Ok(bytes) = serde_json::to_vec(&cut) {
-            self.put(bytes);
-        }
-        self.n += 1;
-    }
-
-    fn text(&mut self, text: &str) {
+    /// A line of a stream as text, as [`Sink::write`] does it.
+    #[must_use]
+    fn text(&mut self, text: &str) -> bool {
         self.write(OutputLine::Text {
             n: self.n,
             at: unix_secs(),
             text: text.to_string(),
-        });
+        })
+    }
+
+    /// A sentence of the run's own, which is written however full the output is.
+    fn say(&mut self, text: &str) {
+        let line = OutputLine::Text {
+            n: self.n,
+            at: unix_secs(),
+            text: text.to_string(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&line) {
+            self.put(bytes);
+            self.n += 1;
+        }
+    }
+
+    /// The end of the output. Who reads only the newest lines must see that some
+    /// are missing, so that is said again when lines followed the place.
+    fn close(&mut self) {
+        if let Some(at) = self.stopped.filter(|at| self.n > at + 1) {
+            self.say(&format!(
+                "Not all of the output was kept: part of it stopped at line {at}."
+            ));
+        }
     }
 }
 
 /// Read one stream, line by line: JSON events when they come there, anything
 /// else as text. All of it is read, so that the command is never left waiting,
-/// but no more is held at once than one piece of a line.
+/// but no more is held at once than one piece of a line. Returns at the end of
+/// a line are not kept.
 fn pump(stream: impl Read, sink: &Mutex<Sink>, events: bool) {
     let mut reader = BufReader::new(stream);
     let mut buffer = Vec::new();
     // A longer line goes on in pieces, so that output without line breaks does
     // not gather in memory. An event cut in two would be read as text.
     let longest = if events { EVENT_LINE } else { TEXT_LINE };
+    // An earlier piece of the line that is being read was written.
+    let mut begun = false;
     loop {
         // What the last piece left over is in front.
         let room = longest - buffer.len() as u64;
@@ -656,29 +688,41 @@ fn pump(stream: impl Read, sink: &Mutex<Sink>, events: bool) {
         if buffer.is_empty() {
             break;
         }
+        let ended = buffer.ends_with(b"\n");
+        let unfinished = !ended && buffer.len() as u64 == longest;
         // A character on the edge of two pieces belongs to the next one.
         let whole = match std::str::from_utf8(&buffer) {
-            Err(error) if buffer.len() as u64 == longest && error.error_len().is_none() => {
-                error.valid_up_to()
-            }
+            Err(error) if unfinished && error.error_len().is_none() => error.valid_up_to(),
             _ => buffer.len(),
         };
         let text = String::from_utf8_lossy(&buffer[..whole]);
         let text = text.trim_end_matches(['\r', '\n']);
-        let mut sink = sink.lock().unwrap();
-        match serde_json::from_str::<Value>(text) {
-            Ok(event) if events && event.is_object() => {
-                let n = sink.n;
-                sink.write(OutputLine::Event {
-                    n,
-                    at: unix_secs(),
-                    event,
-                });
+        // An empty line is a line, but nothing is no piece of one.
+        if !text.is_empty() || !(begun || unfinished) {
+            let mut sink = sink.lock().unwrap();
+            let kept = match serde_json::from_str::<Value>(text) {
+                Ok(event) if events && event.is_object() => {
+                    let n = sink.n;
+                    sink.write(OutputLine::Event {
+                        n,
+                        at: unix_secs(),
+                        event,
+                    })
+                }
+                _ => sink.text(text),
+            };
+            drop(sink);
+            if !kept {
+                let _ = io::copy(&mut reader, &mut io::sink());
+                break;
             }
-            _ => sink.text(text),
+            begun = true;
         }
-        drop(sink);
-        buffer.drain(..whole);
+        begun = begun && !ended;
+        // Returns on the edge may be the end of the line, so they wait for the
+        // next piece. One stands for them all: more do nothing on a screen.
+        let returned = unfinished && buffer[..whole].ends_with(b"\r");
+        buffer.drain(..if returned { whole - 1 } else { whole });
     }
 }
 
@@ -692,7 +736,9 @@ fn read_answer(mut stdout: impl Read, sink: &Mutex<Sink>) -> Option<Value> {
     let answer = serde_json::from_slice(&bytes).ok();
     if answer.is_none() {
         for line in String::from_utf8_lossy(&bytes).lines() {
-            sink.lock().unwrap().text(line);
+            if !sink.lock().unwrap().text(line) {
+                break;
+            }
         }
     }
     answer
@@ -889,7 +935,7 @@ pub(crate) fn read_on(
 }
 
 /// Every whole line a run has written, in order, in one reading of its output
-/// (at most [`OUTPUT_LIMIT`]).
+/// (at most [`OUTPUT_LIMIT`] and [`SPARE`]).
 pub(crate) fn each_line(id: &str, mut hear: impl FnMut(OutputLine)) -> Result<(), Failure> {
     let (dir, _) = locate(id)?;
     let Ok(file) = File::open(dir.join("output.jsonl")) else {
