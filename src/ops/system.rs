@@ -758,16 +758,41 @@ fn cursor_moment(ctx: &Ctx, cursor: &str) -> Result<u64, Failure> {
         "-n",
         "1",
     ])?;
-    out.stdout
-        .lines()
-        .find_map(|line| serde_json::from_str::<Value>(line).ok())
-        .and_then(|entry| {
-            entry
-                .get("__REALTIME_TIMESTAMP")
-                .and_then(Value::as_str)
-                .and_then(|stamp| stamp.parse().ok())
-        })
+    first_entry(&out.stdout)
+        .map(|(_, micros)| micros)
         .ok_or_else(|| failed("The journal has no entry at that cursor any more."))
+}
+
+/// The cursor and the moment of the journal's last entry, of any sender and
+/// importance. None for an empty journal; where the journal cannot be read,
+/// the reading of the lines says so.
+fn last_entry(ctx: &Ctx) -> Option<(String, u64)> {
+    let journalctl = tool("journalctl");
+    let out = ctx
+        .run(&[
+            journalctl.as_str(),
+            "--output=json",
+            "--no-pager",
+            // The cursor and the time come with any field; the text is not needed.
+            "--output-fields=PRIORITY",
+            "-n",
+            "1",
+        ])
+        .ok()?;
+    first_entry(&out.stdout)
+}
+
+/// The cursor and the moment, in microseconds since 1970, of the first entry
+/// in what journalctl wrote.
+fn first_entry(said: &str) -> Option<(String, u64)> {
+    let entry = said
+        .lines()
+        .find_map(|line| serde_json::from_str::<Value>(line).ok())?;
+    let text = |name: &str| entry.get(name).and_then(Value::as_str);
+    Some((
+        text("__CURSOR")?.to_string(),
+        text("__REALTIME_TIMESTAMP")?.parse().ok()?,
+    ))
 }
 
 /// The text as a regular expression that matches itself.
@@ -1429,6 +1454,7 @@ fn logs_on_openrc(read: &Ctx, query: &LogQuery) -> Result<Value, Failure> {
                 partial: found.only_since.is_some(),
                 lines: found.lines,
                 note: Some(note),
+                read_to: None,
             })
         }
         Err(Ok(why)) => value(LogsRead::Missing {
@@ -1450,6 +1476,12 @@ fn logs(read: &Ctx, query: &LogQuery) -> Result<Value, Failure> {
     };
     let until = moment.map(|micros| format!("@{}.{:06}", micros / 1_000_000, micros % 1_000_000));
     let argv = log_command(query, until.as_deref());
+    // Asked before the lines are read: an entry written in between is behind
+    // it, so whoever goes on from there gets it.
+    let end = match &query.before {
+        None => last_entry(read),
+        Some(_) => None,
+    };
     let unavailable = |why: String| {
         value(LogsRead::Missing {
             available: false,
@@ -1536,11 +1568,24 @@ fn logs(read: &Ctx, query: &LogQuery) -> Result<Value, Failure> {
             }
         }
     }
+    let last_moment = match &query.after {
+        Some(_) => moments.last().copied(),
+        None => moments.first().copied(),
+    };
     // All but the newer lines were read newest first.
     if query.after.is_none() {
         lines.truncate(PAGE);
         lines.reverse();
     }
+    // A full page of newer lines may have more behind it, and the last line may
+    // have been written after `end` was asked for: then it was read to there.
+    let read_to = end.map(|(end, end_moment)| {
+        let more = query.after.is_some() && lines.len() == PAGE;
+        match lines.last().zip(last_moment) {
+            Some((line, moment)) if more || moment >= end_moment => line.cursor.clone(),
+            _ => end,
+        }
+    });
     // What a person sees may be less than root sees; journalctl says so.
     let partial = out
         .stderr
@@ -1551,6 +1596,7 @@ fn logs(read: &Ctx, query: &LogQuery) -> Result<Value, Failure> {
         partial,
         lines,
         note: None,
+        read_to,
     })
 }
 
@@ -1976,6 +2022,11 @@ pub enum LogsRead {
         /// What a reader has to know of these lines, where there is something.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// How far the journal was read, as a cursor: `after` it are the lines
+        /// that are not in this answer yet, also where no line matched. Not
+        /// said for older lines, nor where OpenRC runs the system.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_to: Option<String>,
     },
     /// No journal, or nothing could be read.
     Missing { available: bool, why: String },
