@@ -607,6 +607,12 @@ fn read_answer(mut stdout: impl Read, sink: &Mutex<Sink>) -> Option<Value> {
 
 /// The most lines one [`read`] gives.
 const LINES_PER_READ: usize = 500;
+/// So little output is read through rather than searched.
+const READ_THROUGH: u64 = 16 * 1024;
+/// The time between two looks of a [`read`] that waits: short at first, for a
+/// command that ends at once, and growing to the longest.
+const FIRST_PAUSE: Duration = Duration::from_millis(2);
+const LONGEST_PAUSE: Duration = Duration::from_millis(150);
 
 /// What one look at a run gives: the run as it is, its lines from the number
 /// that was asked for, and the number to ask for next. With `more` there are
@@ -755,6 +761,7 @@ pub fn read(
     let (dir, _) = locate(id)?;
     let until = Instant::now() + wait;
     let mut offset = 0;
+    let mut pause = FIRST_PAUSE;
     loop {
         // In this order: behind an end that was written every line can be read.
         let run = look(&dir).ok_or_else(gone)?;
@@ -769,7 +776,8 @@ pub fn read(
                 more,
             });
         }
-        thread::sleep(Duration::from_millis(150));
+        thread::sleep(pause);
+        pause = (pause * 3 / 2).min(LONGEST_PAUSE);
     }
 }
 
@@ -809,6 +817,9 @@ fn lines_from(output: &Path, offset: &mut u64, from: u64) -> Vec<OutputLine> {
     let Ok(mut file) = File::open(output) else {
         return lines;
     };
+    if from > 1 {
+        *offset = before_line(&file, *offset, from).unwrap_or(*offset);
+    }
     if file.seek(SeekFrom::Start(*offset)).is_err() {
         return lines;
     }
@@ -829,6 +840,36 @@ fn lines_from(output: &Path, offset: &mut u64, from: u64) -> Vec<OutputLine> {
         }
     }
     lines
+}
+
+/// The start of a line at or shortly before the line `from`, at `low` or later,
+/// where `low` is the start of a line too. Found by halving: the numbers in an
+/// output only grow. A line that cannot be read says nothing and is passed over.
+fn before_line(mut file: &File, mut low: u64, from: u64) -> io::Result<u64> {
+    let mut high = file.metadata()?.len();
+    let mut buffer = Vec::new();
+    while high.saturating_sub(low) > READ_THROUGH {
+        let middle = low + (high - low) / 2;
+        file.seek(SeekFrom::Start(middle))?;
+        let mut reader = BufReader::new(file.take(high - middle));
+        // The middle is somewhere in a line: the first whole one is behind it.
+        let mut at = middle + reader.skip_until(b'\n')? as u64;
+        let found = loop {
+            buffer.clear();
+            at += reader.read_until(b'\n', &mut buffer)? as u64;
+            if !buffer.ends_with(b"\n") {
+                break None;
+            }
+            if let Ok(line) = serde_json::from_slice::<OutputLine>(&buffer) {
+                break Some(number(&line));
+            }
+        };
+        match found {
+            Some(n) if n < from => low = at,
+            _ => high = middle,
+        }
+    }
+    Ok(low)
 }
 
 /// Tell a run to stop. That it was told is all this says: how it ended is in
