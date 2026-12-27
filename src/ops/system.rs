@@ -1367,7 +1367,7 @@ const MANY_NAMES: usize = 2000;
 /// The same services as [`services`], with the same states and restarts, in a
 /// fraction of the time: the names of the unit files come from the folders, and
 /// a service that was never loaded has no description. With `enabled`, systemd
-/// is asked about the services that are in use and those that can be `enabled`;
+/// is asked about the services that are in use and those that any link names;
 /// every other one says [`NOT_ASKED`] and is not `enabled`. Where the folders do
 /// not tell it for certain, this is [`services`].
 fn service_states(read: &Ctx, enabled: bool) -> Result<Value, Failure> {
@@ -1473,16 +1473,13 @@ fn service_states(read: &Ctx, enabled: bool) -> Result<Value, Failure> {
     })
 }
 
-/// The folder where `systemctl enable` makes its links: only a unit that a link
-/// in it names can be `enabled`.
-const ENABLED_LINKS: &str = "/etc/systemd/system";
-
 /// The service files in systemd's folders, by name.
 struct UnitFiles {
     /// Every name `systemctl list-unit-files` has.
     names: BTreeSet<String>,
-    /// Those that may be `enabled`, and more: what a link in [`ENABLED_LINKS`]
-    /// names, and every file that is itself a link.
+    /// Every name that a link in one of the folders has or points to, with its
+    /// template. A service is `enabled` through such a link, so systemd is asked
+    /// about all of these, also where the link means something else.
     linked: BTreeSet<String>,
 }
 
@@ -1509,37 +1506,39 @@ impl UnitFiles {
             names: BTreeSet::new(),
             linked: BTreeSet::new(),
         };
-        for folder in folders {
-            for (name, kind) in names_in(Path::new(folder))? {
-                if is_service_file(&name) && (kind.is_file() || kind.is_symlink()) {
-                    if kind.is_symlink() {
-                        found.linked.insert(name.clone());
+        for folder in folders.into_iter().map(Path::new) {
+            for (name, kind) in names_in(folder)? {
+                if kind.is_symlink() {
+                    found.link(folder, &name)?;
+                } else if kind.is_dir() {
+                    // `.wants`, `.requires` and the like.
+                    let links = folder.join(&name);
+                    for (name, kind) in names_in(&links)? {
+                        if kind.is_symlink() {
+                            found.link(&links, &name)?;
+                        }
                     }
+                }
+                if is_service_file(&name) && (kind.is_file() || kind.is_symlink()) {
                     found.names.insert(name);
                 }
             }
         }
-        for (name, kind) in names_in(Path::new(ENABLED_LINKS))? {
-            let path = Path::new(ENABLED_LINKS).join(&name);
-            if kind.is_symlink() {
-                let behind = std::fs::read_link(&path).ok()?;
-                found.linked.extend(
-                    behind
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned()),
-                );
-            } else if kind.is_dir()
-                && [".wants", ".requires", ".upholds"]
-                    .iter()
-                    .any(|end| name.ends_with(end))
-            {
-                for (name, _) in names_in(&path)? {
-                    found.linked.extend(template_of(&name));
-                    found.linked.insert(name);
-                }
-            }
-        }
         Some(found)
+    }
+
+    /// Keep the name of a link and of what it points to. None where the link
+    /// cannot be read.
+    fn link(&mut self, folder: &Path, name: &str) -> Option<()> {
+        let behind = std::fs::read_link(folder.join(name)).ok()?;
+        let behind = behind
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        for name in behind.into_iter().chain([name.to_string()]) {
+            self.linked.extend(template_of(&name));
+            self.linked.insert(name);
+        }
+        Some(())
     }
 
     /// The file that tells whether a service is enabled: its own, or that of
