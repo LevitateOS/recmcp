@@ -25,6 +25,8 @@ struct Told {
     looked: Option<Instant>,
     /// The line of the run to read next, and what the lines before it said.
     from: u64,
+    /// Where in the output that line begins, or before it.
+    offset: u64,
     step: Step,
     words: String,
     done: f64,
@@ -39,6 +41,7 @@ impl Progress {
             told: Mutex::new(Told {
                 looked: None,
                 from: 1,
+                offset: 0,
                 step: Step::default(),
                 words: String::new(),
                 done: 0.0,
@@ -55,7 +58,8 @@ impl Progress {
         }
         told.looked = Some(Instant::now());
         loop {
-            let look = run::read(id, told.from, Duration::ZERO, &|| false).ok()?;
+            let from = told.from;
+            let look = run::read_on(id, &mut told.offset, from, Duration::ZERO, &|| false).ok()?;
             for line in &look.lines {
                 if let OutputLine::Event { event, .. } = line {
                     told.step.hear(&look.run.record.op, event);

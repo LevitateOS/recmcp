@@ -266,6 +266,12 @@ fn words(answer: &Value) -> Vec<String> {
             ));
         }
     }
+    if !list(answer, "left_from_firewalld").is_empty() {
+        lines.push("Not taken over from firewalld:".to_string());
+        for each in list(answer, "left_from_firewalld") {
+            lines.push(format!("- {}", word(each.as_str().unwrap_or_default(), 300)));
+        }
+    }
     next_words(list(answer, "next"), &mut lines);
     lines
 }

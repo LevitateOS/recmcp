@@ -48,7 +48,6 @@ export function placesOf() {
     nextShort: "",
     baseAbout: "",
     basePage: "/overview",
-    notDone: () => [],
   };
 }
 

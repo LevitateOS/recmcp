@@ -141,7 +141,8 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
         })),
         "files.read" => own(Box::new(Look {
             path: given(call, "path"),
-            from_line: call.number("from_line").map_or(1, u64::from),
+            // Not `Call::number`, which stops at 65535.
+            from_line: call.args()["from_line"].as_u64().unwrap_or(1),
             lines: call.number("lines").map_or(200, usize::from),
             folder_only: false,
         })),
@@ -302,7 +303,7 @@ fn number_in(
 }
 
 fn check_from_line(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
-    number_in(op, argument, value, u64::from(u16::MAX))
+    number_in(op, argument, value, u64::MAX / 2)
 }
 
 fn check_lines(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
@@ -524,7 +525,8 @@ impl Own for Processes {
             .flatten()
             .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
             .collect();
-        pids.sort_unstable();
+        // The newest first: what was just started is what is looked for.
+        pids.sort_unstable_by(|a, b| b.cmp(a));
         let count = pids.len();
         let mut users: BTreeMap<u32, String> = BTreeMap::new();
         let mut listed = Vec::new();
@@ -1015,6 +1017,19 @@ fn read_text(
                     next = Some(number);
                     break;
                 }
+                // The rest of a long line is the same line.
+                while !line.ends_with(b"\n") && scanned <= SCAN_MAX {
+                    line.clear();
+                    let read = reader
+                        .by_ref()
+                        .take(LINE_MAX as u64 * 4)
+                        .read_until(b'\n', &mut line)
+                        .map_err(|error| failed(format!("{} cannot be read: {error}", at.display())))?;
+                    if read == 0 {
+                        break;
+                    }
+                    scanned += read as u64;
+                }
                 number += 1;
                 if scanned > SCAN_MAX {
                     next = Some(number);
@@ -1069,10 +1084,10 @@ fn open_parent(path: &str) -> Result<(OwnedFd, std::ffi::OsString, PathBuf), Fai
     let parent_text = parent.to_string_lossy().into_owned();
     match open_path(&parent_text)? {
         Found::Folder { fd, at } => Ok((fd, name.clone(), at.join(name))),
-        Found::Link { at, leads_to } => Err(Failure::new(
+        Found::Link { at, .. } => Err(Failure::new(
             FailureKind::Refused,
             format!(
-                "{} is a link to {leads_to}. Nothing is written through a link: name the place it leads to if you mean that one.",
+                "{} is a link. Nothing is written through a link: name the place it leads to if you mean that one.",
                 at.display()
             ),
         )),
@@ -1109,18 +1124,10 @@ pub fn write_plan(path: &str, expect: Option<&str>) -> Result<WritePlan, Failure
     match stat.st_mode & libc::S_IFMT {
         libc::S_IFREG => {}
         libc::S_IFLNK => {
-            let link = unsafe {
-                libc::openat(dir.as_raw_fd(), c_name.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            };
-            let to = if link >= 0 {
-                leads_to(own_fd(link).as_raw_fd())
-            } else {
-                "somewhere".to_string()
-            };
             return Err(Failure::new(
                 FailureKind::Refused,
                 format!(
-                    "{} is a link to {to}. Nothing is written through a link: name the place it leads to if you mean that one.",
+                    "{} is a link. Nothing is written through a link: name the place it leads to if you mean that one.",
                     at.display()
                 ),
             ));
@@ -1379,6 +1386,12 @@ impl Own for Containerfile {
                 ));
             }
             programs.push((name.to_string(), version, source.map(str::to_string)));
+        }
+        for wanted in &self.names {
+            let name = wanted.rsplit(':').next().unwrap_or(wanted);
+            if !installed["packages"].as_array().into_iter().flatten().any(|package| package["name"].as_str() == Some(name)) {
+                left_out.push(json!({"name": wanted, "why": "it is not installed here"}));
+            }
         }
         programs.sort();
         let release = os_release();

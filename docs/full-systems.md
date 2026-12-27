@@ -56,10 +56,10 @@ and one computer per server, and it calls no model.
   an account of its own, such as `postgres`, and first-time files. Those are there
   at once and stay when the root is copied again. They come from the system's
   recipes, which `prepare` does not let the agent write.
-- Recipe runs a system recipe again from the paths and with the options it has on
-  record. So the helper refuses while somebody other than root can write to one of
-  them, for instance after a person installed for everyone from a folder in their
-  home, and for options it cannot judge, such as `--define`.
+- Recipe runs a system recipe by its path: from a source folder of the system,
+  from its own store, and for an update from the folder the package came from. So
+  the helper refuses while somebody other than root can write to one of them, for
+  instance after a person installed for everyone from a folder in their home.
 - With two roots, the helper has recab save the settings in `/etc` (`recab
   settings save`) before a lasting change of services or the firewall, when it
   made none in the last hour. Where the save fails, nothing is changed. The
@@ -109,9 +109,9 @@ refusal names the command (`src/limits.rs`):
   with the person. A root that only lacks changes of the running system starts
   with `older`, after a question that names them.
 - **A restart** is refused while a change is going on, also one the person started
-  in a terminal: the helper takes the locks of recab and Recipe and holds them
-  until the restart. It is refused in the first two minutes after a start too, so
-  that no program can keep the computer restarting.
+  in a terminal: the helper takes the locks of recab, Recipe and recupdate and
+  holds them until the restart. It is refused in the first two minutes after a
+  start too, so that no program can keep the computer restarting.
 - **The firewall** opens and closes what `recfirewall change` does: a port or a
   range, for private addresses, everyone or listed addresses. It makes no other
   rules and no forwards.
@@ -185,7 +185,7 @@ On a one-root installation 2 to 4 are replaced by the fact that a change for
 everyone is made in the running system, after a question.
 
 Every refusal names the way on. Without a grant, it gives the person the exact
-command, and the page of the web console or the app that does the same.
+command.
 
 **An update, start to end:** `system` shows a newer release. `prepare_root`
 installs it into the spare root and follows the run. recab then starts that root
@@ -209,7 +209,7 @@ that hangs very early still needs the power button.
   computer or touches a service.
 
 Each run records the account, the level and whether a person was asked; the last is
-what the caller says. recweb and the desktop apps show the same runs.
+what the caller says. recweb shows the same runs.
 
 ## 6. What recagent runs
 

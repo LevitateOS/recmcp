@@ -16,7 +16,7 @@ use super::{
 use crate::ask::{in_terminal, ConfirmedBy, Question};
 use crate::grant::{self, Roots};
 use crate::ops;
-use crate::{helper, limits, mcp, run};
+use crate::{helper, host, limits, mcp, run};
 use serde_json::{json, Value};
 
 /// One change that may be asked about: its operation and checked arguments. An
@@ -302,7 +302,7 @@ fn ends_with(unit: &str) -> Option<&'static str> {
 
 pub(super) fn service(arguments: &Value, caller: &Caller) -> Out {
     let a = args(arguments, "service", &["action", "name"])?;
-    let action = a.need("action")?.to_string();
+    let mut action = a.need("action")?.to_string();
     let name = a.need("name")?.to_string();
     let op = op_named(caller, "services.do")?;
     ops::check(
@@ -312,6 +312,10 @@ pub(super) fn service(arguments: &Value, caller: &Caller) -> Out {
     )?;
     let unit = limits::service(&action, &name, crate::account::euid())?;
     let id = unit.unit;
+    // Decided here, so that the question names the command that runs.
+    if unit.crashed {
+        action = "restart".to_string();
+    }
     let plan = may(caller, "services.do", json!({"action": action, "unit": id}))?;
     let running = unit.active == "active";
     let at_start = match unit.enabled.as_str() {
@@ -403,7 +407,7 @@ pub(super) fn service(arguments: &Value, caller: &Caller) -> Out {
     let (_, confirmed) = ask_and_do(caller, "service", plan, told, yes, no)?;
     let mut lines = vec![format!(
         "`{}` went well.",
-        crate::host::service_command(&action, &id)
+        host::service_command(&action, &id)
     )];
     lines.push(format!("`logs` with `service` `{id}` shows what it says."));
     done(&lines, confirmed, &action)

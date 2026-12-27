@@ -68,7 +68,7 @@ export const page = {
     const count = Number(data.count) || all.length;
     const root = stack(notice());
     root.append(el("div", { class: "hd" }, el("div", {}, el("h1", {}, "Processes"),
-      el("p", {}, count ? `${counted(count, "process", "processes")} in this container${count > all.length ? `; the first ${all.length} are listed` : ""}.` : "Nothing is listed."))));
+      el("p", {}, count ? `${counted(count, "process", "processes")} in this container${count > all.length ? `; the newest ${all.length} are listed` : ""}.` : "Nothing is listed."))));
 
     root.append(el("h2", {}, "Started here"));
     const mine = el("section", { class: "panel rows" });

@@ -178,6 +178,8 @@ pub enum OutputLine {
 pub struct RunEnd {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<i32>,
+    /// The signal that ended it. When nobody asked it to stop, `code` is set
+    /// too, to 128 and the signal, as a shell gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
     /// Unix seconds.

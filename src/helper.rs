@@ -357,7 +357,7 @@ struct Restart {
     read: ops::Read,
     asked: Do,
     uid: u32,
-    _locks: (File, (Option<File>, File)),
+    _locks: (File, (Option<File>, File, File)),
 }
 
 /// A command that goes on although its answer was due. Until it has ended
@@ -576,12 +576,13 @@ fn pass_on_apart(uid: u32, request: &[u8]) -> Result<Vec<u8>, Failure> {
     Err(failed("The helper ended without an answer. What was asked for may have started: look at the list of runs before you ask again."))
 }
 
-/// Whether the request is one of the reads of both roots in full.
+/// Whether the request is one that reads both roots in full, or a change of the
+/// firewall.
 fn takes_long(request: &[u8]) -> bool {
     matches!(
         serde_json::from_slice(request),
         // recfirewall has its own waits, longer than [`ANSWERING`].
-        Ok(Request::Do(Do { op, .. })) if op == "recab.changes" || op == "recab.copy-plan" || op == "firewall.change"
+        Ok(Request::Do(Do { op, .. })) if op == "recab.changes" || op == "recab.copy-plan" || op == "recab.boot-other" || op == "firewall.change"
     )
 }
 
@@ -633,7 +634,7 @@ fn covered(uid: u32, name: &str, args: &Value) -> Result<(&'static Op, Grant), F
             } else if THEIRS.iter().any(|key| args.get(key).is_some()) {
                 note(
                     uid,
-                    &format!("{} refused, with {args}: {}", shown(name), failure.text),
+                    &format!("{} refused, with {}: {}", shown(name), logged(args), cut(&failure.text)),
                 );
             }
         })
@@ -642,8 +643,27 @@ fn covered(uid: u32, name: &str, args: &Value) -> Result<(&'static Op, Grant), F
 fn refusal(uid: u32, name: &str, args: &Value) {
     note(
         uid,
-        &format!("{} refused for lack of a grant, with {args}", shown(name)),
+        &format!("{} refused for lack of a grant, with {}", shown(name), logged(args)),
     );
+}
+
+/// The arguments of a refused request as the log takes them: a recipe's text
+/// as its length and checksum, and the whole cut short.
+fn logged(args: &Value) -> String {
+    let mut args = args.clone();
+    if let Some(text) = args.get_mut("text") {
+        if let Some(said) = text.as_str() {
+            *text = json!(format!("{} bytes, sha256 {}", said.len(), ops::container::sha256_hex(said.as_bytes())));
+        }
+    }
+    cut(&args.to_string())
+}
+
+fn cut(text: &str) -> String {
+    match text.char_indices().nth(500) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
 }
 
 /// The one request: a line of a limited length, in a limited time.
@@ -722,7 +742,7 @@ fn carry_out(asked: Do, uid: u32) -> Result<Done, Failure> {
     let lock = fits(op, &asked.args, &prepared, uid).inspect_err(|failure| {
         note(
             uid,
-            &format!("{} refused, with {}: {}", op.name, asked.args, failure.text),
+            &format!("{} refused, with {}: {}", op.name, logged(&asked.args), cut(&failure.text)),
         );
     })?;
     // The checks took their time, and the grant may be gone by now.
@@ -758,7 +778,7 @@ fn carry_out(asked: Do, uid: u32) -> Result<Done, Failure> {
                 let ran = save_settings(uid, &context).inspect_err(|failure| {
                     note(
                         uid,
-                        &format!("{} refused, with {}: {}", op.name, asked.args, failure.text),
+                        &format!("{} refused, with {}: {}", op.name, logged(&asked.args), cut(&failure.text)),
                     );
                 })?;
                 // The save took its time, too.
@@ -1040,12 +1060,11 @@ fn spare_root() -> Result<(), Failure> {
 /// That every recipe Recipe may run for this is root's alone.
 ///
 /// Recipe runs a recipe of the system by its path, as it finds it: from a
-/// source that is a folder, from its own store, again from where an earlier
-/// change came from when a copy or an update puts that change into the new
-/// root, and from where an installed package came from. A
-/// person who once installed from their home left such a path behind, and
-/// their agent can write there: what it put in would run in the next root as
-/// root, or in the running one where there is no other.
+/// source that is a folder, from its own store, and for an update from where
+/// the installed package came from. A person who once installed from their
+/// home left such a path behind, and their agent can write there: what it put
+/// in would run in the next root as root, or in the running one where there is
+/// no other.
 fn only_roots_recipes(roots: Roots, updated: &[&str]) -> Result<(), Failure> {
     let no = |text: String| refused(format!("Nothing was changed: {text}"));
     let mut sources = BTreeMap::new();
@@ -1087,38 +1106,6 @@ fn only_roots_recipes(roots: Roots, updated: &[&str]) -> Result<(), Failure> {
         no(format!("{why}, and the system's own recipes are there. The person can give that back to root, or do this themselves with {with}."))
     })?;
 
-    /// `other-root.json`: what Recipe writes again after a copy.
-    #[derive(Deserialize)]
-    struct Record {
-        changes: Vec<Change>,
-    }
-    #[derive(Deserialize)]
-    struct Change {
-        package: String,
-        recipe: Option<PathBuf>,
-        #[serde(default)]
-        producer_args: Vec<String>,
-    }
-    let again = format!("The person can install it again from a source of the system, or do this themselves with {with}.");
-    // With one root nothing is ever copied over, and Recipe keeps no such record.
-    let record: Option<Record> = match roots {
-        Roots::Two => roots_json(&Path::new(STORE).join("other-root.json"))
-            .map_err(|why| no(format!("{why}. {again}")))?,
-        Roots::One => None,
-    };
-    for change in record.into_iter().flat_map(|record| record.changes) {
-        let package = &change.package;
-        let recorded = recorded_paths(&change.producer_args).map_err(|why| {
-            no(format!("Recipe would install `{package}` in the spare root again as it was installed before, and {why}. {again}"))
-        })?;
-        let recipe = change.recipe.as_deref().and_then(Path::parent);
-        for path in recorded.into_iter().chain(recipe) {
-            only_roots(path).map_err(|why| {
-                no(format!("Recipe would install `{package}` in the spare root again with a path on record, and {why}. {again}"))
-            })?;
-        }
-    }
-
     if updated.is_empty() {
         return Ok(());
     }
@@ -1130,6 +1117,7 @@ fn only_roots_recipes(roots: Roots, updated: &[&str]) -> Result<(), Failure> {
     struct Package {
         recipe: PathBuf,
     }
+    let again = format!("The person can install it again from a source of the system, or do this themselves with {with}.");
     let root = match roots {
         Roots::Two => SPARE,
         Roots::One => "/",
@@ -1151,47 +1139,6 @@ fn only_roots_recipes(roots: Roots, updated: &[&str]) -> Result<(), Failure> {
         }
     }
     Ok(())
-}
-
-/// The paths in the options Recipe recorded for a change, which it runs with
-/// again: those it reads from, and the file it writes its progress to. Of the
-/// other options only those pass that can name neither a file nor an address;
-/// a `--define` is for the recipe to read as it likes.
-fn recorded_paths(options: &[String]) -> Result<Vec<&Path>, String> {
-    let mut paths = Vec::new();
-    let mut options = options.iter().map(String::as_str);
-    while let Some(option) = options.next() {
-        let value = match option {
-            "--no-network" | "--any-libc" | "--any-system" | "--no-persist-state"
-            | "--exact-identity" | "--machine-events" => continue,
-            "--target-os"
-            | "--target-arch"
-            | "--jobs"
-            | "--execution"
-            | "--timeout-secs"
-            | "--memory-mib"
-            | "--storage-max-objects"
-            | "--storage-max-bytes"
-            | "--network-max-bytes"
-            | "--recipes-path"
-            | "--input"
-            | "--progress-file" => options.next(),
-            _ => {
-                return Err(format!(
-                    "that was with `{}`, which this recmcp does not repeat for an agent",
-                    shown(option)
-                ))
-            }
-        };
-        let path = match (option, value) {
-            (_, None) => return Err(format!("the value of its `{option}` is missing")),
-            ("--recipes-path" | "--progress-file", path) => path,
-            ("--input", Some(input)) => input.split_once('=').map(|(_, path)| path),
-            _ => continue,
-        };
-        paths.push(Path::new(path.ok_or("its `--input` names no path")?));
-    }
-    Ok(paths)
 }
 
 /// A JSON file of root's; None where there is none.

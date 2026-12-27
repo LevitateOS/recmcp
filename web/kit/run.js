@@ -126,10 +126,32 @@ export function runView(ids, { records = [] } = {}) {
   }
   const several = list.length > 1;
   const group = several ? { controls: [], repaint: () => {} } : null;
-  const blocks = list.map((id) => drawRun(id, { record: records.find((run) => run && run.id === id) || null, several, group }));
+  const turn = turns(FOLLOWS);
+  const blocks = list.map((id) => drawRun(id, { record: records.find((run) => run && run.id === id) || null, several, group, turn }));
   if (several) page.append(groupBar(group, list.length));
   for (const block of blocks) page.append(block);
   return page;
+}
+
+// A browser opens about six connections to one server, and Stop and every
+// other page need one too: so many runs are followed at once.
+const FOLLOWS = 4;
+
+// `turn(work)` runs `work` when fewer than `count` others run.
+function turns(count) {
+  let free = count;
+  const waiting = [];
+  return async (work) => {
+    if (free > 0) free -= 1;
+    else await new Promise((resolve) => waiting.push(resolve));
+    try {
+      return await work();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else free += 1;
+    }
+  };
 }
 
 // One Stop for the page: it stops every run that still goes.
@@ -156,7 +178,18 @@ function groupBar(group, count) {
     problemText = "";
     group.repaint();
     try {
-      for (const one of group.controls.filter((each) => each.going())) await one.stop();
+      // One that ended meanwhile, or cannot be stopped, leaves none of the
+      // others going. A password that was turned down is not asked for again.
+      let first = null;
+      for (const one of group.controls.filter((each) => each.going())) {
+        try {
+          await one.stop();
+        } catch (failure) {
+          if (failure && failure.kind === "cancelled") throw failure;
+          first = first || failure;
+        }
+      }
+      if (first) throw first;
     } catch (failure) {
       stopping = false;
       problemText =
@@ -179,7 +212,7 @@ function letter(text) {
   return first ? first.toUpperCase() : "?";
 }
 
-function drawRun(id, { record, several, group }) {
+function drawRun(id, { record, several, group, turn }) {
   const block = el("section", { class: "runblock" });
   const abort = new AbortController();
   track(abort);
@@ -497,6 +530,9 @@ function drawRun(id, { record, several, group }) {
       case "note":
         state.note = String(event.text || "");
         break;
+      case "not_connected":
+        addLine(`${event.package} brings ${event.path}, which has no effect here: ${event.why}.`);
+        break;
       case "done":
         // The command's last word, not the process's: Stop stays until the run
         // itself ends, and the result is the run's own answer.
@@ -535,17 +571,22 @@ function drawRun(id, { record, several, group }) {
   function addLine(text) {
     const line = plain(String(text ?? ""));
     if (!line.trim()) return;
-    // A command may pass Recipe's events and its own error on as JSON lines: they
-    // are read as events, not shown (its error is said once, by the failure).
-    const object = eventLine(line);
-    if (object) {
-      onEvent(object);
-      return;
+    // What a command line prints is text, however it looks: Recipe's messages
+    // that it passes on are shown as they are.
+    if (!(record && record.op === "command.run")) {
+      // A change may pass Recipe's events and its own error on as JSON lines:
+      // they are read as events, not shown (its error is said once, by the
+      // failure).
+      const object = eventLine(line);
+      if (object) {
+        onEvent(object);
+        return;
+      }
+      // recipe says what went wrong in a plain `Error:` line, and where its log is.
+      if (line.startsWith("Error:") && !state.failure.reason) state.failure.reason = line.slice(6).trim();
+      const logged = DIAGNOSTICS.exec(line);
+      if (logged) state.log = logged[1];
     }
-    // recipe says what went wrong in a plain `Error:` line, and where its log is.
-    if (line.startsWith("Error:") && !state.failure.reason) state.failure.reason = line.slice(6).trim();
-    const logged = DIAGNOSTICS.exec(line);
-    if (logged) state.log = logged[1];
     state.lines.push(line);
     waiting.push(line);
     if (!flushing) flushing = requestAnimationFrame(flush);
@@ -589,20 +630,20 @@ function drawRun(id, { record, several, group }) {
   // ---- the end -------------------------------------------------------------
 
   function describeEnd(end) {
-    if (typeof end.code === "number") return `It ended with exit code ${end.code}.`;
     if (typeof end.signal === "number") return `It was ended by signal ${end.signal}.`;
+    if (typeof end.code === "number") return `It ended with exit code ${end.code}.`;
     return "It has no end.";
   }
 
   // Run::onFinished's rule: recipe's `cancelled` failure, the class `stopped`
-  // of others, the codes 23 and 143, or a kill by signal 15.
+  // of others, the code 143, recab's code 23, or a kill by signal 15.
   // Never because Stop was pressed alone: a run that failed on its own after
   // Stop shows what really happened.
   function wasStopped(end, answer, asked) {
     const failure = state.failure;
     return (
       end.code === 143 ||
-      end.code === 23 ||
+      (end.code === 23 && String(record && record.op).startsWith("recab.")) ||
       end.signal === 15 ||
       (asked && typeof end.signal === "number") ||
       failure.category === "cancelled" ||
@@ -834,9 +875,11 @@ function drawRun(id, { record, several, group }) {
   refresh();
 
   let heardAt = Date.now();
+  // Until this run's turn to be followed: nothing is heard of it yet.
+  let queued = false;
   const quietTimer = setInterval(() => {
     const seconds = Math.floor((Date.now() - heardAt) / 10000) * 10;
-    if (state.done || seconds < 20) {
+    if (queued || state.done || seconds < 20) {
       quiet.hidden = true;
       return;
     }
@@ -889,7 +932,22 @@ function drawRun(id, { record, several, group }) {
     }
   }
 
-  followRun()
+  // A run that has ended answers at once, so it waits for no other.
+  const followed = record && record.end ? followRun() : waitThenFollow();
+
+  function waitThenFollow() {
+    queued = true;
+    connection.textContent = "This run is shown once another one on this page has ended.";
+    connection.hidden = false;
+    return turn(() => {
+      queued = false;
+      connection.hidden = true;
+      heardAt = Date.now();
+      return followRun();
+    });
+  }
+
+  followed
     .then((end) => {
       if (end && !abort.signal.aborted) finish(end);
     })

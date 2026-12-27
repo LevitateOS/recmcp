@@ -236,7 +236,8 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
                 }
             }
             arguments.push("--json".to_string());
-            read(&programs.recab, arguments, Single::Json(Schema::Version(1)))
+            // recab compares both roots before it picks the other one.
+            comparison(&programs.recab, arguments, 1)
         }
         "recab.keep" => read(
             &programs.recab,

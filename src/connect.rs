@@ -423,7 +423,11 @@ pub fn main(asked: Asked) -> anyhow::Result<()> {
                     if asked.again && failed_before.is_empty() {
                         state.removed.retain(|id| id != agent.id());
                     }
-                    connect_one(&context, &mut state, agent)
+                    let again = asked.again && agent == Agent::Codex;
+                    match again.then(|| switch_codex_on(&context)) {
+                        Some(Err(why)) => Line::Wrong(format!("left alone: {why}")),
+                        _ => connect_one(&context, &mut state, agent),
+                    }
                 };
                 match line {
                     Line::Quiet(text) => {
@@ -798,6 +802,33 @@ fn connect_one(context: &Account, state: &mut State, agent: Agent) -> Line {
             }
         }
     }
+}
+
+/// For `--again`: take out the table that `--remove` writes, which only
+/// switches the system's entry off. A table that says more stays.
+fn switch_codex_on(context: &Account) -> Result<(), String> {
+    let name = context.name.as_str();
+    let ours = |text: &str| -> Option<toml::Table> {
+        let parsed = text.parse::<toml::Table>().ok()?;
+        parsed.get("mcp_servers")?.as_table()?.get(name)?.as_table().cloned()
+    };
+    let system = std::fs::read_to_string(CODEX_SYSTEM_FILE).ok();
+    if system.as_deref().and_then(ours).is_none() {
+        return Ok(());
+    }
+    // By hand: `codex mcp remove` does not read a table without a command.
+    edit_file(&codex_file(context), |old| {
+        let Some(old) = old else { return Ok(None) };
+        let only_off = ours(old).is_some_and(|table| {
+            table.len() == 1
+                && table.get("enabled").and_then(toml::Value::as_bool) == Some(false)
+        });
+        if !only_off {
+            return Ok(None);
+        }
+        let written = format!("[mcp_servers.{name}]\nenabled = false\n");
+        Ok(Some(old.replacen(&written, "", 1)))
+    })
 }
 
 fn remove_one(context: &Account, state: &mut State, agent: Agent) -> Line {

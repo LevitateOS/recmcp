@@ -219,13 +219,17 @@ export const page = {
     };
 
     const readRecipe = async () => {
+      let answer = null;
+      let problem = "";
       try {
-        code = await ask("recipe.read", { name: named }, { auto: false });
-        codeProblem = "";
+        answer = await ask("recipe.read", { name: named }, { auto: false });
       } catch (error) {
-        code = null;
-        codeProblem = refusalText(error);
+        problem = refusalText(error);
       }
+      // Another program was opened while this one's recipe was on the way.
+      if (seen !== name) return;
+      code = answer;
+      codeProblem = problem;
       show();
     };
 

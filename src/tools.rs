@@ -345,8 +345,8 @@ const WRITTEN: &[Tool] = &[
         },
         output: || out(json!({
             "name": {"type": "string"}, "version": {"type": "string"}, "source": {"type": "string"}, "sha256": {"type": "string"},
-            "does": {"type": "string"}, "programs": {"type": "array", "items": {"type": "string"}}, "keeps": {"type": "array", "items": {"type": "string"}},
-            "homepage": {"type": "string"}, "license": {"type": "string"}, "why_not": {"type": "string"},
+            "programs": {"type": "array", "items": {"type": "string"}},
+            "why_not": {"type": "string"},
             "uses": {"type": "object"}, "new_since_installed": {"type": "array"}
         }), &["name", "version", "uses"]),
         run: read_recipe,
@@ -664,7 +664,7 @@ const WRITTEN: &[Tool] = &[
     Tool {
         name: "undo_settings",
         title: "Set a setting back",
-        description: "Sets one file in /etc back to what the system ships, at the next start, with recab. The changed file is moved aside, not deleted. The person is asked first. It needs the level `change` (`sudo recmcp allow change`), and a computer with two roots. It covers how the system looks and sounds, its language, keyboard and time, such as /etc/chrony.conf or /etc/locale.conf. Every other file stays with the person, because it can decide who gets in or what root runs: `sudo recab settings reset /etc/FILE`. So does bringing back the whole /etc from before an update: `sudo recab status` names the saved ones, and `sudo recab settings restore NAME` brings one back.",
+        description: "Sets one file in /etc back to what the system ships, at the next start, with recab. The changed file is moved aside, not deleted. The person is asked first. It needs the level `change` (`sudo recmcp allow change`), and a computer with two roots. It covers how the system looks and sounds, its language, keyboard and time, such as /etc/chrony.conf (on AcornOS /etc/chrony/chrony.conf) or /etc/locale.conf. Every other file stays with the person, because it can decide who gets in or what root runs: `sudo recab settings reset /etc/FILE`. So does bringing back the whole /etc from before an update: `sudo recab status` names the saved ones, and `sudo recab settings restore NAME` brings one back.",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -672,7 +672,7 @@ const WRITTEN: &[Tool] = &[
         destructive: true,
         idempotent: true,
         open_world: false,
-        input: || obj(json!({"path": text_schema("The whole path of the file, as /etc/chrony.conf.")}), &["path"]),
+        input: || obj(json!({"path": text_schema("The whole path of the file, as /etc/hostname.")}), &["path"]),
         output: changed,
         run: change::undo_settings,
     },
@@ -739,7 +739,7 @@ const WRITTEN: &[Tool] = &[
                     "from": {
                         "anyOf": [
                             {"type": "string"},
-                            {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 64}
+                            {"type": "array", "items": {"type": "string"}, "minItems": 1}
                         ],
                         "description": "Who may connect; needed for `open`, and there is no default. `private`: devices with private addresses, which is the network the computer is in, at home and also in a café. `anywhere`: every network the computer is in, also the internet if it reaches the computer. `multicast`: udp only, discovery on the network such as mDNS. Or addresses, one or a list: [\"192.168.1.20\", \"10.8.0.0/24\", \"fd00::/64\"]. A name of a network is not taken."
                     },
@@ -2457,8 +2457,11 @@ fn why_it_failed(listed: &ListedRun) -> (String, String) {
         }
     }
     let ours = match listed.end.as_ref() {
-        Some(end) if end.signal.is_some() => "It was stopped.".to_string(),
-        Some(end) => format!("It ended with exit code {}.", end.code.unwrap_or(-1)),
+        Some(end) => match (end.signal, end.code) {
+            (Some(_), None) => "It was stopped.".to_string(),
+            (Some(signal), Some(_)) => format!("It was ended by signal {signal}, which nobody here asked for: it crashed, or the system or somebody else ended it."),
+            (None, code) => format!("It ended with exit code {}.", code.unwrap_or(-1)),
+        },
         None => "It was cut off.".to_string(),
     };
     (ours, String::new())
@@ -2908,7 +2911,7 @@ pub(crate) fn run_facts(listed: &ListedRun) -> Value {
         "running"
     } else {
         match &listed.end {
-            Some(end) if end.signal.is_some() || says_stopped(record, end) => "stopped",
+            Some(end) if (end.signal.is_some() && end.code.is_none()) || says_stopped(record, end) => "stopped",
             Some(end) if end.code == Some(0) => "finished",
             Some(end) if end.code == Some(143) || end.code == Some(130) => "stopped",
             Some(_) => "failed",
@@ -2941,8 +2944,9 @@ pub(crate) fn run_facts(listed: &ListedRun) -> Value {
         }
     }
     if state == "failed" {
-        let (ours, theirs) = why_it_failed(listed);
-        facts["why"] = json!(format!("{ours} {theirs}").trim());
+        let (ours, _) = why_it_failed(listed);
+        // Ours only: what Recipe says stands marked in the words.
+        facts["why"] = json!(ours);
     }
     facts
 }
@@ -3019,6 +3023,11 @@ fn step_of(listed: &ListedRun) -> (Option<String>, Option<Value>) {
 /// A run in one line: what it does, its state, and how far it is.
 fn head_words(listed: &ListedRun, facts: &Value, step: &Option<String>, progress: &Option<Value>) -> String {
     let mut head = format!("Run {}: {}. {}", listed.record.id, word(&listed.record.title, 120), state_words(facts));
+    if let Some(signal) = listed.end.as_ref().and_then(|end| end.signal) {
+        if facts["state"] == "failed" {
+            head.push_str(&format!(" Signal {signal} ended it, which nobody here asked for."));
+        }
+    }
     if let Some(step) = step {
         if facts["state"] == "running" {
             head.push_str(&format!(" Step: {}.", step.trim_end_matches('.')));
@@ -3105,6 +3114,24 @@ fn render_line(line: &OutputLine, recipes: bool) -> Option<(u64, String)> {
                 ),
             )),
             Some("failed") => Some((*n, format!("Failed: {}", text_of(event, "reason")))),
+            Some("not_connected") => Some((
+                *n,
+                format!(
+                    "{} brings {}, which has no effect here: {}.",
+                    text_of(event, "package"),
+                    text_of(event, "path"),
+                    text_of(event, "why")
+                ),
+            )),
+            Some("shadows") => Some((
+                *n,
+                format!(
+                    "{}'s '{}' now comes before {} on PATH.",
+                    text_of(event, "package"),
+                    text_of(event, "command"),
+                    text_of(event, "hidden")
+                ),
+            )),
             Some("plan") => {
                 let names: Vec<String> = event["recipes"]
                     .as_array()
@@ -3189,7 +3216,6 @@ fn run_view(id: &str, after: Option<u64>, wait: Duration, cancelled: &dyn Fn() -
         taken.push((*n, line));
     }
     let cut = taken.len() < shown.len();
-    let taken_nothing = taken.is_empty();
     let more = more || cut;
     // Everything up to `next` was shown or left out on purpose.
     let next = if cut { taken.last().map_or(after.unwrap_or(0), |(n, _)| *n) } else { next };
@@ -3223,16 +3249,25 @@ fn run_view(id: &str, after: Option<u64>, wait: Duration, cancelled: &dyn Fn() -
         let removed = listed.record.op.starts_with("recipe.remove");
         if outcome["ok"].as_bool() != Some(true) {
             doc.line(format!("{name}: {}", if state == "stopped" { "not done, the run was stopped." } else { "failed." }));
-            errors.push_str(&format!("{name}: {}\n", text_of(outcome, "error")));
+            let error = text_of(outcome, "error");
+            // Often it is among the lines above already.
+            if !error.is_empty() && !body.contains(error.trim()) {
+                errors.push_str(&format!("{name}: {error}\n"));
+            }
         } else if outcome["changed"].as_bool() == Some(false) {
             doc.line(format!("{name}: nothing to do{}.", if removed { ", it was not installed" } else { ", it was there already" }));
         } else {
             doc.line(format!("{name} {version}: done."));
         }
     }
-    // The run's own lines end with the same words.
-    if !errors.is_empty() && taken_nothing {
+    if !errors.is_empty() {
         doc.quoted("Recipe's errors", &errors, 2_000);
+    }
+    // What Recipe said of a program is not sent without its marks.
+    for outcome in facts.pointer_mut("/result/outcomes").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(fields) = outcome.as_object_mut() {
+            fields.remove("error");
+        }
     }
     reply(doc, facts)
 }
@@ -3337,7 +3372,12 @@ fn find_recipes(arguments: &Value, caller: &Caller) -> Out {
         matched.retain(|entry| text_of(entry, "name").as_str() > after);
     }
     let left = matched.len();
-    let page: Vec<&Value> = matched.into_iter().take(PAGE).collect();
+    // `after` is a name: the sources that share the last one stay on this page.
+    let mut size = PAGE.min(left);
+    while size > 0 && size < left && text_of(matched[size], "name") == text_of(matched[size - 1], "name") {
+        size += 1;
+    }
+    let page: Vec<&Value> = matched.into_iter().take(size).collect();
     let mut categories: BTreeMap<String, usize> = BTreeMap::new();
     if words.is_empty() && category.is_none() && after.is_none() {
         for entry in list["recipes"].as_array().into_iter().flatten() {
@@ -3498,12 +3538,13 @@ fn read_recipe(arguments: &Value, caller: &Caller) -> Out {
     };
     add("", &facts.description);
     add("", &facts.details);
+    add("Category: ", &facts.category);
     add("Commands it adds: ", &facts.programs.join(", "));
     add("Stays after removing: ", &facts.keeps.join(", "));
     add("Homepage: ", &facts.homepage);
     add("Licence: ", &facts.license);
     if !written.is_empty() {
-        doc.quoted(&format!("the recipe of {}", word(&facts.name, 60)), &written, 2_500);
+        doc.quoted(&format!("the recipe of {}", word(&facts.name, 60)), &written, 4_000);
     }
     doc.line("What its installation may use (it does not limit the program afterwards):");
     doc.line(format!(
@@ -3556,9 +3597,7 @@ fn read_recipe(arguments: &Value, caller: &Caller) -> Out {
     });
     let mut structured = json!({
         "name": facts.name, "version": facts.version, "source": facts.source, "sha256": facts.sha256,
-        "does": facts.details, "programs": facts.programs, "keeps": facts.keeps,
-        "homepage": facts.homepage, "license": facts.license, "category": facts.category,
-        "description": facts.description, "needs": facts.needs,
+        "programs": facts.programs, "needs": facts.needs,
         "uses": {
             "hosts": hosts, "download_max": facts.download_max, "memory": facts.memory_mib.map(|mib| mib * 1024 * 1024),
             "time": facts.timeout_secs, "starts_programs": facts.in_ginux,
@@ -3570,7 +3609,8 @@ fn read_recipe(arguments: &Value, caller: &Caller) -> Out {
     if let Some(list) = new_since {
         structured["new_since_installed"] = json!(list);
     }
-    // The text of the recipe is in the words, marked; it is not sent twice.
+    // The text of the recipe and what its author says of it are in the words,
+    // marked; they are not sent twice.
     reply(doc, structured)
 }
 
@@ -3779,20 +3819,25 @@ fn read_file(arguments: &Value, caller: &Caller) -> Out {
             }
         }
         Some("link") => {
-            doc.line(format!(
-                "{at} is a link. It leads to {}. Links are not followed: ask for that place if you want it.",
-                word(&text_of(&answer, "leads_to"), 300)
-            ));
+            doc.line(format!("{at} is a link. Links are not followed: ask for the place it leads to if you want it."));
+            doc.quoted(&format!("where the link {at} leads"), &word(&text_of(&answer, "leads_to"), 300), 1_000);
         }
         _ => {
             doc.line(format!("{at} is a {}. It is not opened.", word(&text_of(&answer, "what"), 40)));
         }
     }
-    // The file's text is in the words, marked as a stranger's; it is not sent a
-    // second time.
+    // The file's text and where links lead are in the words, marked as a
+    // stranger's; they are not sent a second time.
     let mut answer = answer;
     if let Some(fields) = answer.as_object_mut() {
         fields.remove("text");
+        fields.remove("leads_to");
+    }
+    // `get_mut`: indexing would add the field to an answer without it.
+    for entry in answer.get_mut("entries").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(fields) = entry.as_object_mut() {
+            fields.remove("leads_to");
+        }
     }
     reply(doc, answer)
 }
@@ -3964,7 +4009,7 @@ fn container_tool(arguments: &Value, caller: &Caller) -> Out {
             let processes = read(caller, "container.processes", json!({}))?;
             doc.line(format!("{} processes run in this container.", processes["count"]));
             let mut block = String::new();
-            for process in processes["processes"].as_array().into_iter().flatten().take(60) {
+            for process in processes["processes"].as_array().into_iter().flatten() {
                 block.push_str(&format!(
                     "{} {} {} {}\n",
                     process["pid"],
@@ -3974,8 +4019,20 @@ fn container_tool(arguments: &Value, caller: &Caller) -> Out {
                 ));
             }
             doc.quoted("the command lines of the processes", &block, 8_000);
+            let listed = processes["processes"].as_array().map_or(0, Vec::len) as u64;
+            let older = processes["count"].as_u64().unwrap_or(0).saturating_sub(listed);
+            if older > 0 {
+                doc.line(format!("The newest are first; {older} older ones are not listed."));
+            }
+            let mut processes = processes;
             for each in processes["runs"].as_array().into_iter().flatten() {
                 doc.line(format!("Run under way: {} ({}).", text_of(each, "run"), word(&text_of(each, "title"), 80)));
+            }
+            // The command lines are in the words, marked.
+            for process in processes.get_mut("processes").and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(fields) = process.as_object_mut() {
+                    fields.remove("command");
+                }
             }
             structured = processes;
         }

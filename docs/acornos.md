@@ -59,6 +59,8 @@ refused until it has ended.
   stopped it.
 - **Changing** uses `rc-service NAME start|stop|restart` and
   `rc-update add|del NAME default`. `sshd` and `sshd.service` both work as a name.
+  `start` of a crashed service restarts it, because OpenRC still has it as
+  started.
 - **Kept for the person:** everything in the runlevels `sysinit`, `boot` and
   `shutdown`, and `syslog`, `klogd`, `dbus`, `elogind`, `polkit`, `auditd`,
   `crond`, `local`, `udev*`, `user*` and `rec*`. `rec*` holds recfirewall too.

@@ -9,7 +9,7 @@ import { el } from "../kit/dom.js";
 import { go } from "../kit/frame.js";
 import { copyForAgent, facts, head, panel, stack } from "../kit/panel.js";
 import { notice } from "../kit/before.js";
-import { bytes, counted, cut, list, mePackages, quiet, updateAsksMore, unqualified, when } from "../kit/words.js";
+import { bytes, counted, cut, list, mePackages, quiet, updateAsksMore, unqualified, lately } from "../kit/words.js";
 
 const IMAGE = "ghcr.io/levitateos/acornoci";
 
@@ -53,7 +53,7 @@ export const page = {
     const going = data.seen.filter((run) => run && run.running);
     // Runs that did not work, the last one of each name. A command that ends with a number is the agent's to look at.
     const failed = data.seen
-      .filter((run, at) => run && run.end && run.op !== "command.run" && run.end.code !== 0 && run.end.code !== 143 && run.end.signal === undefined
+      .filter((run, at) => run && run.end && run.op !== "command.run" && run.end.code !== undefined && run.end.code !== 0 && run.end.code !== 143
         && !data.seen.slice(0, at).some((later) => later.title === run.title && later.end))
       .slice(0, 3);
     const root = stack(notice());
@@ -108,7 +108,7 @@ export const page = {
       right.append(facts(done.map((entry) => {
         const verb = entry.what === "remove" ? "Removed" : entry.what === "update" ? "Updated" : "Installed";
         const version = entry.what === "remove" ? entry.from : entry.to;
-        return [when(entry.at).replace(/^.* at /, ""), `${verb} ${cut(entry.package, 60)}${version ? ` ${cut(version, 30)}` : ""}`];
+        return [lately(entry.at), `${verb} ${cut(entry.package, 60)}${version ? ` ${cut(version, 30)}` : ""}`];
       })));
       right.append(el("button", { class: "l", type: "button", style: "align-self:flex-start", onclick: () => go("/storage") }, "All of it"));
     } else {

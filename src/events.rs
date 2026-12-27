@@ -41,7 +41,7 @@ use crate::host::{self, as_admin, Init};
 use crate::mcp::Wrong;
 use crate::openrc;
 use crate::ops::system::{
-    crashed, failed_on_openrc, failed_units, unit_name, Programs, FAILED_SERVICES, OPS,
+    crashed_now, failed_on_openrc, failed_units, unit_name, Programs, FAILED_SERVICES, OPS,
 };
 use crate::ops::{self, Context, Ctx, Read};
 use crate::run::{unix_secs, utc};
@@ -1854,19 +1854,6 @@ fn waits(name: &str) -> bool {
     openrc::names_in(&scheduled)
         .iter()
         .any(|other| std::fs::symlink_metadata(scheduled.join(other).join(name)).is_ok())
-}
-
-/// The services whose program is gone.
-fn crashed_now() -> Result<BTreeSet<String>, Failure> {
-    #[derive(Debug)]
-    struct Crashed;
-    impl ops::Own for Crashed {
-        fn compose(&self, ctx: &Ctx) -> Result<Value, Failure> {
-            Ok(json!(crashed(ctx)?))
-        }
-    }
-    let names = Read::own(Crashed).read()?;
-    Ok(serde_json::from_value(names).unwrap_or_default())
 }
 
 impl Source for Openrc {

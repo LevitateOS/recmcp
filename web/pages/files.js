@@ -139,7 +139,8 @@ export const page = {
       const side = el("div", { class: "col", style: "width:100%" });
       const share = async () => {
         const path = join(folder, fileName);
-        const sentence = `Look at ${path} in ${data.container || "this container"}.`;
+        // Quoted, so that a name has a clear end and no line breaks.
+        const sentence = `Look at ${JSON.stringify(path)} in ${data.container || "this container"}.`;
         let taken = false;
         try {
           taken = Boolean(toAgent && (await toAgent(sentence)));

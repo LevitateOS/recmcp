@@ -21,6 +21,7 @@ use crate::helper::{roots_json, RECEIPT, STORE};
 use crate::host::{self, as_admin, service_command, Init};
 use crate::openrc::{self, Ties};
 use crate::ops::firewalld;
+use crate::ops::system::crashed_now;
 use crate::ops::{self, bad_request, failed};
 use crate::run;
 use crate::wire::{Failure, FailureKind};
@@ -67,6 +68,9 @@ pub(crate) struct Service {
     pub description: String,
     pub active: String,
     pub enabled: String,
+    /// It is to start, and OpenRC has it as started though its program is gone.
+    /// `start` does nothing with it, and a restart starts it.
+    pub crashed: bool,
 }
 
 /// Services nobody stops or starts under a grant, with what they are. Without
@@ -337,6 +341,7 @@ pub(crate) fn service(action: &str, unit: &str, caller: u32) -> Result<Service, 
         description: found.one("Description").to_string(),
         active: found.one("ActiveState").to_string(),
         enabled: found.one("UnitFileState").to_string(),
+        crashed: false,
     })
 }
 
@@ -748,6 +753,10 @@ fn service_on_openrc(action: &str, unit: &str) -> Result<Service, Failure> {
     let Some(name) = openrc::name_of(unit) else {
         return Err(refused(format!("Nothing was changed: `{shown}` is no name of a service that a grant reaches. `system` with `part` `services` lists them.")));
     };
+    // The tool `service` makes a restart of it, so it is held to what a
+    // restart is.
+    let crashed = action == "start" && crashed_now().is_ok_and(|names| names.contains(name));
+    let action = if crashed { "restart" } else { action };
     let in_terminal = format!(
         "The person can do it in a terminal: `{}`.",
         as_admin(&service_command(action, name))
@@ -793,12 +802,16 @@ fn service_on_openrc(action: &str, unit: &str) -> Result<Service, Failure> {
     if let Some(ties) = ties {
         along_on_openrc(action, name, &ties, &recorded).map_err(no)?;
     }
-    let (active, _) = openrc::state(name, &openrc::Failures::default());
+    let (mut active, _) = openrc::state(name, &openrc::Failures::default());
+    if crashed {
+        active = "failed";
+    }
     Ok(Service {
         unit: name.to_string(),
         description: openrc::description(name),
         active: active.to_string(),
         enabled: openrc::enabled(name).to_string(),
+        crashed,
     })
 }
 
@@ -1161,6 +1174,8 @@ const OPEN: &[&str] = &[
     // a pool and lets nobody ask.
     "adjtime",
     "chrony.conf",
+    "chrony/chrony.conf",
+    "conf.d/loadkeys",
     "locale.conf",
     "localtime",
     "timezone",
@@ -1248,7 +1263,7 @@ pub(crate) fn setting(path: &str) -> Result<(), Failure> {
         }
         _ => {
             return Err(bad_request(
-                "`path` is the whole path of one file in /etc, as /etc/chrony.conf.",
+                "`path` is the whole path of one file in /etc, as /etc/hostname.",
             ))
         }
     };
@@ -1476,14 +1491,39 @@ fn recipe_rests() -> Result<File, Failure> {
     Err(refused("Nothing was changed: Recipe is changing the software of this system, started in a terminal or by the system. Ask again when it has ended."))
 }
 
-/// Both locks, so that from here to the restart nobody begins to write to
+/// recupdate's lock, which `recupdate apply` holds to its end: its last part,
+/// which puts the new kernel in place, holds neither of the two others. Made
+/// where it is not there yet, readable as recupdate makes it.
+fn recupdate_rests() -> Result<File, Failure> {
+    const LOCK: &str = "/run/lock/recupdate-apply.lock";
+    let not = |why: &dyn Display| failed(format!("Nothing was changed: {LOCK}: {why}."));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(LOCK)
+        .map_err(|error| not(&error))?;
+    if !file.metadata().is_ok_and(|about| about.is_file()) {
+        return Err(not(&"it is no ordinary file"));
+    }
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(file);
+    }
+    Err(refused("Nothing was changed: `recupdate apply` is installing a release. Ask again when it has ended."))
+}
+
+/// All three locks, so that from here to the restart nobody begins to write to
 /// either root.
-pub(crate) fn all_rests() -> Result<(Option<File>, File), Failure> {
+pub(crate) fn all_rests() -> Result<(Option<File>, File, File), Failure> {
+    let recupdate = recupdate_rests()?;
     let recab = match roots() {
         Ok(Roots::One) => nobody_writes()?,
         _ => Some(nobody_begins()?),
     };
-    Ok((recab, recipe_rests()?))
+    Ok((recab, recipe_rests()?, recupdate))
 }
 
 /// How long the answer has to reach the person before the restart.

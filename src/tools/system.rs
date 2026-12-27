@@ -143,7 +143,10 @@ fn at_once(caller: &Caller, op: &Op, args: &Value, names: &[String]) -> Result<Q
     let (facts, named) = super::gather(caller, &world, &wanted)?;
     super::runnable(&facts, named)?;
     let new = super::new_in(&read(caller, "recipe.updates", json!({"place": "everyone"}))?);
-    super::fetch_question(verb, &whole, &facts, named, &new, &format!("{command}\n{NO_WAY_BACK}"))
+    // Recipe takes no approval with `--system`, so the facts are not tied to
+    // what runs.
+    const AS_IT_STANDS: &str = "Recipe takes the recipe as it stands when the install starts.";
+    super::fetch_question(verb, &whole, &facts, named, &new, &format!("{command}\n{NO_WAY_BACK}\n{AS_IT_STANDS}"))
 }
 
 /// Where a change for everyone goes, for its answer.
@@ -823,15 +826,20 @@ pub(super) fn system(arguments: &Value, caller: &Caller) -> Out {
     }
 
     let mut found: Vec<(&str, Found)> = Vec::new();
+    // The release serial of an update that waits in the spare root.
+    let mut waiting: Option<u64> = None;
     if only.is_none() {
         let about = read(caller, "system.about", json!({})).map_err(why);
         found.push(("System", about.map(|about| about_part(&about, &mut failed_units))));
     }
     if wants("roots") {
-        found.push(("Roots", roots_part(caller, &standing, full, &mut attention)));
+        found.push(("Roots", roots_part(caller, &standing, full, &mut attention, &mut waiting)));
     }
     if wants("release") {
-        found.push(("Release", release_part(caller, full, &mut attention)));
+        if !wants("roots") && grant::roots() == Ok(Roots::Two) {
+            waiting = status(caller, &standing).ok().and_then(|s| waiting_update(&s));
+        }
+        found.push(("Release", release_part(caller, full, waiting, &mut attention)));
     }
     if wants("boot") {
         found.push(("Boot", boot_part(caller, &standing, full, &mut attention)));
@@ -982,7 +990,16 @@ fn about_part(about: &Value, failed: &mut Vec<String>) -> Vec<String> {
     lines
 }
 
-fn roots_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut Vec<String>) -> Found {
+/// The release serial of the update the spare root holds, when it can be
+/// started, out of what `recab status` says.
+fn waiting_update(status: &Value) -> Option<u64> {
+    let fine = text(status, "other_holds") == "update"
+        && status["other_bootable"].as_bool() != Some(false)
+        && status["other_healthy"].as_bool() != Some(false);
+    status["other_serial"].as_u64().filter(|_| fine)
+}
+
+fn roots_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut Vec<String>, waiting: &mut Option<u64>) -> Found {
     if grant::roots().map_err(|why| format!("{why}."))? == Roots::One {
         return Ok(vec!["This computer has one root, so there is no spare one: `install`, `update` and `remove` with `for` `everyone` change the running system at once, with the level `change` and after the person says yes. `prepare_root` with `what` `update` installs the newest release into the running system, also with `change` and after the person says yes. `start_root` and `undo_settings` are for computers with two.".to_string()]);
     }
@@ -1008,6 +1025,7 @@ fn roots_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut 
             return Err(why);
         }
     };
+    *waiting = waiting_update(&s);
     let plain = |key: &str| super::plain_word(text(&s, key), 20);
     let (booted, other, default, once) = (plain("booted"), plain("other"), plain("boot_default"), plain("next_boot_once"));
     let starts = if once.is_empty() { default.clone() } else { once.clone() };
@@ -1154,7 +1172,7 @@ pub(crate) fn newer_release(known: &Value) -> Option<&Value> {
     (available.is_object() && !old).then_some(available)
 }
 
-fn release_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Found {
+fn release_part(caller: &Caller, full: bool, waiting: Option<u64>, attention: &mut Vec<String>) -> Found {
     // What the system already knows: nothing here asks the network.
     let known = read(caller, "release.known", json!({})).map_err(why)?;
     let installed = &known["installed"];
@@ -1179,13 +1197,17 @@ fn release_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Fou
         let unfinished = texts_of(available, "unfinished");
         let newest = word(text(available, "version"), 40);
         lines.push(format!("Newest known: {newest}{}.", if text(available, "date").is_empty() { String::new() } else { format!(", of {}", word(text(available, "date"), 20)) }));
-        attention.push(if grant::roots() == Ok(Roots::One) {
-            format!("A newer release is known: {newest}. `prepare_root` with `what` `update` installs it into the running system, after the person says yes.")
-        } else if unfinished.is_empty() {
-            format!("A newer release is known: {newest}. `prepare_root` with `what` `update` installs it into the spare root.")
+        if waiting.is_some() && available["serial"].as_u64() == waiting {
+            lines.push("The spare root holds that release already.".to_string());
         } else {
-            format!("Release {newest} is partly installed. `prepare_root` with `what` `update` finishes it in the spare root.")
-        });
+            attention.push(if grant::roots() == Ok(Roots::One) {
+                format!("A newer release is known: {newest}. `prepare_root` with `what` `update` installs it into the running system, after the person says yes.")
+            } else if unfinished.is_empty() {
+                format!("A newer release is known: {newest}. `prepare_root` with `what` `update` installs it into the spare root.")
+            } else {
+                format!("Release {newest} is partly installed. `prepare_root` with `what` `update` finishes it in the spare root.")
+            });
+        }
         if full {
             let notes = text(available, "notes");
             if !notes.is_empty() {
@@ -1233,35 +1255,36 @@ fn boot_status(caller: &Caller, standing: &Standing) -> Result<Value, String> {
     }
 }
 
-/// Whether a loader version is newer than another: runs of digits compare as
-/// numbers, the rest as text (`262.1-1.fc45`).
+/// Whether a loader version is newer than another, in the order of recboot's
+/// `compare_versions`: runs of digits compare as numbers and runs of letters as
+/// text, a number comes after letters, `~` before anything, and every other
+/// character only splits.
 fn version_newer(new: &str, old: &str) -> bool {
-    let runs = |text: &str| -> Vec<String> {
-        let mut runs: Vec<String> = Vec::new();
-        for each in text.chars() {
-            if !each.is_ascii_alphanumeric() {
-                runs.push(String::new());
-                continue;
-            }
-            match runs.last_mut() {
-                Some(run) if !run.is_empty() && run.starts_with(|first: char| first.is_ascii_digit()) == each.is_ascii_digit() => run.push(each),
-                _ => runs.push(each.to_string()),
+    // What each run sorts by. The end of a version is after `~` and before the rest.
+    let key = |text: &str| {
+        let mut key: Vec<(u8, usize, String)> = Vec::new();
+        let mut chars = text.chars().peekable();
+        while let Some(first) = chars.next() {
+            if first == '~' {
+                key.push((0, 0, String::new()));
+            } else if first.is_ascii_alphanumeric() {
+                let digits = first.is_ascii_digit();
+                let mut run = first.to_string();
+                while let Some(next) = chars.next_if(|c| c.is_ascii_alphanumeric() && c.is_ascii_digit() == digits) {
+                    run.push(next);
+                }
+                if digits {
+                    let number = run.trim_start_matches('0');
+                    key.push((3, number.len(), number.to_string()));
+                } else {
+                    key.push((2, 0, run));
+                }
             }
         }
-        runs.retain(|run| !run.is_empty());
-        runs
+        key.push((1, 0, String::new()));
+        key
     };
-    let (new, old) = (runs(new), runs(old));
-    for (a, b) in new.iter().zip(&old) {
-        let order = match (a.parse::<u64>(), b.parse::<u64>()) {
-            (Ok(a), Ok(b)) => a.cmp(&b),
-            _ => a.cmp(b),
-        };
-        if order != std::cmp::Ordering::Equal {
-            return order == std::cmp::Ordering::Greater;
-        }
-    }
-    new.len() > old.len()
+    key(new) > key(old)
 }
 
 fn boot_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut Vec<String>) -> Found {
@@ -1411,20 +1434,26 @@ fn disks_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Found
     let disks = read(caller, "disks.read", json!({})).map_err(why)?;
     let mut lines = Vec::new();
     let mounts: Vec<&Value> = disks["mounts"].as_array().into_iter().flatten().filter(|mount| real_disk(text(mount, "type"))).collect();
-    for mount in mounts.iter().take(if full { 60 } else { 8 }) {
+    // Every one is looked at for being full; only the list is cut.
+    let listed = if full { 60 } else { 8 };
+    for (at, mount) in mounts.iter().enumerate() {
         let size = mount["size"].as_u64().unwrap_or(0);
         let (Some(used), Some(free)) = (mount["used"].as_u64(), mount["free"].as_u64()) else {
-            lines.push(format!("{} ({}): {}, how full is not known", word(text(mount, "target"), 80), word(text(mount, "type"), 20), bytes_words(size)));
+            if at < listed {
+                lines.push(format!("{} ({}): {}, how full is not known", word(text(mount, "target"), 80), word(text(mount, "type"), 20), bytes_words(size)));
+            }
             continue;
         };
-        lines.push(format!(
-            "{} ({}): {} of {} used, {} free",
-            word(text(mount, "target"), 80),
-            word(text(mount, "type"), 20),
-            bytes_words(used),
-            bytes_words(size),
-            bytes_words(free)
-        ));
+        if at < listed {
+            lines.push(format!(
+                "{} ({}): {} of {} used, {} free",
+                word(text(mount, "target"), 80),
+                word(text(mount, "type"), 20),
+                bytes_words(used),
+                bytes_words(size),
+                bytes_words(free)
+            ));
+        }
         if let Some(percent) = nearly_full(used, free) {
             attention.push(format!("{} is {percent}% full, with {} free.", word(text(mount, "target"), 80), bytes_words(free)));
         }

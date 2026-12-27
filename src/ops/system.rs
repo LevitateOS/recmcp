@@ -303,9 +303,6 @@ fn firewall_from(op: &Op, argument: &Argument, value: &Value) -> Result<Value, F
         Value::Array(list) => list.iter().collect(),
         one => vec![one],
     };
-    if list.len() > 64 {
-        return Err(wrong(op, argument, "at most 64 addresses"));
-    }
     list.into_iter()
         .map(|each| {
             firewall_address(op, argument, each)
@@ -1163,6 +1160,19 @@ pub(crate) fn crashed(read: &Ctx) -> Result<BTreeSet<String>, Failure> {
         return Err(ops::what_it_said(&out));
     }
     Ok(out.stdout.split_whitespace().map(str::to_string).collect())
+}
+
+/// [`crashed`], for who is in no read of its own.
+pub(crate) fn crashed_now() -> Result<BTreeSet<String>, Failure> {
+    #[derive(Debug)]
+    struct Crashed;
+    impl ops::Own for Crashed {
+        fn compose(&self, ctx: &Ctx) -> Result<Value, Failure> {
+            Ok(serde_json::json!(crashed(ctx)?))
+        }
+    }
+    let names = Read::own(Crashed).read()?;
+    Ok(serde_json::from_value(names).unwrap_or_default())
 }
 
 /// The services of OpenRC that are failed now, and in which way.

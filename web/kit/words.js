@@ -62,6 +62,15 @@ export function when(seconds) {
   return `${day(seconds)} at ${time}`;
 }
 
+// When something was done: the time alone only when it was today.
+export function lately(seconds) {
+  const whole = when(seconds);
+  if (!whole) return "";
+  const date = new Date(Number(seconds) * 1000);
+  const time = whole.replace(/^.* at /, "");
+  return date.toDateString() === new Date().toDateString() ? time : `${day(seconds, true)} at ${time}`;
+}
+
 // How long ago, from Unix seconds: "4 minutes ago", "just now".
 export function since(seconds) {
   const value = Number(seconds);
@@ -286,7 +295,7 @@ export function plain(value) {
   return value;
 }
 
-// A line of output that is itself an event or an error object, as a command
+// A line of output that is itself an event or an error object, as a change
 // passes on the events of the Recipe it runs. Null for any other.
 export function eventLine(text) {
   if (typeof text !== "string" || !text.startsWith("{")) return null;

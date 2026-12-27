@@ -57,8 +57,10 @@ most 12 KB. The words are also a field of the JSON, `message`. Some chat
 programs give the agent only the JSON and drop the words, and then the marks
 around a stranger's text and the advice for the next step would never arrive. So
 a long body that is already in the words (a file, a recipe, a command's output,
-a Containerfile) stands in the words only; the folder names of `read_file` and
-the lists of `find_recipes` stand in both.
+a Containerfile) stands in the words only, and so do what a recipe's author says
+of it, why a program of a run failed, the command lines of processes and the
+targets of links; the folder names of `read_file` and the lists of
+`find_recipes` stand in both.
 
 | Tools | What they do |
 | --- | --- |
@@ -92,9 +94,11 @@ password, which is what a mark gives, and recmcp asks no question of its own.
   Characters nobody can see are spelled out. A question over about 2 KB is refused.
 - Only the choice that says yes is a yes. A no, silence for ten minutes and an
   answer that cannot be read are a no.
-- A yes is for one call, once. `recipe` gets `--approve NAME=DIGEST` for every
-  recipe that would run, so a recipe that changed after the question starts
-  nothing.
+- A yes is for one call, once. For software of the account's own, `recipe` gets
+  `--approve NAME=DIGEST` for every recipe that would run, so a recipe that
+  changed after the question starts nothing. Recipe has no such check for
+  software for everyone: there the recipe that runs is the one that is there
+  when the run starts.
 - For `run_command` and `write_file` the person can allow every call for one
   hour. The agent then gets a pass, which is good for these two and ends with
   the process.

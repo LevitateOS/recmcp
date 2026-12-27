@@ -382,9 +382,6 @@ export const page = {
       const base = says.baseNote(data.system);
       if (base) root.append(el("p", { class: "dim" }, base));
 
-      // Changes for everyone that were lost and could not be made again.
-      root.append(...places.notDone());
-
       if (!groups.length) {
         root.append(panel("Nothing installed from recipes yet", {},
           el("p", { class: "dim" }, says.nothingInstalled),

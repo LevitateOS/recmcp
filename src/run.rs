@@ -25,7 +25,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -40,6 +40,14 @@ const KEPT: usize = 50;
 const NOT_STARTED: i32 = 127;
 /// How long a command line has between SIGTERM and SIGKILL.
 const SHELL_PATIENCE: Duration = Duration::from_secs(5);
+/// How long the output of a stopped command line is still read after that.
+const DRAIN: Duration = Duration::from_secs(2);
+/// The longest piece of a line that is read at once: of a command's output,
+/// and where Recipe's and recab's events come.
+const TEXT_LINE: u64 = 64 * 1024;
+const EVENT_LINE: u64 = 4 * 1024 * 1024;
+/// What is written ahead for `end.json`, so that a full disk still has it.
+const END_ROOM: usize = 4096;
 /// Where root's runs are, which everyone may read.
 pub const ROOT_RUNS: &str = "/var/lib/recmcp-runs";
 
@@ -195,6 +203,9 @@ fn begin(task: &RunTask, root: bool, beginner: &Beginner, dir: &Path) -> anyhow:
         .and_then(|()| lock.set_permissions(Permissions::from_mode(mode)))
         .and_then(|()| fs::rename(&unnamed, dir.join("run.json")))
         .context("could not write run.json")?;
+    // Room for the end, while there is room: the run may fill the disk.
+    let _ = create_file(&dir.join("end.json.new"), mode)
+        .and_then(|mut file| file.write_all(&[b' '; END_ROOM]));
 
     let child = unsafe { libc::fork() };
     if child < 0 {
@@ -377,8 +388,13 @@ fn run(task: &RunTask, root: bool, dir: &Path, begun: Begun) {
     // Stop: close the command's input, and for a person's own run, ask it to
     // end, which reaches a command that is not a change through sudo.
     let pid = Arc::new(AtomicI32::new(child.id() as i32));
+    let asked = Arc::new(AtomicBool::new(false));
+    // Set when a stopped command line's output is not waited for any longer.
+    let given_up = Arc::new(AtomicBool::new(false));
     {
         let pid = pid.clone();
+        let asked = asked.clone();
+        let given_up = given_up.clone();
         let group = task.shell.is_some();
         let mut stop = stop;
         let listener = begun.listener;
@@ -389,9 +405,14 @@ fn run(task: &RunTask, root: bool, dir: &Path, begun: Begun) {
                 };
                 let mut said = [0u8; 4];
                 if stream.read_exact(&mut said).is_ok() && &said == b"stop" {
+                    asked.store(true, Ordering::SeqCst);
                     drop(stop.take());
                     if group {
                         end_group(&pid);
+                        // What left the group got no signal, and may hold the
+                        // output open for good.
+                        thread::sleep(DRAIN);
+                        given_up.store(true, Ordering::SeqCst);
                         continue;
                     }
                     let pid = pid.load(Ordering::SeqCst);
@@ -421,7 +442,8 @@ fn run(task: &RunTask, root: bool, dir: &Path, begun: Begun) {
             read_answer(stdout, &out_sink)
         }
     });
-    let err = thread::spawn(move || pump(stderr, &sink, !events_on_stdout && !commandline));
+    let err_sink = sink.clone();
+    let err = thread::spawn(move || pump(stderr, &err_sink, !events_on_stdout && !commandline));
 
     let status = child.wait();
     // What a command line left running still belongs to the run, and Stop must
@@ -429,14 +451,35 @@ fn run(task: &RunTask, root: bool, dir: &Path, begun: Begun) {
     if task.shell.is_none() {
         pid.store(0, Ordering::SeqCst);
     }
-    let answer = out.join().unwrap_or_default();
-    let _ = err.join();
+    let mut pause = FIRST_PAUSE;
+    while !(out.is_finished() && err.is_finished()) && !given_up.load(Ordering::SeqCst) {
+        thread::sleep(pause);
+        pause = (pause * 3 / 2).min(LONGEST_PAUSE);
+    }
+    // Held until the process ends: no line comes after the end.
+    let mut last = None;
+    let answer = if out.is_finished() && err.is_finished() {
+        let _ = err.join();
+        out.join().unwrap_or_default()
+    } else {
+        let mut sink = sink.lock().unwrap();
+        sink.text(
+            "Stopped. A program that had detached itself still held the output, and may still run.",
+        );
+        last = Some(sink);
+        None
+    };
     pid.store(0, Ordering::SeqCst);
     let (code, signal) = match status {
         Ok(status) => (status.code(), status.signal()),
         Err(_) => (None, None),
     };
+    let code = match signal {
+        Some(signal) if !asked.load(Ordering::SeqCst) => Some(128 + signal),
+        _ => code,
+    };
     write_end(dir, root, code, signal, answer);
+    std::mem::forget(last);
 }
 
 /// `PATH` with the account's own programs (`~/.local/share/recipe/profile/bin`)
@@ -491,8 +534,29 @@ fn write_end(
         answer,
     };
     let temporary = dir.join("end.json.new");
-    let written = create_file(&temporary, if root { 0o644 } else { 0o600 })
-        .and_then(|mut file| file.write_all(&serde_json::to_vec(&end)?));
+    let mode = if root { 0o644 } else { 0o600 };
+    // Over the room that was written ahead, where there is one.
+    let file = OpenOptions::new()
+        .write(true)
+        .open(&temporary)
+        .or_else(|_| create_file(&temporary, mode));
+    let written = file.and_then(|mut file| {
+        let mut whole = |end: &RunEnd| {
+            let mut bytes = serde_json::to_vec(end)?;
+            // Blanks over the rest: cutting the file off can wait for the disk.
+            let there = file.metadata()?.len() as usize;
+            bytes.resize(bytes.len().max(there), b' ');
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&bytes)
+        };
+        // Without the answer, where the whole end does not fit.
+        whole(&end).or_else(|_| {
+            whole(&RunEnd {
+                answer: None,
+                ..end.clone()
+            })
+        })
+    });
     if written.is_ok() {
         let _ = fs::rename(&temporary, dir.join("end.json"));
     }
@@ -504,6 +568,8 @@ struct Sink {
     n: u64,
     bytes: u64,
     capped: bool,
+    /// The last write failed, so half a line may stand at the end.
+    broken: bool,
 }
 
 impl Sink {
@@ -518,7 +584,21 @@ impl Sink {
             n: 1,
             bytes: 0,
             capped: false,
+            broken: false,
         }
+    }
+
+    /// One line into the file, on a line of its own.
+    fn put(&mut self, mut bytes: Vec<u8>) {
+        bytes.push(b'\n');
+        if self.broken {
+            bytes.insert(0, b'\n');
+        }
+        self.broken = self
+            .file
+            .write_all(&bytes)
+            .and_then(|()| self.file.flush())
+            .is_err();
     }
 
     fn write(&mut self, line: OutputLine) {
@@ -533,17 +613,12 @@ impl Sink {
             self.stop();
             return;
         }
-        let _ = self.file.write_all(&bytes);
-        let _ = self.file.write_all(b"\n");
-        let _ = self.file.flush();
+        self.put(bytes);
         self.n += 1;
     }
 
     /// The run reached [`OUTPUT_LIMIT`]: say so, and keep nothing after it.
     fn stop(&mut self) {
-        if self.capped {
-            return;
-        }
         self.capped = true;
         let cut = OutputLine::Text {
             n: self.n,
@@ -551,9 +626,7 @@ impl Sink {
             text: "Output stopped here: this run reached 16 MiB.".to_string(),
         };
         if let Ok(bytes) = serde_json::to_vec(&cut) {
-            let _ = self.file.write_all(&bytes);
-            let _ = self.file.write_all(b"\n");
-            let _ = self.file.flush();
+            self.put(bytes);
         }
         self.n += 1;
     }
@@ -569,31 +642,28 @@ impl Sink {
 
 /// Read one stream, line by line: JSON events when they come there, anything
 /// else as text. All of it is read, so that the command is never left waiting,
-/// but of a line no more is held than the folder could keep.
+/// but no more is held at once than one piece of a line.
 fn pump(stream: impl Read, sink: &Mutex<Sink>, events: bool) {
     let mut reader = BufReader::new(stream);
     let mut buffer = Vec::new();
+    // A longer line goes on in pieces, so that output without line breaks does
+    // not gather in memory. An event cut in two would be read as text.
+    let longest = if events { EVENT_LINE } else { TEXT_LINE };
     loop {
-        buffer.clear();
-        match (&mut reader)
-            .take(OUTPUT_LIMIT + 1)
-            .read_until(b'\n', &mut buffer)
-        {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        // What the last piece left over is in front.
+        let room = longest - buffer.len() as u64;
+        let _ = (&mut reader).take(room).read_until(b'\n', &mut buffer);
+        if buffer.is_empty() {
+            break;
         }
-        if buffer.len() as u64 > OUTPUT_LIMIT {
-            // Too long for the folder by itself. What the command says on its
-            // other stream before this line ends still comes before the stop.
-            let ended = buffer.ends_with(b"\n");
-            buffer = Vec::new();
-            if !ended && reader.skip_until(b'\n').is_err() {
-                break;
+        // A character on the edge of two pieces belongs to the next one.
+        let whole = match std::str::from_utf8(&buffer) {
+            Err(error) if buffer.len() as u64 == longest && error.error_len().is_none() => {
+                error.valid_up_to()
             }
-            sink.lock().unwrap().stop();
-            continue;
-        }
-        let text = String::from_utf8_lossy(&buffer);
+            _ => buffer.len(),
+        };
+        let text = String::from_utf8_lossy(&buffer[..whole]);
         let text = text.trim_end_matches(['\r', '\n']);
         let mut sink = sink.lock().unwrap();
         match serde_json::from_str::<Value>(text) {
@@ -607,6 +677,8 @@ fn pump(stream: impl Read, sink: &Mutex<Sink>, events: bool) {
             }
             _ => sink.text(text),
         }
+        drop(sink);
+        buffer.drain(..whole);
     }
 }
 
@@ -632,8 +704,9 @@ fn read_answer(mut stdout: impl Read, sink: &Mutex<Sink>) -> Option<Value> {
 const LINES_PER_READ: usize = 500;
 /// So little output is read through rather than searched.
 const READ_THROUGH: u64 = 16 * 1024;
-/// The time between two looks of a [`read`] that waits: short at first, for a
-/// command that ends at once, and growing to the longest.
+/// The time between two looks of whoever waits for a run or for its output to
+/// end: short at first, for a command that ends at once, and growing to the
+/// longest.
 const FIRST_PAUSE: Duration = Duration::from_millis(2);
 const LONGEST_PAUSE: Duration = Duration::from_millis(150);
 
@@ -781,14 +854,25 @@ pub fn read(
     wait: Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Look, Failure> {
+    read_on(id, &mut 0, from, wait, cancelled)
+}
+
+/// [`read`] for a follower that keeps its place: `offset` is 0 at first, and
+/// then what the last look left there, with its `next` as `from`.
+pub(crate) fn read_on(
+    id: &str,
+    offset: &mut u64,
+    from: u64,
+    wait: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Look, Failure> {
     let (dir, _) = locate(id)?;
     let until = Instant::now() + wait;
-    let mut offset = 0;
     let mut pause = FIRST_PAUSE;
     loop {
         // In this order: behind an end that was written every line can be read.
         let run = look(&dir).ok_or_else(gone)?;
-        let lines = lines_from(&dir.join("output.jsonl"), &mut offset, from);
+        let lines = lines_from(&dir.join("output.jsonl"), offset, from);
         if !lines.is_empty() || !run.running || cancelled() || Instant::now() >= until {
             let next = lines.last().map_or(from.max(1), |line| number(line) + 1);
             let more = lines.len() == LINES_PER_READ;
