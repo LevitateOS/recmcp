@@ -47,7 +47,7 @@ export function leave() {
 // the page. `about` is the question's title for a host that cannot ask
 // ("Install python?").
 export async function startRun(op, args, about) {
-  // Clearing up and fetching lists ask nobody (PLAN 3.3); the rest does, and so
+  // Clearing up and fetching lists ask nobody; the rest does, and so
   // does clearing up after one program, whose recipe may do something then.
   const hostAsks = says.hostAsks;
   const asks = hostAsks && (!/^recipe\.(cleanup|cleanup-logs|refresh)$/.test(op) || Boolean(args && args.name));

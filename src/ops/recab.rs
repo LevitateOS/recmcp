@@ -1,5 +1,5 @@
-//! The recab operations of PLAN.md 3.2: their rows, and the command each one
-//! runs, in the order `gui/recab/src/client.cpp` gives the arguments. Behind the
+//! The recab operations of recweb's docs/how-it-works.md, section 2.2: their
+//! rows, and the command each one runs, in the order `gui/recab/src/client.cpp` gives the arguments. Behind the
 //! feature `system`. The answers to a copy's clashes (`--take`) come here as two
 //! lists of ids, one for each root.
 
@@ -31,6 +31,14 @@ pub static OPS: &[Op] = &[
     },
     Op {
         name: "recab.copy-plan",
+        arguments: &[],
+        who: Who::Root,
+        answer: Answer::Json,
+        changes: false,
+        build,
+    },
+    Op {
+        name: "recab.compare",
         arguments: &[],
         who: Who::Root,
         answer: Answer::Json,
@@ -163,8 +171,11 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             words(&["status", "--json"]),
             Single::Json(Schema::Version(13)),
         ),
-        "recab.changes" => comparison(&programs.recab, words(&["changes", "--json"])),
-        "recab.copy-plan" => comparison(&programs.recab, words(&["copy", "--dry-run", "--json"])),
+        "recab.changes" => comparison(&programs.recab, words(&["changes", "--json"]), 1),
+        "recab.copy-plan" => comparison(&programs.recab, words(&["copy", "--dry-run", "--json"]), 1),
+        // Both roots side by side, with the settings that hide a file of the
+        // release (`hidden_settings`).
+        "recab.compare" => comparison(&programs.recab, words(&["compare", "--json"]), 2),
         "recab.copy" => {
             let mut arguments = vec!["copy".to_string()];
             arguments.extend(takes(call));
@@ -276,10 +287,10 @@ fn read(program: &Path, arguments: Vec<String>, reading: Single) -> Prepared {
 }
 
 /// A read of both roots in full, which a slow disk needs longer for.
-fn comparison(program: &Path, arguments: Vec<String>) -> Prepared {
+fn comparison(program: &Path, arguments: Vec<String>, schema: u64) -> Prepared {
     let mut command = vec![program.display().to_string()];
     command.extend(arguments);
-    Prepared::Read(Read::one(Single::Json(Schema::Version(1)), command, UPSTREAM_LIMIT))
+    Prepared::Read(Read::one(Single::Json(Schema::Version(schema)), command, UPSTREAM_LIMIT))
 }
 
 fn run(

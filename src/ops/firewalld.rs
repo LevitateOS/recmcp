@@ -275,7 +275,7 @@ fn active_zones(text: &str) -> Vec<ActiveZone> {
 }
 
 /// What `firewall` says, as `why`, when the firewall runs and this account may
-/// not read its rules (firewall-cmd asks polkit, which wants an active session).
+/// not read its rules (firewalld asks polkit).
 pub(crate) const FIREWALL_UNREAD: &str =
     "The firewall runs, but its open ports cannot be read by this account at the moment.";
 
@@ -325,6 +325,26 @@ fn firewall(read: &Ctx, out_by: Option<&str>) -> Firewall {
         }
     };
     active.sort_by_key(rank);
+
+    // What a zone lets in is behind polkit, and where polkit wants a password
+    // for it, asking firewalld opens a window on the person's screen. So polkit
+    // is asked first, which shows none. Root is never asked for a password, and
+    // EmberOS has no polkit: there firewalld lets root read and nobody else.
+    let pkcheck = tool("pkcheck");
+    let pid = std::process::id().to_string();
+    if crate::account::euid() != 0
+        && read
+            .run(&[
+                pkcheck.as_str(),
+                "--action-id",
+                "org.fedoraproject.FirewallD1.config.info",
+                "--process",
+                pid.as_str(),
+            ])
+            .is_err()
+    {
+        return unavailable(FIREWALL_UNREAD.to_string(), Some(active[0].name.clone()));
+    }
 
     let mut known_ports: HashMap<String, Vec<String>> = HashMap::new();
     let mut zones = Vec::new();

@@ -1,16 +1,54 @@
 # recmcp
 
-Software for a person, installed and run by an agent in a chat. recmcp is a
-server that speaks [MCP](https://modelcontextprotocol.io) on standard input and
-output, the pages it shows in the chat, and the library under both. `recmcp` is
-the program in the AcornOCI container. Another program may build on the library
-with operations and pages of its own; the library knows nothing about them.
+Lets the AI agent you already use install software and look after a system for
+you, and asks you before something changes.
 
-Recipe does all the work on software, and recmcp decides nothing about it. What
-recmcp adds is the question to the person before something changes, the runs that
-outlive a connection, and the words for an agent.
+recmcp is a server for the [Model Context Protocol](https://modelcontextprotocol.io)
+(MCP). Claude Code, Codex, OpenCode and other agent programs start it and get
+tools to find, install, update and remove software, run commands and follow long
+jobs. It also shows you pages for the same things in chat programs that can
+display them. It calls no AI model and opens no network port.
 
-What belongs in recmcp and what does not: `docs/scope.md`.
+It comes in two forms:
+
+- in the container [AcornOCI](https://levitateos.org), where the agent gets a
+  computer of its own;
+- on LevitateOS, EmberOS and AcornOS, where the agent can also read the state of
+  the computer and, when you allow it, change the system.
+
+## Try it
+
+You need Podman and an agent program. Download `acornoci.oci.tar` from the newest
+AcornOS release on the
+[releases page](https://github.com/LevitateOS/releases/releases). Then, in the
+folder that holds the file, start the container and connect Claude Code to it:
+
+```sh
+podman run -d --init --name acornoci -v acornoci-home:/var/home/acorn oci-archive:acornoci.oci.tar sleep infinity
+claude mcp add acornoci -- podman exec -i acornoci recmcp
+```
+
+Then ask your agent to install something in acornoci. For a chat program that
+cannot show recmcp's questions, put `--host-asks` at the end of the second line.
+On LevitateOS and EmberOS there is nothing to set up: an installed agent program
+is connected by itself.
+
+## Get and build it
+
+recmcp is built inside the LevitateOS repository, with the crates it shares. You
+need Rust 1.93 or newer.
+
+```sh
+git clone --recurse-submodules https://github.com/LevitateOS/LevitateOS.git
+cd LevitateOS
+cargo build --release -p recmcp                      # for the container
+cargo build --release -p recmcp --features system    # for a whole system
+```
+
+Both commands write `target/release/recmcp`. Software is installed by
+[Recipe](https://github.com/LevitateOS/recipe), which must be there too. recmcp
+is also a library: [recweb](https://github.com/LevitateOS/recweb) is built on it.
+What belongs in recmcp and what does not is in [docs/scope.md](docs/scope.md).
 
 ## What an agent can do
 
@@ -117,7 +155,7 @@ CC_x86_64_unknown_linux_musl=gcc cargo build --release -p recmcp --target x86_64
 ## On a full system
 
 Built with the feature `system`, recmcp serves a whole computer (LevitateOS,
-EmberOS, AcornOS) instead of the container. It is in no release yet. An agent gets it with
+EmberOS, AcornOS) instead of the container. An agent gets it with
 `claude mcp add --scope user levitate -- recmcp`. The tools read the system
 (`system`, `logs`, with the boot loader and Secure Boot in `system` with `part` `boot`) and change software for the account alone, asking the person
 each time. To let the agent change the system, the person gives it a level, for 8
@@ -168,7 +206,7 @@ own settings).
 
 `rules` sets up agents that start by themselves when something happens, with no
 chat open. It is offered only where recagent is installed when the server starts;
-without it (AcornOS carries none) the tool, its line in `instructions` and the
+without it the tool, its line in `instructions` and the
 part about rules in the skill `react-to-events` are left out. recagent keeps the rules, watches and starts the agents; recmcp keeps
 nothing and passes its answers on. `what` is `add`, `show`, `try`, `remove`,
 `off` or `on`. It goes through no level and not through root's helper: `add`,
@@ -176,9 +214,7 @@ nothing and passes its answers on. `what` is `add`, `show`, `try`, `remove`,
 command for a terminal (for an account that is no administrator, one with
 `--user NAME` for an administrator to run); the others run without root. The instructions go to
 recagent on standard input. Only a recagent that root alone can change is run.
-With `--dev`, `RECAGENT_BIN` and `RECMCP_SUDO` name stand-ins. The images of LevitateOS and
-EmberOS carry recagent. The tool was tried against a stand-in; that is no run
-against recagent on an installed system.
+With `--dev`, `RECAGENT_BIN` and `RECMCP_SUDO` name stand-ins.
 
 `sudo recmcp allow` lists what is given, and `sudo recmcp allow none` takes it
 back. Each change of the running system asks the person in the chat. Where nobody
@@ -230,11 +266,11 @@ the person's own servers are not touched.
   | Crush | `~/.config/crush/crush.json` |
   | Kilo | `~/.config/kilo/kilo.json` |
 
-  The files are from the makers' documentation of December 2026; the programs
-  themselves were not run with it. Goose is not connected: its settings are YAML,
+  The file names are from the makers' documentation of December 2026. Goose is not connected: its settings are YAML,
   which this cannot change without losing the person's comments.
 - On AcornOS a script in `/etc/profile.d` runs `recmcp connect --quiet` at each
-  login. On the systemd systems a user unit runs it at every login and
+  login, and Recipe starts it too after it installs or updates a program for an
+  account. On the systemd systems a user unit runs it at every login and
   whenever something changes in a folder where agent programs appear
   (Recipe's `profile` folders first: `~/.local/share/recipe`, `/var/lib/recipe`,
   `/usr/lib/recipe`; then `/usr/bin`, `/usr/local/bin`, `~/.local/bin`, `~/.opencode/bin`, ...), so a
@@ -276,9 +312,7 @@ on the system through the connection. Put the command in the program's settings
 as the one to start, with `ssh` in front: `claude mcp add --scope user levitate
 -- ssh -T you@that-computer recmcp`. recmcp speaks on standard input and output
 and asks the person in the chat program, so nothing else is needed on that
-side; on the system itself `recmcp connect` is not needed for it. (This path
-was not run in the test; the connection is the program's own, as for any
-server that is started over `ssh`.)
+side; on the system itself `recmcp connect` is not needed for it.
 
 ## Runs
 
@@ -368,11 +402,12 @@ of the spare root. Where the log does not reach back that far, they say that it
 does not say.
 
 On AcornOS `service_failed` comes from OpenRC's state: at once for a service that
-did not start when the computer (or a runlevel) started, and within about a
-minute for one whose program is gone. A start by hand that fails is not marked by
-OpenRC and gives no alert: whoever started it gets the error. `failed_at` is when
-it was seen, and there is no cursor: after a broken connection the failures that
-hold now are told. A fallback counts as news for a day there, because no list of
+did not start, when the computer (or a runlevel) started or later by hand, and
+within about a minute for one whose program is gone. OpenRC does not mark a start
+by hand that failed, so recmcp sees the service leave `starting` without being up;
+a start cancelled with Ctrl-C counts too. `failed_at` is when it was seen, and
+there is no cursor: after a broken connection the failures that OpenRC still
+holds are told. A fallback counts as news for a day there, because no list of
 starts is kept, so a second restart on that day can tell it again
 ([docs/acornos.md](docs/acornos.md)). There is no `events/poll` and no webhook. With `--dev`,
 `RECMCP_JOURNALCTL`, `RECMCP_SYSTEMCTL`, `RECMCP_RECUPDATE_STATE`
@@ -453,6 +488,9 @@ match allowed.carry_out()? {
 ```
 
 Only `ask.rs` can make an `Allowed`, and `run::start` takes nothing else.
+
+The file `UPDATE-NEEDS` names the versions of other LevitateOS tools that this
+version needs; the release tools read it.
 
 ## Licence
 

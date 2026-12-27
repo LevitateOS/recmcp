@@ -95,12 +95,14 @@ refused until it has ended.
 Neither is taken from the log, because anybody could make one up there.
 
 - **`service_failed`** comes from OpenRC's state in `/run/openrc`: at once for a
-  service that did not start when the computer (or a runlevel) started, and within
-  about a minute for one whose program is gone. `result` is `start-failed` or
-  `crashed`. OpenRC does not mark a service whose start by hand failed, so there
-  is no alert for that: whoever started it gets the error. `failed_at` is when it
-  was seen. There is no cursor: after a broken connection, the failures that hold
-  now are told.
+  service that did not start, when the computer (or a runlevel) started or later
+  by hand, and within about a minute for one whose program is gone. `result` is
+  `start-failed` or `crashed`. OpenRC does not mark a service whose start by hand
+  failed, so recmcp sees it leave `starting` without being up. A start cancelled
+  with Ctrl-C, or stopped by a dependency that failed, counts too. One that only
+  waits for an inactive service does not, and one that failed while nobody
+  listened is not told. `failed_at` is when it was seen. There is no cursor:
+  after a broken connection, the failures that OpenRC still holds are told.
 - **`root_fell_back`** comes from recab's file `/var/lib/recab/fell-back.json`,
   written before recab restarts or goes back: which root, which one it goes back
   to, how and when. The kernel's buffer, where recab also says it, is empty after

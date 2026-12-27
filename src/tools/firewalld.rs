@@ -71,7 +71,7 @@ pub(super) fn told(network: &Value, standing: &Standing, lines: &mut Vec<String>
                 if standing.level >= Level::Change {
                     "Root's helper could not read them either.".to_string()
                 } else {
-                    grant::naming_this("With the level `change` (`sudo recmcp allow change`) root's helper reads them for this account; so does an active session at this computer.")
+                    grant::naming_this("With the level `change` (`sudo recmcp allow change`) root's helper reads them for this account.")
                 }
             )
         } else {

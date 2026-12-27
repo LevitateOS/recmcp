@@ -23,6 +23,8 @@ static SURFACE: Surface = Surface {
         #[cfg(feature = "system")]
         ops::system::OPS,
         #[cfg(feature = "system")]
+        ops::system::PUT_RECIPE,
+        #[cfg(feature = "system")]
         ops::firewalld::OPS,
     ],
     files: &[],

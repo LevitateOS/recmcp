@@ -1,6 +1,6 @@
 //! The release, system, services, logs, disks and network operations of
-//! PLAN.md 3.2: the commands they run, and the program's own answers built from
-//! what those commands and the files say. Behind the feature `system`.
+//! recweb's docs/how-it-works.md, section 2.2: the commands they run, and the
+//! program's own answers built from what those commands and the files say. Behind the feature `system`.
 
 use crate::host::{self, Init};
 use crate::openrc;
@@ -175,18 +175,21 @@ pub static OPS: &[Op] = &[
         changes: true,
         build,
     },
-    Op {
-        name: "recipes.put",
-        arguments: &[
-            Argument::new("name", Kind::Source),
-            Argument::new("text", Kind::Other(check_recipe_text)),
-        ],
-        who: Who::Root,
-        answer: Answer::Json,
-        changes: true,
-        build,
-    },
 ];
+
+/// Apart from [`OPS`]: it runs a subcommand of recmcp's own, so only recmcp
+/// takes it.
+pub static PUT_RECIPE: &[Op] = &[Op {
+    name: "recipes.put",
+    arguments: &[
+        Argument::new("name", Kind::Source),
+        Argument::new("text", Kind::Other(check_recipe_text)),
+    ],
+    who: Who::Root,
+    answer: Answer::Json,
+    changes: true,
+    build,
+}];
 
 /// The longest recipe `recipes.put` takes. The largest of the system's own is
 /// 18 KB, and the text goes in one request of the helper, which takes 64 KiB.
@@ -374,7 +377,7 @@ pub(crate) fn unit_name(text: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"@._:-+\\".contains(&byte))
 }
 
-/// recweb's own answers of PLAN.md 3.2.
+/// recweb's own answers of its docs/how-it-works.md, section 2.2.
 #[derive(Debug)]
 enum Own {
     /// `ab`: two roots or one, from `Programs::ab`.
@@ -1149,6 +1152,7 @@ fn services_on_openrc(read: &Ctx, port_used: Option<u16>) -> Result<Value, Failu
                         .as_deref()
                         .and_then(|group| group.strip_prefix("openrc."))
                         == Some(name.as_str()),
+                restarts: None,
                 unit: name,
             }
         })
@@ -1246,6 +1250,7 @@ fn services(read: &Ctx, port_used: Option<u16>) -> Result<Value, Failure> {
                 sub: text("sub"),
                 enabled: enabled_of(unit),
                 carries_page: carries(unit),
+                restarts: None,
                 unit: unit.to_string(),
             },
         );
@@ -1267,14 +1272,43 @@ fn services(read: &Ctx, port_used: Option<u16>) -> Result<Value, Failure> {
                 sub: "dead".to_string(),
                 enabled: enabled_of(&unit),
                 carries_page: carries(&unit),
+                restarts: None,
                 unit,
             },
         );
+    }
+    for (unit, restarts) in restarts_of(read, &systemctl) {
+        if let Some(service) = services.get_mut(&unit) {
+            service.restarts = Some(restarts);
+        }
     }
     value(ServicesList::Available {
         available: true,
         services: services.into_values().collect(),
     })
+}
+
+/// How often systemd restarted each loaded service by itself, where it did.
+fn restarts_of(read: &Ctx, systemctl: &str) -> Vec<(String, u64)> {
+    let Ok(out) = read.run(&[
+        systemctl,
+        "show",
+        "--property=Id",
+        "--property=NRestarts",
+        "--no-pager",
+        "--",
+        "*.service",
+    ]) else {
+        return Vec::new();
+    };
+    out.stdout
+        .split("\n\n")
+        .filter_map(|unit| {
+            let line = |key: &str| unit.lines().find_map(|line| line.strip_prefix(key));
+            let restarts = line("NRestarts=")?.parse().ok().filter(|restarts| *restarts > 0)?;
+            Some((line("Id=")?.to_string(), restarts))
+        })
+        .collect()
 }
 
 /// The descriptions of units that are not loaded, from `systemctl show`, a
@@ -1925,6 +1959,9 @@ pub struct Service {
     pub enabled: String,
     /// Stopping or disabling this unit takes this page away.
     pub carries_page: bool,
+    /// How often systemd restarted it by itself, where it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restarts: Option<u64>,
 }
 
 /// `logs.read`: oldest first.

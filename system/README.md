@@ -27,12 +27,13 @@ next login by nothing but `recmcp connect` typed once.
 
 Install `etc/profile.d/recmcp-connect.sh` and `/etc/codex/config.toml`, and
 leave the units out. Every login shell then runs `recmcp connect --quiet` in the
-background, which covers a program installed before the login. A program
-installed in the same session is connected at the next login shell, or at once
-by Recipe's install of an agent program running `recmcp connect --quiet` as the
-account (a post-install line in those recipes is the simplest). For the same
-session without that, `inotifywait` on the four folders from a login script
-would be needed, and it was left out for the cost of a process that waits all day.
+background, which covers a program installed before the login. A program that
+Recipe installs or updates for the account in the same session is connected
+within moments: without systemd, Recipe starts `recmcp connect --quiet` in the
+background as that account. One installed in another way is connected at the
+next login shell. To connect those in the same session too, `inotifywait` on the
+four folders from a login script would be needed, and it was left out for the
+cost of a process that waits all day.
 
 ## The proof
 

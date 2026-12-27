@@ -193,7 +193,7 @@ pub(crate) fn list(context: &Context) -> Value {
             "name": SERVICE,
             "title": "A service failed",
             "description": if openrc {
-                "A service of the system did not start with the computer, or its program is gone though nobody stopped it. `logs` with `service` may say why. A failure is told once, and again only after the service was up in between."
+                "A service of the system did not start, or its program is gone though nobody stopped it. `logs` with `service` may say why. A failure is told once, and again only after the service was up in between."
             } else {
                 "A service of the system ended in failure and systemd does not start it again by itself. `logs` with `service` says why. A service that keeps failing is told once, and again only after it ran for a minute or ended well."
             },
@@ -1692,16 +1692,16 @@ fn notices() -> Result<OwnedFd, Wrong> {
     }
 }
 
-/// Have it tell what is made in this folder. The number of the watch, which
-/// stays the same for the same folder.
-fn watch_one(watch: &OwnedFd, folder: &Path) -> Option<i32> {
+/// Have it tell what is made in this folder, and what `more` asks for. The
+/// number of the watch, which stays the same for the same folder.
+fn watch_one(watch: &OwnedFd, folder: &Path, more: u32) -> Option<i32> {
     const NEWS: u32 = libc::IN_CLOSE_WRITE
         | libc::IN_MOVED_TO
         | libc::IN_CREATE
         | libc::IN_DELETE_SELF
         | libc::IN_MOVE_SELF;
     let path = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
-    let number = unsafe { libc::inotify_add_watch(watch.as_raw_fd(), path.as_ptr(), NEWS) };
+    let number = unsafe { libc::inotify_add_watch(watch.as_raw_fd(), path.as_ptr(), NEWS | more) };
     (number >= 0).then_some(number)
 }
 
@@ -1709,7 +1709,7 @@ fn watch_one(watch: &OwnedFd, folder: &Path) -> Option<i32> {
 fn watch_folder(watch: &OwnedFd, folder: &Path) {
     let _ = folder
         .ancestors()
-        .find_map(|folder| watch_one(watch, folder));
+        .find_map(|folder| watch_one(watch, folder, 0));
 }
 
 /// What it told since the last time: in which watch, and the name.
@@ -1750,18 +1750,23 @@ fn noticed(watch: &OwnedFd) -> Vec<(i32, String)> {
 /// found one: a service that restarts just then has none for a moment.
 const CRASHES_EVERY: Duration = Duration::from_secs(60);
 const SURE_AFTER: Duration = Duration::from_secs(3);
+/// How long after a service left `starting` OpenRC has noted that it waits for
+/// another one.
+const NOTED_AFTER: Duration = Duration::from_millis(200);
 
 /// The source of `service_failed` where OpenRC runs the system. It marks a
 /// service that did not start in `failed`, and empties that folder once the
 /// computer has started, so what the kernel told of it counts and not only what
-/// is there.
+/// is there. Of a start after that it marks no failure: the service leaves
+/// `starting`, is not up and does not wait for another one.
 struct Openrc {
     only: Option<String>,
     watch: OwnedFd,
-    /// The numbers of the watches of `failed` and of `started`. A folder that is
-    /// made anew gets another one.
+    /// The numbers of the watches of `failed`, `started` and `starting`. A folder
+    /// that is made anew gets another one.
     failed: HashSet<i32>,
     started: HashSet<i32>,
+    starting: HashSet<i32>,
     /// The failures that were told, or held already when this began. One is
     /// forgotten when its service is up again.
     told: HashSet<String>,
@@ -1778,6 +1783,7 @@ impl Openrc {
             watch: notices()?,
             failed: HashSet::new(),
             started: HashSet::new(),
+            starting: HashSet::new(),
             told: HashSet::new(),
             held: Vec::new(),
             unsure: BTreeSet::new(),
@@ -1793,15 +1799,20 @@ impl Openrc {
         Ok(services)
     }
 
-    /// Watch the folders of the services that failed and that are up, and the one
-    /// above them for when those are made.
+    /// Watch the folders of the services that failed, that are up and that
+    /// start, and the one above them for when those are made.
     fn folders(&mut self) {
         let state = Path::new(openrc::STATE);
         watch_folder(&self.watch, state);
         self.failed
-            .extend(watch_one(&self.watch, &state.join("failed")));
+            .extend(watch_one(&self.watch, &state.join("failed"), 0));
         self.started
-            .extend(watch_one(&self.watch, &state.join("started")));
+            .extend(watch_one(&self.watch, &state.join("started"), 0));
+        self.starting.extend(watch_one(
+            &self.watch,
+            &state.join("starting"),
+            libc::IN_DELETE,
+        ));
     }
 
     /// The event of a failure that was not told yet.
@@ -1817,6 +1828,8 @@ impl Openrc {
             let link = Path::new(openrc::STATE).join(state).join(&name);
             std::fs::symlink_metadata(link).ok()?.modified().ok()
         });
+        // It notes nothing of a failed start by hand: then when it is seen.
+        let noted = noted.unwrap_or_else(SystemTime::now);
         let now = unix_secs();
         Some(Event {
             id: short_hash(&format!("{SERVICE} {} {name} {how} {noted:?}", this_boot())),
@@ -1825,6 +1838,22 @@ impl Openrc {
             cursor: None,
         })
     }
+}
+
+/// Whether a service is neither up nor on its way there.
+fn not_up(name: &str) -> bool {
+    !["started", "inactive", "starting"]
+        .iter()
+        .any(|state| openrc::is(name, state))
+}
+
+/// Whether OpenRC starts a service once another one is up, which is inactive
+/// now. It keeps a link to it in a folder with the name of the other.
+fn waits(name: &str) -> bool {
+    let scheduled = Path::new(openrc::STATE).join("scheduled");
+    openrc::names_in(&scheduled)
+        .iter()
+        .any(|other| std::fs::symlink_metadata(scheduled.join(other).join(name)).is_ok())
 }
 
 /// The services whose program is gone.
@@ -1852,10 +1881,21 @@ impl Source for Openrc {
     fn look(&mut self) -> Result<Vec<Event>, String> {
         self.folders();
         let mut events = Vec::new();
+        let mut left = BTreeSet::new();
         for (folder, name) in noticed(&self.watch) {
             if self.started.contains(&folder) {
                 self.told.remove(&name);
             } else if self.failed.contains(&folder) {
+                events.extend(self.tell(name, "start-failed"));
+            } else if self.starting.contains(&folder) && not_up(&name) {
+                left.insert(name);
+            }
+        }
+        if !left.is_empty() {
+            std::thread::sleep(NOTED_AFTER);
+        }
+        for name in left {
+            if not_up(&name) && !waits(&name) {
                 events.extend(self.tell(name, "start-failed"));
             }
         }

@@ -257,8 +257,8 @@ const WRITTEN: &[Tool] = &[
         input: || obj(json!({"part": {"type": "string", "enum": ["roots", "release", "boot", "services", "disks", "network"], "description": "Only this part, in full."}}), &[]),
         output: || out(json!({
             "level": {"type": "string"}, "until": {"type": ["integer", "null"]}, "free_sudo": {"type": "boolean"},
-            "attention": {"type": "array", "items": {"type": "string"}}, "parts": {"type": "object"}, "data": {}
-        }), &["level", "attention", "parts"]),
+            "attention": {"type": "array", "items": {"type": "string"}}
+        }), &["level", "attention"]),
         run: system::system,
     },
     #[cfg(not(feature = "system"))]
@@ -1763,7 +1763,9 @@ const LEVITATE: (&str, &str) = (
 );
 
 fn is_levitate(source: &Value) -> bool {
-    (source["files"].as_str(), source["branch"].as_str()) == (Some(LEVITATE.0), Some(LEVITATE.1))
+    // The release's own recipes, by what Recipe says the source is.
+    source["kind"].as_str() == Some("release")
+        || (source["files"].as_str(), source["branch"].as_str()) == (Some(LEVITATE.0), Some(LEVITATE.1))
 }
 
 /// A source as a question says it: whether it is LevitateOS's, first.
@@ -3303,19 +3305,10 @@ fn find_recipes(arguments: &Value, caller: &Caller) -> Out {
     let all = a.flag("all")?;
     let after = a.text("after")?;
     let list = catalog(caller, everyone)?;
-    let mut matched: Vec<&Value> = list["recipes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|entry| {
-            all || can_have(entry, everyone)
-        })
-        .filter(|entry| {
+    let wanted = |entry: &Value| {
             category.as_deref().is_none_or(|wanted| {
                 entry["about"]["category"].as_str().is_some_and(|c| c.to_lowercase() == wanted)
-            })
-        })
-        .filter(|entry| {
+            }) && {
             let haystack = format!(
                 "{} {} {} {}",
                 text_of(entry, "name"),
@@ -3325,10 +3318,21 @@ fn find_recipes(arguments: &Value, caller: &Caller) -> Out {
             )
             .to_lowercase();
             words.iter().all(|each| haystack.contains(each))
-        })
+        }
+    };
+    let mut matched: Vec<&Value> = list["recipes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| (all || can_have(entry, everyone)) && wanted(entry))
         .collect();
-    matched.sort_by_key(|entry| (text_of(entry, "name"), text_of(entry, "source")));
     let found = matched.len();
+    // Nothing to give: then those that were left out, each with the reason.
+    let left_out = found == 0 && !all && !words.is_empty();
+    if left_out {
+        matched = list["recipes"].as_array().into_iter().flatten().filter(|entry| wanted(entry)).collect();
+    }
+    matched.sort_by_key(|entry| (text_of(entry, "name"), text_of(entry, "source")));
     if let Some(after) = after {
         matched.retain(|entry| text_of(entry, "name").as_str() > after);
     }
@@ -3381,10 +3385,30 @@ fn find_recipes(arguments: &Value, caller: &Caller) -> Out {
             (false, false) => "that can be installed here match",
         },
         if words.is_empty() { String::new() } else { format!(" \"{}\"", word(&words.join(" "), 80)) },
-        if page.is_empty() { String::new() } else { format!(" Showing {}.", page.len()) }
+        if page.is_empty() || left_out { String::new() } else { format!(" Showing {}.", page.len()) }
     ));
+    if left_out && !block.is_empty() {
+        doc.line("These match, and cannot be installed here:");
+    }
     if !block.is_empty() {
         doc.quoted("the descriptions of recipes", &block, 7_000);
+    }
+    // A search of one's own that finds nothing: the system may have it already.
+    #[cfg(feature = "system")]
+    if found == 0 && !everyone && !words.is_empty() {
+        if let Ok(system) = catalog(caller, true) {
+            let there: Vec<String> = system["recipes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|entry| entry["state"] == "installed" && wanted(entry))
+                .take(10)
+                .map(|entry| format!("{} {}", word(&text_of(entry, "name"), 80), word(&text_of(entry, "installed_version"), 40)))
+                .collect();
+            if !there.is_empty() {
+                doc.quoted("Recipe, already installed for everyone", &there.join("\n"), 1_000);
+            }
+        }
     }
     let mut structured = json!({"found": found, "recipes": structured_list});
     if left > page.len() {
@@ -3406,7 +3430,7 @@ fn find_recipes(arguments: &Value, caller: &Caller) -> Out {
         doc.line(format!("{} not be read:", if broken.len() == 1 { "One recipe file could" } else { "Some recipe files could" }));
         doc.quoted("Recipe", &broken.join("\n"), 1_000);
     }
-    if !all {
+    if !all && !(left_out && !page.is_empty()) {
         doc.line("`all` also lists the recipes that cannot be installed here, with the reason.");
     }
     doc.line(if everyone {
@@ -3594,10 +3618,16 @@ fn installed(arguments: &Value, caller: &Caller) -> Out {
             }
         }
         if let Some(rows) = upstream.as_ref().and_then(|up| up["upstream"].as_array()) {
-            if let Some(row) = rows.iter().find(|row| row["name"].as_str() == Some(name.as_str()) && row["newer"].as_bool() == Some(true)) {
-                let latest = text_of(row, "latest");
-                block.push_str(&format!(" - upstream has {}", word(&latest, 40)));
-                item["newer_upstream"] = json!(latest);
+            if let Some(row) = rows.iter().find(|row| row["name"].as_str() == Some(name.as_str())) {
+                if let Some(error) = row["error"].as_str() {
+                    let error = word(error, 200);
+                    block.push_str(&format!(" - upstream could not be asked: {error}"));
+                    item["upstream_error"] = json!(error);
+                } else if row["newer"].as_bool() == Some(true) {
+                    let latest = text_of(row, "latest");
+                    block.push_str(&format!(" - upstream has {}", word(&latest, 40)));
+                    item["newer_upstream"] = json!(latest);
+                }
             }
         }
         block.push('\n');

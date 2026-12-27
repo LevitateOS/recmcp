@@ -43,6 +43,7 @@ const ABOUT = #{
     adds: #{ programs: ["prog"], menu: [] }, keeps: [],
 };
 const PACKAGE = #{ name: "prog", version: "1.2.3", description: "Short description" };
+const UPSTREAM = #{ github: "example/prog" };
 const SOURCES = #{
     release: #{
         url: "https://github.com/example/prog/releases/download/1.2.3/prog-1.2.3-x86_64-unknown-linux-musl.tar.gz",
@@ -60,6 +61,8 @@ const FILES = [
 
 - `RECIPE_API = 1` is the first line, and `NEEDS` is in every recipe. Declarations are plain data: no variables, no arithmetic.
 - `package` is a Rhai keyword, so the output key is quoted.
+- A package has `bin/`, `share/` and `lib/` only; a program's own files go under `lib/NAME/`.
+- `UPSTREAM` says where the newest version is, so that an update check can ask; add `prefix: "v"` when the tags start with v. Where the releases are not on GitHub, define `fn latest()` instead, which returns the newest version as a string. Without either, nobody can tell whether a newer version exists.
 - Every host of every `SOURCES` URL, and every redirect host, is in `network`.
 - With several sources, a path starts with the source's name: `["docs/COPYING", "share/licenses/prog/COPYING"]`.
 - A program that must be compiled needs a `build` function and a compiler; ask what the recipes in the system's own sources do before you write one. Real recipes to copy from: `read_recipe(name="ripgrep", text=true)`, `read_recipe(name="jq", text=true)`.

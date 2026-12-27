@@ -1,11 +1,12 @@
 [package]
 name = "recmcp"
-version = "0.5.2"
+version = "0.5.3"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Lets an agent in a chat find, install, run and remove software in a container, and shows the person the pages for it"
+description = "MCP server that lets your AI agent install software and look after a system, and asks you before something changes"
+repository = "https://github.com/LevitateOS/recmcp"
 
 [lib]
 name = "recmcp"

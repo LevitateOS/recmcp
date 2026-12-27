@@ -1,15 +1,8 @@
-# What recmcp does not do yet on a full system
+# What still needs you
 
-Written 2026-12-20, from the commands of the rec* programs that administer an
-installed system (Recipe, recab, recupdate, recboot, and
-since 2026-12-26 recfirewall), held against the tools of
-the full-system build and the rows of the helper's `TABLE` (`src/helper.rs`).
-There is no open gap: every command of these programs is either a tool or left
-out on purpose below, and what is left out still needs `sudo` (on AcornOS
-`doas`) in a terminal.
-
-Not looked at: reclogin, recguest and the programs of the installer (recpart,
-recstrap, reciso).
+On a full system an agent can do most things through recmcp's tools. These stay
+with the person at a terminal, with `sudo` (on AcornOS `doas`). The programs of
+the installer, reclogin and recguest have no tools here either.
 
 ## Left out on purpose
 
@@ -26,16 +19,15 @@ the comment above `TABLE` say why they stay with the person.
 - `recab boot-other --unchecked`, which starts a root that recab found broken.
   (`--older`, which starts a sound root that lacks changes, is `start_root` with
   `older`.)
-- `recab passphrase` (and `--recovery-key`). Decided by the owner, 2026-12-21:
-  never an agent. It takes the current passphrase or recovery key and the new
-  one, and a new recovery key is shown once, so the agent would see it and it
+- `recab passphrase` (and `--recovery-key`). Never an agent: it takes the
+  current passphrase or recovery key and the new one, and a new recovery key is shown once, so the agent would see it and it
   would stay in its chat. Whoever loses these loses the disks. The person runs
   `sudo recab passphrase`.
 - `recboot refresh`, which puts a newer systemd-boot on the EFI system partition
-  and writes the firmware's boot entries. Decided, 2026-12-21: it runs by itself
-  after every start that proved good (`recboot-refresh.service`), and writing the
-  partition and the firmware can leave the computer unable to start, which is
-  more than `change` may risk. The agent can read what it would act on (`system`
+  and writes the firmware's boot entries. It runs by itself after every start
+  that proved good (`recboot-refresh.service`), and writing the partition and
+  the firmware can leave the computer unable to start, which is more than
+  `change` may risk. The agent can read what it would act on (`system`
   with `part` `boot` names a newer loader and a missing firmware file); the person
   runs `sudo recboot refresh`.
 - `undo_settings` for any file outside the short list of looks, sound, language,
@@ -50,8 +42,9 @@ the comment above `TABLE` say why they stay with the person.
 - The sender of a log line is not verified there: any account can write a line
   that looks like a service's. recmcp takes no alert from the log for that
   reason.
-- A service whose start by hand failed is not marked by OpenRC, so there is no
-  `service_failed` for it: whoever started it gets the error.
+- OpenRC does not mark a service whose start by hand failed, so recmcp takes it
+  from a service that leaves `starting` without being up. A start cancelled with
+  Ctrl-C counts too, and one that failed while nobody listened is not told.
 - With one root, `stopped-or-failed` does not say whether a service failed to
   start or somebody stopped it.
 - The log has no word for an earlier start of the computer, and BusyBox cuts a

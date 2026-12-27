@@ -1406,15 +1406,15 @@ fn nobody_begins() -> Result<File, Failure> {
             .read(true)
             .write(true)
             .create_new(new)
-            .mode(0o644)
+            .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(LOCK)
     };
     let file = match open(true) {
-        // Everybody may look, whatever was asked of this process: the server
-        // asks this lock too.
+        // Only root may open it, whatever was asked of this process: who can
+        // open it can hold it.
         Ok(file) => file
-            .set_permissions(fs::Permissions::from_mode(0o644))
+            .set_permissions(fs::Permissions::from_mode(0o600))
             .map(|()| file),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => open(false),
         Err(error) => Err(error),

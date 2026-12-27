@@ -70,7 +70,7 @@ use std::time::{Duration, Instant, SystemTime};
 /// `/etc` with the passwords, accounts and sudo rules it had, `unchecked`
 /// of `recab.boot-other`, which starts a root that recab found broken,
 /// `recab passphrase`, which takes the disks' secrets and shows a new recovery
-/// key (the owner decided that an agent never does it), and
+/// key (an agent never does it), and
 /// `recboot refresh`, which writes the EFI system partition and the firmware.
 /// Nor is the argument in [`THEIRS`]: it can leave a computer that does not
 /// start, and the password in a terminal is the only yes the helper could trust.
@@ -133,6 +133,7 @@ const SETS: &[&[Op]] = &[
     ops::recipe::OPS,
     ops::recipe::OWN_SOURCES,
     ops::system::OPS,
+    ops::system::PUT_RECIPE,
     ops::firewalld::OPS,
 ];
 

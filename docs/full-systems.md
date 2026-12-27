@@ -1,33 +1,19 @@
 # recmcp on full systems
 
-Design, 2026-12-15, accepted by the owner the same day. Built on 2026-12-17: the
-three levels, the helper, the tools of section 4 and the instructions, for
-systems that run systemd, and since 2026-12-24 for AcornOS (OpenRC, `doas`). Not
-built: a page for the grant, and what section 7 calls later. Section 3 also says
-where what is built is narrower than what was designed.
-What still needs `sudo`, because no tool does it yet, is in `docs/gaps.md`.
+How recmcp works on LevitateOS, EmberOS and AcornOS: what an agent may read and
+change, how a person allows it, and what holds the agent to that. What still needs
+`sudo` in a terminal is in [gaps.md](gaps.md).
 
 The commands here are those of the systemd systems. On AcornOS `doas` stands for
 `sudo`, and `rc-service` and `rc-update` for `systemctl`; what else differs
 there is in `docs/acornos.md`.
 
-recmcp is the MCP server of AcornOCI, the container system. This design brings it
-to LevitateOS, EmberOS and AcornOS, which are made to be run by the person's own
-AI. There an agent needs more than software: the two roots, releases, services,
-logs, disks and the firewall.
+recmcp is also the MCP server of AcornOCI, the container system. LevitateOS,
+EmberOS and AcornOS are made to be run by the person's own AI, and there an agent
+needs more than software: the two roots, releases, services, logs, disks and the
+firewall.
 
-## 1. What existed before
-
-- **recmcp**: 16 tools for AcornOCI, the question to the person, and the pages.
-- **recweb**, the web console, is built on recmcp in unreleased code. Its 20
-  operations for recab, releases, services, logs, disks and the network are ready
-  to use, and `recweb mcp` already speaks MCP over SSH.
-- **The gap is a rule, not code.** `recmcp` REQ-32 refuses an agent every change to
-  the system and sends the person to the web console. An agent can look after its
-  person's own programs, and nothing else. That does not fit systems that an AI
-  administers.
-
-## 2. The decision in short
+## 1. In short
 
 1. One program, `recmcp`, in the base of all three systems. No web server is
    needed for it, so a desktop does not get one.
@@ -38,7 +24,10 @@ logs, disks and the firewall.
 4. Everything that can go into the spare root goes there, so that the running
    system stays as it was.
 
-## 3. Who may do what
+There is no page for the grant: it is given in a terminal. recmcp serves no HTTP
+and one computer per server, and it calls no model.
+
+## 2. Who may do what
 
 | Level | The agent can | Worst case |
 | --- | --- | --- |
@@ -110,8 +99,8 @@ refusal names the command (`src/limits.rs`):
 - **The passphrase and the recovery key.** `recab passphrase` takes the current
   passphrase or recovery key and the new one, and a new recovery key is shown
   once: an agent would see them and keep them in its chat, and whoever loses
-  them loses the disks. The owner decided on 2026-12-21 that an agent never does
-  it. The person runs `sudo recab passphrase`.
+  them loses the disks. So an agent never does it. The person runs
+  `sudo recab passphrase`.
 - **The boot loader.** `recboot refresh` writes the EFI system partition and the
   firmware's boot entries, and a fault there leaves the computer unable to start.
   It runs by itself after every proven start. `system` reads the loader, Secure
@@ -138,18 +127,19 @@ Stopping a run needs the grant as well. A run that outlives its grant goes on to
 end, and only root stops it.
 
 If the account can use `sudo` without a password, no level means anything. The
-`system` tool then says so in its first line.
+`system` tool then says so in its first line. An agent started with
+`recagent run` has `sudo` without a password.
 
-## 4. The tools
+## 3. The tools
 
-Twenty-six, and two for the pages. Twelve are AcornOCI's: `show`, `find_recipes`, `read_recipe`,
+Twenty-seven, and two for the pages; `rules` is there only with recagent. Twelve are AcornOCI's: `show`, `find_recipes`, `read_recipe`,
 `installed`, `history`, `install`, `update`, `remove`, `change_sources`, `clean_up`,
 `run_status` and `stop_run`. `install`, `update`, `remove`, `history`, `change_sources` and `clean_up` get `for`: `me` or
 `everyone`. For everyone `change_sources` is level `change` and asked every time
 (an address must be https; a folder must be root's alone), and `clean_up` is
 level `prepare` and asks nobody, and takes no `name`.
 
-| New tool | What it does | Level |
+| Further tool | What it does | Level |
 | --- | --- | --- |
 | `system` | Facts: what this computer is, what needs attention, roots, release, services, disks, network, and the level this agent has | look |
 | `logs` | Reads logs by service, time, importance and text | look |
@@ -164,7 +154,7 @@ level `prepare` and asks nobody, and takes no `name`.
 | `put_recipe` | Puts a recipe the agent wrote into the system's own recipe folder (`local:NAME` for everyone), after Recipe validated it | change |
 | `restart` | Restarts the computer | change |
 | `tell_person` | Sends the person a message on their phone, once they set that up | look |
-| `rules` | Sets up recagent's rules, which start an agent when something happens (section 9) | none: `sudo -n`, as in a mark |
+| `rules` | Sets up recagent's rules, which start an agent when something happens (section 6) | none: `sudo -n`, as in a mark |
 
 Not here: `container`, `containerfile`, `read_file`, `write_file` and
 `run_command`. An agent on the computer, or one with SSH to it, has a shell and
@@ -174,7 +164,7 @@ Not here either: a tool that runs any command as root or writes any file in
 `/etc`. That would make the levels pointless. Editing settings comes when recab
 keeps a history of `/etc` with an undo for each change.
 
-## 5. How an agent works with it
+## 4. How an agent works with it
 
 The server's `instructions` (`src/instructions.rs`), which a host gives to the agent
 at the start, stay under 2 KB. Their first two lines stand on their own in 512
@@ -203,7 +193,7 @@ once, at the next boot. The agent reports, and the person restarts when it suits
 them. If the new root does not start well, recab goes back by itself. A kernel
 that hangs very early still needs the power button.
 
-## 6. When it asks
+## 5. When it asks
 
 - **look**: as on AcornOCI. Each install, update or removal of the person's own
   software is a question.
@@ -213,7 +203,7 @@ that hangs very early still needs the power button.
   tools and root's helper refuse it and name the command, and the person runs it
   with sudo in a terminal.
 - **change**: always a question, with the facts. Stopping SSH, closing its port or
-  the connection in use says so in the question (recweb REQ-14).
+  the connection in use says so in the question.
 - **Nobody there**, as in a scheduled job: `prepare` works, on two roots. What needs a question is
   refused and goes into the report, so an unattended agent never restarts the
   computer or touches a service.
@@ -221,41 +211,7 @@ that hangs very early still needs the power button.
 Each run records the account, the level and whether a person was asked; the last is
 what the caller says. recweb and the desktop apps show the same runs.
 
-## 7. Changes by repository
-
-| Where | What |
-| --- | --- |
-| recmcp | The operations of `recweb/src/ops/` move here, behind a build feature `system` that AcornOCI's build leaves out. The root helper, `allow`, the eight tools, the instructions. REQ-31 to REQ-33 are rewritten. |
-| recweb | Uses them from there. `recweb mcp` goes; it was never released. Its own administrator access stays as it is. |
-| builder, recipes | `recmcp` in the base of the three systems, with no grant |
-| gui | Later: a page that shows and takes back the grant |
-| test scenarios | On an A/B virtual machine: every operation at every level, an expired grant, another account, changed arguments, and a full update with a bad root that falls back |
-
-**Adding it** is one line, as on AcornOCI. On the computer itself:
-`claude mcp add --scope user levitate -- recmcp`. From another one:
-`claude mcp add --scope user basalt -- ssh basalt recmcp`.
-
-**Order**
-1. LevitateOS and EmberOS. AcornOS followed: recweb's operations knew systemd
-   only, and the helper had to work with `doas` and OpenRC (`docs/acornos.md`).
-2. `look` and `prepare` first, then `change`.
-3. Nothing is pushed while an image build runs, because every push to a pinned
-   repository stops it.
-
-Not built: HTTP, several computers in one server, and anything that calls a model
-or starts an agent (REQ-3).
-
-## 8. Decided by the owner, 2026-12-15
-
-Accepted as designed:
-
-1. **An agent may change the system under a grant** the person gives once. This
-   replaces REQ-32, which says never.
-2. **`prepare` goes on without a question each time.** "Every install asks", of
-   14 December, stays the rule for AcornOCI and for the person's own software.
-3. **A grant lasts 8 hours** unless the person says otherwise.
-
-## 9. What recagent runs
+## 6. What recagent runs
 
 recagent (the superproject's `docs/ai-accounts.md`, section 14) watches for
 events and starts agents with nobody signed in, while no recmcp server runs. It

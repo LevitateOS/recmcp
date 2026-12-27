@@ -198,11 +198,39 @@ pub(super) fn install_everyone(caller: &Caller, names: Vec<String>) -> Out {
     begin(caller, "install", "recipe.install", json!({"place": "everyone", "name": names[0]}), "Installing for everyone:")
 }
 
+/// The spare root by name, where Recipe judged it, and the programs of which
+/// the running root has another version than it.
+fn judged(caller: &Caller, updates: &Value, names: &[String]) -> Result<(Option<String>, Vec<String>), Stop> {
+    let Some(root) = updates["root_name"].as_str().map(|root| super::plain_word(root, 2)) else {
+        return Ok((None, Vec::new()));
+    };
+    let installed = read(caller, "recipe.installed", json!({"place": "everyone"}))?;
+    let running = super::programs_in(&installed, super::Root::Running)?;
+    let differ = super::programs_in(&installed, super::Root::Changed)?
+        .into_iter()
+        .filter(|package| names.is_empty() || names.iter().any(|name| name.rsplit(':').next() == package["name"].as_str()))
+        .filter_map(|package| {
+            let other = running.iter().find(|each| each["name"] == package["name"])?;
+            (other["version"] != package["version"]).then(|| {
+                format!(
+                    "{} {} runs, root {root} has {}",
+                    word(&text_of(package, "name"), 80),
+                    word(&text_of(other, "version"), 40),
+                    word(&text_of(package, "version"), 40)
+                )
+            })
+        })
+        .collect();
+    Ok((Some(root), differ))
+}
+
 pub(super) fn update_everyone(caller: &Caller, names: Vec<String>) -> Out {
     let updates = read(caller, "recipe.updates", json!({"place": "everyone"}))?;
     let waiting: Vec<String> = updates["updates"].as_array().into_iter().flatten().map(|update| text_of(update, "name")).collect();
     let mut left_out: Vec<Value> = Vec::new();
     let mut chosen: Vec<String> = Vec::new();
+    // Only asked for where something is left out or there is nothing to do.
+    let mut there = None;
     if names.is_empty() {
         chosen = waiting;
     } else {
@@ -211,7 +239,16 @@ pub(super) fn update_everyone(caller: &Caller, names: Vec<String>) -> Out {
             if waiting.iter().any(|each| each == plain) {
                 chosen.push(plain.to_string());
             } else {
-                left_out.push(json!({"name": plain, "why": "It has no update for everyone: it is not installed there, or its recipe is as new as the installed one."}));
+                if there.is_none() {
+                    let installed = read(caller, "recipe.installed", json!({"place": "everyone"}))?;
+                    there = Some(super::programs_in(&installed, super::Root::Changed)?.into_iter().map(|package| text_of(package, "name")).collect::<Vec<_>>());
+                }
+                let why = if there.iter().flatten().any(|each| each == plain) {
+                    "It has no update: its recipe is as new as what is installed where changes go."
+                } else {
+                    "It is not installed for everyone where changes go."
+                };
+                left_out.push(json!({"name": plain, "why": why}));
             }
         }
     }
@@ -219,18 +256,28 @@ pub(super) fn update_everyone(caller: &Caller, names: Vec<String>) -> Out {
     chosen.dedup();
     if chosen.is_empty() {
         let op = op_named(caller, "recipe.update")?;
-        let nothing = if left_out.is_empty() {
-            "Nothing to update: every program of the system is as new as its recipe."
+        let mut nothing = if left_out.is_empty() {
+            "Nothing to update: every program of the system is as new as its recipe.".to_string()
         } else {
-            "Nothing was updated, and nobody was asked."
+            "Nothing was updated, and nobody was asked.".to_string()
         };
+        let (root, differ) = judged(caller, &updates, &names)?;
+        if let Some(root) = root {
+            nothing.push_str(&format!(" This was judged by root {root}, the spare one, where changes go."));
+            if !differ.is_empty() {
+                nothing.push_str(&format!(
+                    " {}. What root {root} has is active once the computer has started into it (`start_root`, `restart`).",
+                    differ.join("; ")
+                ));
+            }
+        }
         return nothing_reply(&Plan {
             op,
             args: json!({}),
             question: None,
             approvals: Vec::new(),
             programs: Vec::new(),
-            nothing: Some(nothing.to_string()),
+            nothing: Some(nothing),
             left_out,
         });
     }
@@ -634,7 +681,7 @@ pub(super) fn root_changes(arguments: &Value, caller: &Caller) -> Out {
     }
     let standing = grant::standing();
     let read = |name| {
-        root_read(caller, &standing, name).map_err(|why| refused(format!("Nothing was changed: {why} It needs the level `prepare` (`{}`), or the person runs `{}`.", grant::this_as_admin("allow prepare"), host::as_admin("recab changes"))))
+        root_read(caller, &standing, name).map_err(|why| refused(format!("Nothing was read: {why} It needs the level `prepare` (`{}`), or the person runs `{}`.", grant::this_as_admin("allow prepare"), host::as_admin("recab changes"))))
     };
     let changes = read("recab.changes")?;
     let (booted, other) = (super::plain_word(&text_of(&changes, "booted"), 2), super::plain_word(&text_of(&changes, "other"), 2));
@@ -748,13 +795,8 @@ pub(super) fn root_read(caller: &Caller, standing: &Standing, name: &'static str
     Ok(answer)
 }
 
-/// One part of the answer: its lines, and the answer it was made from.
-struct Part {
-    lines: Vec<String>,
-    data: Value,
-}
-
-type Found = Result<Part, String>;
+/// One part of the answer: its lines.
+type Found = Result<Vec<String>, String>;
 
 /// The parts of `system` that can be asked for alone.
 const PARTS: &[&str] = &["roots", "release", "boot", "services", "disks", "network"];
@@ -780,28 +822,28 @@ pub(super) fn system(arguments: &Value, caller: &Caller) -> Out {
         }
     }
 
-    let mut found: Vec<(&str, &str, Found)> = Vec::new();
+    let mut found: Vec<(&str, Found)> = Vec::new();
     if only.is_none() {
         let about = read(caller, "system.about", json!({})).map_err(why);
-        found.push(("system", "System", about.map(|about| about_part(&about, &mut failed_units))));
+        found.push(("System", about.map(|about| about_part(&about, &mut failed_units))));
     }
     if wants("roots") {
-        found.push(("roots", "Roots", roots_part(caller, &standing, full, &mut attention)));
+        found.push(("Roots", roots_part(caller, &standing, full, &mut attention)));
     }
     if wants("release") {
-        found.push(("release", "Release", release_part(caller, full, &mut attention)));
+        found.push(("Release", release_part(caller, full, &mut attention)));
     }
     if wants("boot") {
-        found.push(("boot", "Boot", boot_part(caller, &standing, full, &mut attention)));
+        found.push(("Boot", boot_part(caller, &standing, full, &mut attention)));
     }
     if wants("services") {
-        found.push(("services", "Services", services_part(caller, full, &mut failed_units, &mut attention)));
+        found.push(("Services", services_part(caller, full, &mut failed_units, &mut attention)));
     }
     if wants("disks") {
-        found.push(("disks", "Disks", disks_part(caller, full, &mut attention)));
+        found.push(("Disks", disks_part(caller, full, &mut attention)));
     }
     if wants("network") {
-        found.push(("network", "Network", network_part(caller, &standing, full)));
+        found.push(("Network", network_part(caller, &standing, full)));
     }
     failed_units.sort();
     failed_units.dedup();
@@ -822,45 +864,43 @@ pub(super) fn system(arguments: &Value, caller: &Caller) -> Out {
     for line in standing_lines(&standing) {
         doc.line(line);
     }
-    let unread = found.iter().any(|(_, _, part)| part.is_err());
+    let unread: Vec<&str> = found.iter().filter(|(_, part)| part.is_err()).map(|(title, _)| *title).collect();
+    if !unread.is_empty() {
+        attention.push(format!("Not read, so nothing is known of it: {}. Why stands below.", unread.join(", ")));
+    }
     if attention.is_empty() {
-        doc.line(if unread { "Nothing that could be read needs attention." } else { "Nothing needs attention." });
+        doc.line("Nothing needs attention.");
     } else {
         doc.line("Needs attention:");
         for item in &attention {
             doc.line(format!("- {item}"));
         }
     }
-    let mut parts = Map::new();
-    let mut data = Value::Null;
-    for (name, title, part) in found {
+    for (title, part) in found {
         match part {
-            Ok(part) => {
+            Ok(lines) => {
                 doc.line(format!("{title}:"));
-                for line in &part.lines {
+                for line in &lines {
                     doc.line(format!("- {line}"));
-                }
-                parts.insert(name.to_string(), json!(part.lines));
-                if full {
-                    data = part.data;
                 }
             }
             Err(why) => {
+                // Why this agent may not is in the first lines already.
+                let why = match &standing.why {
+                    Some(rights) => why.replace(rights.as_str(), "").trim_end().to_string(),
+                    None => why,
+                };
                 doc.line(format!("{title}: could not be read. {why}"));
-                parts.insert(name.to_string(), json!({"unreadable": why}));
             }
         }
     }
-    let mut structured = json!({
+    // The parts are in the words only: a second copy as data doubles the answer.
+    let structured = json!({
         "level": standing.level.to_string(),
         "until": standing.until,
         "free_sudo": standing.free_sudo,
         "attention": attention,
-        "parts": parts,
     });
-    if full {
-        structured["data"] = data;
-    }
     reply(doc, structured)
 }
 
@@ -910,7 +950,7 @@ fn elapsed(seconds: u64) -> String {
     }
 }
 
-fn about_part(about: &Value, failed: &mut Vec<String>) -> Part {
+fn about_part(about: &Value, failed: &mut Vec<String>) -> Vec<String> {
     failed.extend(texts_of(about, "failed"));
     let os = &about["os"];
     let load: Vec<String> = about["load"].as_array().into_iter().flatten().map(|each| format!("{:.2}", each.as_f64().unwrap_or(0.0))).collect();
@@ -939,15 +979,12 @@ fn about_part(about: &Value, failed: &mut Vec<String>) -> Part {
             bytes_words(about["swap"]["total"].as_u64().unwrap_or(0))
         ));
     }
-    Part { lines, data: about.clone() }
+    lines
 }
 
 fn roots_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut Vec<String>) -> Found {
     if grant::roots().map_err(|why| format!("{why}."))? == Roots::One {
-        return Ok(Part {
-            lines: vec!["This computer has one root, so there is no spare one: `install`, `update` and `remove` with `for` `everyone` change the running system at once, with the level `change` and after the person says yes. `prepare_root` with `what` `update` installs the newest release into the running system, also with `change` and after the person says yes. `start_root` and `undo_settings` are for computers with two.".to_string()],
-            data: Value::Null,
-        });
+        return Ok(vec!["This computer has one root, so there is no spare one: `install`, `update` and `remove` with `for` `everyone` change the running system at once, with the level `change` and after the person says yes. `prepare_root` with `what` `update` installs the newest release into the running system, also with `change` and after the person says yes. `start_root` and `undo_settings` are for computers with two.".to_string()]);
     }
     let s = match status(caller, standing) {
         Ok(s) => s,
@@ -980,7 +1017,9 @@ fn roots_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut 
         "Running: root {booted}{}. Spare: root {other}.",
         if not_default { ", which is not the boot default" } else { "" }
     )];
-    lines.push(if starts.is_empty() {
+    lines.push(if starts.is_empty() && s["other_bootable"].is_null() {
+        "Which root is the boot default is not known without root.".to_string()
+    } else if starts.is_empty() {
         "Neither root is the boot default.".to_string()
     } else if once.is_empty() {
         format!("The next start goes into root {starts}.")
@@ -1073,7 +1112,7 @@ fn roots_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut 
     if s["settings_set_aside"]["fstab"].is_string() {
         attention.push("A change to /etc/fstab was set aside at a start: mounts belong to the root on a system with two. `recab` says where it is.".to_string());
     }
-    Ok(Part { lines, data: s })
+    Ok(lines)
 }
 
 /// A time of the form `2026-12-15T10:20:30Z`, as Unix seconds.
@@ -1129,7 +1168,7 @@ fn release_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Fou
     });
     let Some(check) = known["check"].as_object() else {
         lines.push("No daily check has written an answer yet, so it is not known whether a newer release exists. The person can ask the update channel now: `recupdate check`.".to_string());
-        return Ok(Part { lines, data: known });
+        return Ok(lines);
     };
     let check = Value::Object(check.clone());
     let age = match check["checked_at"].as_str().and_then(rfc3339) {
@@ -1153,7 +1192,7 @@ fn release_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Fou
                 lines.push(format!("What is new: {}", word(notes, 400)));
             }
             if let Some(bytes) = available["download_bytes"].as_u64().filter(|bytes| *bytes > 0) {
-                lines.push(format!("Download: {}.", bytes_words(bytes)));
+                lines.push(format!("Download: {} for the system itself; changed programs are downloaded while installing.", bytes_words(bytes)));
             }
         }
     } else {
@@ -1163,7 +1202,7 @@ fn release_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Fou
         "That check was made {age}{}. This is what the system knew; it asked nobody. `recupdate check` in a terminal asks the update channel now.",
         if check["automatic"].as_bool() == Some(false) { ", and automatic checks are off" } else { "" }
     ));
-    Ok(Part { lines, data: known })
+    Ok(lines)
 }
 
 /// recboot's answer: what the loader on the EFI system partition is, whether
@@ -1297,8 +1336,11 @@ fn boot_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut V
             host::as_admin("recboot refresh")
         ));
     }
-    Ok(Part { lines, data: s })
+    Ok(lines)
 }
+
+/// From how many restarts by itself a service needs attention.
+const MANY_RESTARTS: u64 = 10;
 
 fn services_part(caller: &Caller, full: bool, failed: &mut Vec<String>, attention: &mut Vec<String>) -> Found {
     let list = read(caller, "services.list", json!({})).map_err(why)?;
@@ -1325,10 +1367,29 @@ fn services_part(caller: &Caller, full: bool, failed: &mut Vec<String>, attentio
         by("failed"),
         by("inactive")
     )];
+    let restarts = |service: &Value| service["restarts"].as_u64().unwrap_or(0);
+    for service in services.iter().filter(|service| restarts(service) >= MANY_RESTARTS) {
+        attention.push(format!(
+            "{} was restarted {} times by itself. `logs` with `service` says why.",
+            word(text(service, "unit"), 80),
+            restarts(service)
+        ));
+    }
     if full {
-        for (shown, service) in services.iter().enumerate() {
+        // The order of the list: failed first. None for what is finished or
+        // not in use, which is only counted.
+        let rank = |service: &Value| match (text(service, "active"), text(service, "sub")) {
+            ("failed", _) => Some(0),
+            ("activating" | "deactivating" | "reloading", _) => Some(1),
+            (_, "running") => Some(2),
+            ("inactive", _) if text(service, "enabled") == "enabled" => Some(3),
+            _ => None,
+        };
+        let mut listed: Vec<&Value> = services.iter().copied().filter(|service| rank(service).is_some()).collect();
+        listed.sort_by_key(|service| rank(service));
+        for (shown, service) in listed.iter().enumerate() {
             if shown == 120 {
-                lines.push(format!("{} more are not listed.", services.len() - shown));
+                lines.push(format!("{} more are not listed.", listed.len() - shown));
                 break;
             }
             lines.push(format!(
@@ -1339,8 +1400,11 @@ fn services_part(caller: &Caller, full: bool, failed: &mut Vec<String>, attentio
                 word(text(service, "enabled"), 20)
             ));
         }
+        if services.len() > listed.len() {
+            lines.push(format!("{} others are finished or not in use, and are not listed.", services.len() - listed.len()));
+        }
     }
-    Ok(Part { lines, data: list })
+    Ok(lines)
 }
 
 fn disks_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Found {
@@ -1392,11 +1456,11 @@ fn disks_part(caller: &Caller, full: bool, attention: &mut Vec<String>) -> Found
         let what = if sized { "The disks could not be listed" } else { "How full the disks are could not be read" };
         lines.push(format!("{what}: {}", super::sentence(why, 200)));
     }
-    Ok(Part { lines, data: disks })
+    Ok(lines)
 }
 
 fn network_part(caller: &Caller, standing: &Standing, full: bool) -> Found {
-    let mut network = read(caller, "network.read", json!({})).map_err(why)?;
+    let network = read(caller, "network.read", json!({})).map_err(why)?;
     let mut lines = Vec::new();
     let links = network["links"].as_array().cloned().unwrap_or_default();
     for link in links.iter().filter(|link| full || text(link, "name") != "lo").take(if full { 40 } else { 6 }) {
@@ -1420,7 +1484,7 @@ fn network_part(caller: &Caller, standing: &Standing, full: bool) -> Found {
     if crate::ops::firewalld::instead() {
         let network = super::firewalld::network(caller, standing).map_err(why)?;
         super::firewalld::told(&network, standing, &mut lines);
-        return Ok(Part { lines, data: network });
+        return Ok(lines);
     }
     // `recfirewall state`, its own words; the connections are told either way.
     match super::firewall::state(caller, standing) {
@@ -1435,15 +1499,13 @@ fn network_part(caller: &Caller, standing: &Standing, full: bool) -> Found {
                     .collect();
                 lines.push(format!("Open: {}. `firewall_state` has who may use each.", each.join(", ")));
             }
-            network["firewall"] = state;
         }
         Ok(state) => {
             lines.push(format!("Firewall: {}", word(text(&state["error"], "message"), 300)));
-            network["firewall"] = state;
         }
         Err(problem) => lines.push(format!("Firewall: could not be read: {}", why(problem))),
     }
-    Ok(Part { lines, data: network })
+    Ok(lines)
 }
 
 // ------------------------------------------------------------------------- logs

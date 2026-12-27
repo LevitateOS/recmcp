@@ -141,8 +141,7 @@
 .facts{grid-template-columns:86px minmax(0,1fr)}
 }
 
-/* The live page: what only a page with a keyboard, a socket and a clock needs.
-   Everything above is recweb's design/recweb.css as it is. */
+/* The live page: what only a page with a keyboard, a socket and a clock needs. */
 
 html{background:#1E1314;color-scheme:dark}
 html,body{margin:0;min-height:100%}
