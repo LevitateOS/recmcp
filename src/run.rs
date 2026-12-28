@@ -55,6 +55,30 @@ const END_ROOM: usize = 4096;
 /// Where root's runs are, which everyone may read.
 pub const ROOT_RUNS: &str = "/var/lib/recmcp-runs";
 
+/// Whether the peer on `control` is this process's own account or root.
+fn peer_allowed(stream: &UnixStream) -> bool {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+        return false;
+    }
+    let mine = euid();
+    cred.uid == mine || cred.uid == 0
+}
+
 /// Where a person's own runs are.
 pub fn person_runs_dir() -> PathBuf {
     state_home().join("recmcp/runs")
@@ -407,6 +431,9 @@ fn run(task: &RunTask, root: bool, dir: &Path, begun: Begun) {
                 let Ok(mut stream) = stream else {
                     continue;
                 };
+                if !peer_allowed(&stream) {
+                    continue;
+                }
                 let mut said = [0u8; 4];
                 if stream.read_exact(&mut said).is_ok() && &said == b"stop" {
                     asked.store(true, Ordering::SeqCst);

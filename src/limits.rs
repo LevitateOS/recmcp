@@ -1493,7 +1493,7 @@ fn recipe_rests() -> Result<File, Failure> {
 
 /// recupdate's lock, which `recupdate apply` holds to its end: its last part,
 /// which puts the new kernel in place, holds neither of the two others. Made
-/// where it is not there yet, readable as recupdate makes it.
+/// where it is not there yet, private to root as recupdate makes it.
 fn recupdate_rests() -> Result<File, Failure> {
     const LOCK: &str = "/run/lock/recupdate-apply.lock";
     let not = |why: &dyn Display| failed(format!("Nothing was changed: {LOCK}: {why}."));
@@ -1502,13 +1502,15 @@ fn recupdate_rests() -> Result<File, Failure> {
         .write(true)
         .create(true)
         .truncate(false)
-        .mode(0o644)
+        .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(LOCK)
         .map_err(|error| not(&error))?;
     if !file.metadata().is_ok_and(|about| about.is_file()) {
         return Err(not(&"it is no ordinary file"));
     }
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|error| not(&error))?;
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
         return Ok(file);
     }

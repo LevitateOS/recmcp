@@ -182,29 +182,82 @@ pub(crate) fn root_alone(path: &Path) -> Result<PathBuf, String> {
     Ok(here)
 }
 
+fn random_hex8() -> io::Result<String> {
+    let mut bytes = [0u8; 8];
+    let mut off = 0;
+    while off < bytes.len() {
+        let got = unsafe {
+            libc::getrandom(
+                bytes[off..].as_mut_ptr().cast(),
+                bytes.len() - off,
+                0,
+            )
+        };
+        if got < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        off += got as usize;
+    }
+    let mut hex = String::with_capacity(16);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
 /// A file that has its name only once it is whole, on the disk, and what
-/// `check` says it should be. Until then its name ends in `.new`: sudo reads no
-/// rule from a file with a dot in its name, and doas none without `.conf`.
+/// `check` says it should be. Until then its name ends in `.<hex>.new`: sudo
+/// reads no rule from a file with a dot in its name, and doas none without
+/// `.conf`.
 pub(crate) fn write_whole(
     path: &Path,
     bytes: &[u8],
     mode: u32,
+    group: Option<u32>,
     check: impl Fn(&Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let mut new = path.as_os_str().to_owned();
-    new.push(".new");
-    let new = PathBuf::from(new);
-    let _ = fs::remove_file(&new);
-    let written = (|| {
-        // `create_new` follows no link.
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&new)?;
+    let (mut file, new) = {
+        let mut created = None;
+        for _ in 0..16 {
+            let suffix = random_hex8()
+                .with_context(|| format!("could not write {}", path.display()))?;
+            let mut candidate = path.as_os_str().to_owned();
+            candidate.push(format!(".{suffix}.new"));
+            let candidate = PathBuf::from(candidate);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((file, candidate));
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("could not write {}", path.display()));
+                }
+            }
+        }
+        created.with_context(|| format!("could not write {}", path.display()))?
+    };
+    let written = (|| -> anyhow::Result<()> {
         file.write_all(bytes)?;
+        if let Some(gid) = group {
+            std::os::unix::fs::fchown(&file, None, Some(gid))
+                .with_context(|| format!("could not give {} to the account", new.display()))?;
+        }
         file.set_permissions(Permissions::from_mode(mode))?;
         file.sync_all()?;
+        drop(file);
         check(&new)?;
         fs::rename(&new, path)?;
         sync_folder(path)

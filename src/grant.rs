@@ -510,6 +510,13 @@ pub(crate) fn lock(path: &str, patience: Duration) -> io::Result<Option<File>> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "it is no ordinary file",
+        ));
+    }
+    file.set_permissions(Permissions::from_mode(0o600))?;
     let until = Instant::now() + patience;
     while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         if Instant::now() >= until {
@@ -775,7 +782,7 @@ fn give(grant: &Grant) -> anyhow::Result<()> {
         grant_file(*uid).display()
     );
     // One rule that doas does not understand, and it does nothing for anybody.
-    let done = write_whole(&rule_file(*uid), rule.as_bytes(), 0o440, |new| {
+    let done = write_whole(&rule_file(*uid), rule.as_bytes(), 0o440, None, |new| {
         let checked = Command::new(&checker)
             .args(if doas { &["-C"][..] } else { &["-c", "-f"] })
             .arg(new)
@@ -794,7 +801,7 @@ fn give(grant: &Grant) -> anyhow::Result<()> {
     })
     .and_then(|()| {
         let text = serde_json::to_string_pretty(grant)? + "\n";
-        write_whole(&grant_file(*uid), text.as_bytes(), 0o644, |_| Ok(()))
+        write_whole(&grant_file(*uid), text.as_bytes(), 0o644, None, |_| Ok(()))
     });
     if let Err(error) = done {
         // Neither the half of this one nor an older one that nobody asked for.

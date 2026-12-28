@@ -733,7 +733,8 @@ fn carry_out(asked: Do, uid: u32) -> Result<Done, Failure> {
             covered(uid, &asked.op, &asked.args)?;
             // These two wait for recab's lock, and the caller with them.
             if matches!(op.name, "recab.changes" | "recab.copy-plan") {
-                limits::nobody_writes()?;
+                let _lock = limits::nobody_writes()?;
+                return read.read_with_recab_lock(_lock.as_ref()).map(Done::from);
             }
             return read.read().map(Done::from);
         }
@@ -874,8 +875,9 @@ fn save_settings(uid: u32, context: &Context) -> Result<bool, Failure> {
     }
     let recab = ops::system::Programs::read(context).recab;
     root_alone(&recab).map_err(|why| not(&why))?;
-    // recab would wait for its lock while a person's copy or update holds it.
-    limits::nobody_writes().map_err(|_| not("recab or Recipe is writing just now"))?;
+    // Hold recab's lock across `recab settings save`, passing it via
+    // RECAB_LOCK_FD so recab inherits our lock instead of blocking on it.
+    let _lock = limits::nobody_writes().map_err(|_| not("recab or Recipe is writing just now"))?;
     let command = vec![
         recab.display().to_string(),
         "settings".to_string(),
@@ -883,7 +885,7 @@ fn save_settings(uid: u32, context: &Context) -> Result<bool, Failure> {
         "--json".to_string(),
     ];
     let saved = ops::Read::one(ops::Single::Json(ops::Schema::Version(1)), command, SAVING)
-        .carry_out_unasked()
+        .carry_out_with_recab_lock(_lock.as_ref())
         .map_err(|failure| not(&failure.text))?;
     // recab saves nothing where there is nothing to protect. Then the next
     // change asks again.

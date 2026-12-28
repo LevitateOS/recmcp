@@ -48,11 +48,17 @@ pub fn become_account(name: &str) -> anyhow::Result<()> {
     prctl(libc::PR_SET_NO_NEW_PRIVS, 1).context("could not give up new rights for good")?;
     prctl(libc::PR_SET_KEEPCAPS, 0).context("could not give up root's rights")?;
     // As far as this root may; what follows does not depend on it.
+    let mut bset_dropped = true;
     for capability in 0..64 {
-        if prctl(libc::PR_CAPBSET_READ, capability).is_err() {
-            break;
+        match prctl(libc::PR_CAPBSET_READ, capability) {
+            Ok(present) if present > 0 => {
+                if prctl(libc::PR_CAPBSET_DROP, capability).is_err() {
+                    bset_dropped = false;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
         }
-        let _ = prctl(libc::PR_CAPBSET_DROP, capability);
     }
     unsafe {
         checked(libc::setgroups(groups.len(), groups.as_ptr()))
@@ -63,7 +69,7 @@ pub fn become_account(name: &str) -> anyhow::Result<()> {
     drop_capabilities().context("could not give up root's rights")?;
     // The kernel set this back when the account changed.
     keep_to_itself()?;
-    ordinary_for_good(&account, &groups)?;
+    ordinary_for_good(&account, &groups, bset_dropped)?;
 
     std::env::set_var("HOME", &account.home);
     Ok(())
@@ -170,9 +176,24 @@ fn drop_capabilities() -> io::Result<()> {
     checked(unsafe { libc::syscall(libc::SYS_capset, header.as_ptr(), none.as_ptr()) } as i32)
 }
 
+fn capbset_is_empty() -> bool {
+    for capability in 0..64 {
+        match prctl(libc::PR_CAPBSET_READ, capability) {
+            Ok(present) if present > 0 => return false,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    true
+}
+
 /// See that it is done, instead of believing it: every id, the groups, the
 /// capabilities, and that there is no way back.
-fn ordinary_for_good(account: &Account, groups: &[u32]) -> anyhow::Result<()> {
+fn ordinary_for_good(
+    account: &Account,
+    groups: &[u32],
+    bset_dropped: bool,
+) -> anyhow::Result<()> {
     let mut uids = [0u32; 3];
     let mut gids = [0u32; 3];
     let mut header = [CAPABILITIES_V3, 0];
@@ -188,6 +209,7 @@ fn ordinary_for_good(account: &Account, groups: &[u32]) -> anyhow::Result<()> {
         uids == [account.uid; 3]
             && gids == [account.gid; 3]
             && held == [0; 6]
+            && (!bset_dropped || capbset_is_empty())
             && !now.contains(&0)
             && now.len() <= groups.len()
             && prctl(libc::PR_GET_NO_NEW_PRIVS, 0)? == 1

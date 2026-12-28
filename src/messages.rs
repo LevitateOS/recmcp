@@ -241,9 +241,23 @@ fn message(until: Instant) -> Result<String, String> {
             events: libc::POLLIN,
             revents: 0,
         };
-        let left = until.saturating_duration_since(Instant::now());
-        let millis = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
-        if unsafe { libc::poll(&mut wait, 1, millis) } == 0 {
+        let ready = loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let millis = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+            let r = unsafe { libc::poll(&mut wait, 1, millis) };
+            if r < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    if Instant::now() >= until {
+                        break 0;
+                    }
+                    continue;
+                }
+                return Err(format!("Standard input could not be read ({error})."));
+            }
+            break r;
+        };
+        if ready == 0 {
             return Err("Nothing was sent: standard input did not end. Write the message and close it.".to_string());
         }
         match input.read(&mut piece) {
@@ -503,9 +517,8 @@ fn keep(channel: &Channel) -> anyhow::Result<()> {
     root_alone(Path::new(FOLDER)).map_err(wrong)?;
     fs::create_dir_all(FOLDER).with_context(|| format!("could not make {FOLDER}"))?;
     let text = serde_json::to_string_pretty(channel)? + "\n";
-    write_whole(&file(channel.uid), text.as_bytes(), 0o640, |new| {
-        std::os::unix::fs::chown(new, None, Some(group))
-            .with_context(|| format!("could not give {} to the account", new.display()))
+    write_whole(&file(channel.uid), text.as_bytes(), 0o640, Some(group), |_| {
+        Ok(())
     })
 }
 

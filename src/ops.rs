@@ -734,7 +734,17 @@ impl Read {
                 "This operation changes something, so it is not a read. It is carried out only after a question.",
             ));
         }
-        self.run_it()
+        self.run_it(None)
+    }
+
+    #[cfg(feature = "system")]
+    pub fn read_with_recab_lock(&self, lock: Option<&File>) -> Result<Value, Failure> {
+        if self.changes {
+            return Err(failed(
+                "This operation changes something, so it is not a read. It is carried out only after a question.",
+            ));
+        }
+        self.run_it(lock.map(AsRawFd::as_raw_fd))
     }
 
     /// Whether the operation changes something.
@@ -747,14 +757,19 @@ impl Read {
     /// answered), recmcp's root helper under a grant, and recweb's, after its
     /// own question page. Nothing else may.
     pub fn carry_out_unasked(&self) -> Result<Value, Failure> {
-        self.run_it()
+        self.run_it(None)
+    }
+
+    #[cfg(feature = "system")]
+    pub fn carry_out_with_recab_lock(&self, lock: Option<&File>) -> Result<Value, Failure> {
+        self.run_it(lock.map(AsRawFd::as_raw_fd))
     }
 
     /// The same for whoever has to know when a [`Read::lasting`] has really
     /// ended: beside the answer, the command where it still goes on.
     pub fn carry_out_and_keep(&self) -> (Result<Value, Failure>, Option<Going>) {
         let Work::Lasting(command) = &self.work else {
-            return (self.run_it(), None);
+            return (self.run_it(None), None);
         };
         let limit = Duration::from_secs(self.seconds.max(1));
         let mut going = match Going::start(command) {
@@ -790,11 +805,12 @@ impl Read {
         }
     }
 
-    fn run_it(&self) -> Result<Value, Failure> {
+    fn run_it(&self, recab_lock_fd: Option<i32>) -> Result<Value, Failure> {
         let limit = Duration::from_secs(self.seconds.max(1));
         let ctx = Ctx {
             deadline: Instant::now() + limit,
             limit,
+            recab_lock_fd,
         };
         match &self.work {
             Work::Solo { reading, commands } => {
@@ -830,6 +846,7 @@ impl Read {
 pub struct Ctx {
     deadline: Instant,
     limit: Duration,
+    recab_lock_fd: Option<i32>,
 }
 
 impl Ctx {
@@ -1027,15 +1044,35 @@ fn exec(argv: &[String], ctx: &Ctx) -> Result<Out, Trouble> {
     let Some((program, arguments)) = argv.split_first() else {
         return Err(Trouble::Other(failed("there is no command to run")));
     };
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(arguments)
         .current_dir("/")
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
+        .process_group(0);
+    if let Some(fd) = ctx.recab_lock_fd {
+        const PASSED_FD: libc::c_int = 9;
+        command.env("RECAB_LOCK_FD", PASSED_FD.to_string());
+        // SAFETY: dup2 and fcntl are async-signal-safe, as pre_exec needs.
+        unsafe {
+            command.pre_exec(move || {
+                if fd != PASSED_FD && libc::dup2(fd, PASSED_FD) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let flags = libc::fcntl(PASSED_FD, libc::F_GETFD);
+                if flags < 0
+                    || libc::fcntl(PASSED_FD, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = command.spawn()
         .map_err(|error| {
             let failure = failed(format!(
                 "`{}` could not be started: {error}",
