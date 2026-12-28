@@ -1047,7 +1047,7 @@ const WRITTEN: &[Tool] = &[
     Tool {
         name: "login_page_get",
         title: "Read login Agent Page",
-        description: "Reads the live login Agent Page HTML/CSS, version history (`what`: `versions`), available local images (`what`: `images`), editable pages (`what`: `pages`), or a saved preview (`preview_id`).",
+        description: "Reads the live login Agent Page HTML/CSS (or the shipped default page with `source: \"default\"` and `live: false` when no override is published), version history (`what`: `versions`), available local images (`what`: `images`), editable pages (`what`: `pages`), or a saved preview (`preview_id`).",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -1068,7 +1068,7 @@ const WRITTEN: &[Tool] = &[
     Tool {
         name: "login_page_preview",
         title: "Preview login Agent Page",
-        description: "Validates HTML and CSS (or atomic `edits` against the live page, or an earlier `version_id`) against Agent Page Standard 0.1 including drawn-page protected-slot checks, saves a private 24h preview, and returns an inline PNG preview image. Never changes the live login screen.",
+        description: "Validates HTML and CSS (or atomic `edits` against the live or shipped default page, or an earlier `version_id`) against Agent Page Standard 0.1 including multi-state drawn-page protected-slot checks, saves a private 24h preview, and returns an inline PNG preview image for the chosen `state`. Never changes the live login screen.",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -1080,9 +1080,28 @@ const WRITTEN: &[Tool] = &[
             "target": {"type": "string", "enum": ["me", "system"], "description": "Which login page (`me` or `system`)."},
             "html": text_schema("Full Agent Page HTML fragment."),
             "css": text_schema("Full Agent Page CSS."),
-            "edits": {"type": "array", "description": "Atomic edits: [{file: 'html'|'css', old, new, all?}]."},
+            "edits": {"type": "array", "description": "Atomic edits applied against the live page, or the shipped default page if none is published: [{file: 'html'|'css', old, new, all?}]."},
             "version_id": text_schema("Preview an earlier version from history."),
             "disclosure": {"type": "string", "enum": ["human-only", "ai-assisted", "ai-autonomous"], "description": "Who wrote the visible words (Standard 7.2)."},
+            "state": {
+                "type": "string",
+                "enum": [
+                    "login",
+                    "wrong-password",
+                    "return",
+                    "guest",
+                    "guest-running",
+                    "other",
+                    "no-users",
+                    "expired-password",
+                    "shutdown",
+                    "keyboard",
+                    "session-menu",
+                    "caps-lock",
+                    "second-screen"
+                ],
+                "description": "Which user-noticeable login screen state to preview (default `login`)."
+            },
             "size": text_schema("Preview dimensions as WxH (default 1280x800).")
         }), &[]),
         output: || out(json!({

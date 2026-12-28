@@ -79,7 +79,7 @@ fn check_target(raw: &str) -> Result<&'static str, Stop> {
 pub(super) fn login_page_guide(arguments: &Value, caller: &Caller) -> Out {
     let given = args(arguments, "login_page_guide", &["target"])?;
     let target = check_target(given.text("target")?.unwrap_or("me"))?;
-    let argv = vec![
+    let mut argv = vec![
         "guide".to_string(),
         "--mcp-names".to_string(),
         "recmcp".to_string(),
@@ -87,6 +87,11 @@ pub(super) fn login_page_guide(arguments: &Value, caller: &Caller) -> Out {
         target.to_string(),
         "--json".to_string(),
     ];
+    if caller.options.dev {
+        if let Some(bdir) = crate::reclogin_brand_dir() {
+            argv.extend(["--brand-dir".to_string(), bdir.to_string_lossy().into_owned()]);
+        }
+    }
     let (_, val) = run_cli(caller, &argv)?;
     let mut doc = Doc::new();
     doc.line(val["guide"].as_str().unwrap_or("Guide unavailable."));
@@ -103,12 +108,20 @@ pub(super) fn login_page_get(arguments: &Value, caller: &Caller) -> Out {
     let what = given.text("what")?.unwrap_or("page");
     let argv = match what {
         "pages" => vec!["list".to_string(), "--json".to_string()],
-        "images" => vec![
-            "images".to_string(),
-            "--target".to_string(),
-            target.to_string(),
-            "--json".to_string(),
-        ],
+        "images" => {
+            let mut v = vec![
+                "images".to_string(),
+                "--target".to_string(),
+                target.to_string(),
+                "--json".to_string(),
+            ];
+            if caller.options.dev {
+                if let Some(bdir) = crate::reclogin_brand_dir() {
+                    v.extend(["--brand-dir".to_string(), bdir.to_string_lossy().into_owned()]);
+                }
+            }
+            v
+        }
         "page" | "versions" => {
             let mut v = vec![
                 "get".to_string(),
@@ -116,6 +129,11 @@ pub(super) fn login_page_get(arguments: &Value, caller: &Caller) -> Out {
                 target.to_string(),
                 "--json".to_string(),
             ];
+            if caller.options.dev {
+                if let Some(bdir) = crate::reclogin_brand_dir() {
+                    v.extend(["--brand-dir".to_string(), bdir.to_string_lossy().into_owned()]);
+                }
+            }
             if let Some(pid) = given.text("preview_id")? {
                 let pdir = preview_dir()?;
                 v.extend([
@@ -159,6 +177,7 @@ pub(super) fn login_page_preview(arguments: &Value, caller: &Caller) -> Out {
             "edits",
             "version_id",
             "disclosure",
+            "state",
             "size",
         ],
     )?;
@@ -183,6 +202,9 @@ pub(super) fn login_page_preview(arguments: &Value, caller: &Caller) -> Out {
         ];
         if let Some(size) = given.text("size")? {
             argv.extend(["--size".to_string(), size.to_string()]);
+        }
+        if let Some(state) = given.text("state")? {
+            argv.extend(["--preset".to_string(), state.to_string()]);
         }
         if caller.options.dev {
             if let Some(bdir) = crate::reclogin_brand_dir() {
