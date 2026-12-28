@@ -440,6 +440,211 @@ pub(super) fn kde_color_scheme_save(arguments: &Value, caller: &Caller) -> Out {
     reply(doc, out)
 }
 
+// --------------------------------------------------------- kde_wallpaper_save
+
+pub(super) fn kde_wallpaper_save(arguments: &Value, caller: &Caller) -> Out {
+    let given = args(
+        arguments,
+        "kde_wallpaper_save",
+        &["source_path", "svg", "id", "move_source", "apply", "fill_mode"],
+    )?;
+    let spec_obj = given.0.clone();
+    let wp = kde::plan_wallpaper_save(&spec_obj, caller.options.dev)?;
+    let op = op_named(caller, "kde.wallpaper_save")?;
+
+    let mut text = format!(
+        "Save a KDE Plasma wallpaper for this account on {}:\n",
+        crate::mcp::system()
+    );
+    match &wp.source_path {
+        Some(src) => {
+            text.push_str(&format!(
+                "- Source: {} ({}{})\n",
+                src.display(),
+                if wp.same_file {
+                    "already at destination"
+                } else if wp.move_source {
+                    "MOVE - source file will be removed"
+                } else {
+                    "copy"
+                },
+                if wp.move_source && !wp.same_file { "!" } else { "" }
+            ));
+        }
+        None => {
+            text.push_str("- Source: inline SVG wallpaper\n");
+        }
+    }
+    text.push_str(&format!(
+        "- Destination: {}{}\n",
+        wp.path.display(),
+        if wp.exists && !wp.same_file {
+            " (overwrites existing file)"
+        } else {
+            ""
+        }
+    ));
+    text.push_str(&format!(
+        "- Format: {} ({} bytes)\n",
+        wp.format,
+        wp.bytes.len()
+    ));
+    if wp.apply {
+        let mut argv = Vec::new();
+        if let Some(ref mode) = wp.fill_mode {
+            argv.push("--fill-mode".to_string());
+            argv.push(mode.clone());
+        }
+        argv.push(wp.path.to_string_lossy().into_owned());
+        text.push_str(&format!(
+            "Command: {}",
+            user_cmd("plasma-apply-wallpaperimage", &argv)
+        ));
+    } else {
+        text.push_str("Will save the wallpaper without applying it.");
+    }
+
+    let plan = Plan {
+        op,
+        args: json!({ "spec": Value::Object(spec_obj) }),
+        question: Some(question(
+            text,
+            if wp.apply {
+                if wp.move_source && !wp.same_file {
+                    "Move and apply wallpaper"
+                } else {
+                    "Save and apply wallpaper"
+                }
+            } else if wp.move_source && !wp.same_file {
+                "Move wallpaper"
+            } else {
+                "Save wallpaper"
+            },
+            "Cancel",
+        )?),
+        approvals: Vec::new(),
+        programs: Vec::new(),
+        nothing: None,
+        left_out: Vec::new(),
+    };
+    let (answer, confirmed) = run_confirmed(caller, "kde_wallpaper_save", &plan)?;
+    let mut doc = Doc::new();
+    doc.line(if wp.apply {
+        format!("Saved and applied wallpaper `{}` ({}).", wp.id, wp.path.display())
+    } else {
+        format!("Saved wallpaper `{}` ({}).", wp.id, wp.path.display())
+    });
+    if let Some(err) = answer.get("source_remove_error").and_then(Value::as_str) {
+        doc.line(format!("Warning: source file could not be removed: {err}"));
+    }
+    let said = confirmed_words(confirmed);
+    if !said.is_empty() {
+        doc.line(said);
+    }
+    let mut out = answer;
+    if let Some(m) = out.as_object_mut() {
+        m.insert("confirmed_by".to_string(), json!(confirmed_name(confirmed)));
+    }
+    reply(doc, out)
+}
+
+// -------------------------------------------------------- kde_icon_theme_save
+
+pub(super) fn kde_icon_theme_save(arguments: &Value, caller: &Caller) -> Out {
+    let given = args(
+        arguments,
+        "kde_icon_theme_save",
+        &["id", "name", "comment", "inherits", "icons", "apply"],
+    )?;
+    let spec_obj = given.0.clone();
+    let theme = kde::plan_icon_theme_save(&spec_obj, caller.options.dev)?;
+    let op = op_named(caller, "kde.icon_theme_save")?;
+
+    let preview_names: Vec<String> = theme
+        .icons
+        .iter()
+        .take(8)
+        .map(|i| format!("{}/{}", i.category, i.name))
+        .collect();
+    let extra = theme.icons.len().saturating_sub(preview_names.len());
+    let listed = if extra > 0 {
+        format!("{}, ... and {extra} more", preview_names.join(", "))
+    } else {
+        preview_names.join(", ")
+    };
+
+    let mut text = format!(
+        "Save a custom KDE icon theme for this account on {}:\n",
+        crate::mcp::system()
+    );
+    text.push_str(&format!(
+        "- Theme: {} (`{}`)\n- Folder: {}{}\n- Inherits: {}\n- Icons ({}): {}\n",
+        theme.name,
+        theme.id,
+        theme.theme_dir.display(),
+        if theme.exists {
+            " (updates existing pack, keeping other icons)"
+        } else {
+            ""
+        },
+        theme.inherits.join(", "),
+        theme.icons.len(),
+        listed,
+    ));
+    if theme.apply {
+        text.push_str(&format!(
+            "Will clear icon-cache.kcache and run: kwriteconfig6 --file kdeglobals --group Icons --key Theme --type string --notify -- {}",
+            q_arg(&theme.id)
+        ));
+    } else {
+        text.push_str("Will save the icon pack and clear icon-cache.kcache without activating it.");
+    }
+
+    let plan = Plan {
+        op,
+        args: json!({ "spec": Value::Object(spec_obj) }),
+        question: Some(question(
+            text,
+            if theme.apply {
+                "Save and apply icon theme"
+            } else {
+                "Save icon theme"
+            },
+            "Cancel",
+        )?),
+        approvals: Vec::new(),
+        programs: Vec::new(),
+        nothing: None,
+        left_out: Vec::new(),
+    };
+    let (answer, confirmed) = run_confirmed(caller, "kde_icon_theme_save", &plan)?;
+    let mut doc = Doc::new();
+    doc.line(if theme.apply {
+        format!(
+            "Saved and applied icon theme `{}` ({} icon(s) in {}).",
+            theme.id,
+            theme.icons.len(),
+            theme.theme_dir.display()
+        )
+    } else {
+        format!(
+            "Saved icon theme `{}` ({} icon(s) in {}).",
+            theme.id,
+            theme.icons.len(),
+            theme.theme_dir.display()
+        )
+    });
+    let said = confirmed_words(confirmed);
+    if !said.is_empty() {
+        doc.line(said);
+    }
+    let mut out = answer;
+    if let Some(m) = out.as_object_mut() {
+        m.insert("confirmed_by".to_string(), json!(confirmed_name(confirmed)));
+    }
+    reply(doc, out)
+}
+
 pub(super) fn kde_setting_get(arguments: &Value, caller: &Caller) -> Out {
     let given = args(
         arguments,

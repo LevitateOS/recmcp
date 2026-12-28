@@ -1271,6 +1271,87 @@ const WRITTEN: &[Tool] = &[
     },
     #[cfg(feature = "system")]
     Tool {
+        name: "kde_wallpaper_save",
+        title: "Save or import a KDE wallpaper",
+        description: "Copies or moves a wallpaper image (`source_path`: PNG, JPEG, WebP, AVIF, or safe SVG) or saves an inline safe `svg` wallpaper into `~/.local/share/wallpapers/`, and optionally applies it live via `plasma-apply-wallpaperimage`. No root needed; asks the person first.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: false,
+        input: || obj(json!({
+            "source_path": text_schema("Absolute path to an existing PNG, JPEG, WebP, AVIF, or safe SVG wallpaper file."),
+            "svg": text_schema("Inline safe SVG wallpaper markup (provide this or `source_path`, not both)."),
+            "id": text_schema("Wallpaper filename stem (optional with `source_path`, required with `svg`)."),
+            "move_source": {"type": "boolean", "description": "With `source_path`: remove the source file after saving the copy (default false)."},
+            "apply": {"type": "boolean", "description": "Apply immediately via `plasma-apply-wallpaperimage` (default true)."},
+            "fill_mode": {"type": "string", "enum": crate::ops::kde::WALLPAPER_FILL_MODES, "description": "With `apply` true: how to scale the wallpaper."}
+        }), &[]),
+        output: || out(json!({
+            "id": {"type": "string"},
+            "path": {"type": "string"},
+            "format": {"type": "string"},
+            "bytes": {"type": "integer"},
+            "moved": {"type": "boolean"},
+            "source_removed": {"type": "boolean"},
+            "applied": {"type": "boolean"},
+            "fill_mode": {"type": ["string", "null"]},
+            "confirmed_by": {"type": "string"}
+        }), &["id", "path", "applied"]),
+        run: kde::kde_wallpaper_save,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "kde_icon_theme_save",
+        title: "Save a custom KDE icon pack",
+        description: "Creates or incrementally updates a custom FreeDesktop icon theme under `~/.local/share/icons/<id>/` with inline safe SVG or local PNG/SVG icons (inheriting Breeze/hicolor by default), clears `icon-cache.kcache`, and optionally applies it live. No root needed; asks the person first.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({
+            "id": text_schema("Icon theme folder name (e.g. `MyIcons`)."),
+            "name": text_schema("Display name in System Settings (defaults to `id`)."),
+            "comment": text_schema("Short description (default `Custom KDE icon theme`)."),
+            "inherits": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string"}, "description": "Fallback themes (default [\"breeze-dark\", \"breeze\", \"hicolor\"])."},
+            "icons": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 64,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["category", "name"],
+                    "properties": {
+                        "category": {"type": "string", "enum": crate::ops::kde::ICON_CATEGORIES},
+                        "name": text_schema("Icon name without extension (e.g. `folder`, `firefox`)."),
+                        "svg": text_schema("Inline safe SVG markup (provide this or `source_path`)."),
+                        "source_path": text_schema("Absolute path to a local PNG or safe SVG file.")
+                    }
+                }
+            },
+            "apply": {"type": "boolean", "description": "Activate immediately via `kwriteconfig6` and notify running apps (default true)."}
+        }), &["id", "icons"]),
+        output: || out(json!({
+            "id": {"type": "string"},
+            "name": {"type": "string"},
+            "path": {"type": "string"},
+            "inherits": {"type": "array", "items": {"type": "string"}},
+            "icons_written": {"type": "array", "items": {"type": "string"}},
+            "applied": {"type": "boolean"},
+            "cache_cleared": {"type": "boolean"},
+            "live_reload": {"type": "object"},
+            "confirmed_by": {"type": "string"}
+        }), &["id", "path", "applied"]),
+        run: kde::kde_icon_theme_save,
+    },
+    #[cfg(feature = "system")]
+    Tool {
         name: "kde_setting_get",
         title: "Read a KDE System Setting",
         description: "Reads one user-scoped KDE Plasma 6 System Settings value from `~/.config/<file>` via `kreadconfig6`. Call without `file` to list allowed config files and common setting keys.",

@@ -13,6 +13,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -130,6 +131,17 @@ pub(crate) const COLOR_SCHEME_PRESETS: &[&str] = &[
     "levitateos-dark",
     "levitateos-light",
 ];
+/// FreeDesktop icon theme categories accepted by `kde_icon_theme_save`.
+pub(crate) const ICON_CATEGORIES: &[&str] = &[
+    "apps",
+    "places",
+    "actions",
+    "status",
+    "devices",
+    "mimetypes",
+    "categories",
+    "emblems",
+];
 /// Allowed palette keys in `kde_color_scheme_save`.
 const PALETTE_KEYS: &[&str] = &[
     "surface",
@@ -172,6 +184,22 @@ pub static OPS: &[Op] = &[
         answer: Answer::Json,
         changes: true,
         build: build_color_scheme_save,
+    },
+    Op {
+        name: "kde.wallpaper_save",
+        arguments: &[Argument::new("spec", Kind::Other(pass_object))],
+        who: Who::Person,
+        answer: Answer::Json,
+        changes: true,
+        build: build_wallpaper_save,
+    },
+    Op {
+        name: "kde.icon_theme_save",
+        arguments: &[Argument::new("spec", Kind::Other(pass_object))],
+        who: Who::Person,
+        answer: Answer::Json,
+        changes: true,
+        build: build_icon_theme_save,
     },
     Op {
         name: "kde.setting_set",
@@ -284,6 +312,19 @@ pub(crate) fn data_dir() -> Option<PathBuf> {
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
                 .map(|h| h.join(".local/share"))
+        })
+}
+
+/// User's XDG cache directory (`$XDG_CACHE_HOME`, else `$HOME/.cache`).
+pub(crate) fn cache_dir() -> Option<PathBuf> {
+    desktop_var("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|h| h.join(".cache"))
         })
 }
 
@@ -2580,6 +2621,929 @@ fn build_color_scheme_save(call: &Call, context: &Context) -> Result<Prepared, F
             apply: plan.apply,
             summary: plan.summary,
             contents: plan.contents,
+        },
+        KDE_LIMIT,
+    )))
+}
+
+// --------------------------------------------------- safe images & atomic io
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const WALLPAPER_MAX_BYTES: u64 = 50 * 1024 * 1024;
+const WALLPAPER_SVG_MAX_BYTES: usize = 512 * 1024;
+const ICON_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const ICON_SVG_MAX_BYTES: usize = 128 * 1024;
+
+/// Reject scripts, active elements, external URLs, and inline event handlers
+/// from user- or agent-supplied SVG documents.
+fn validate_safe_svg(raw: &str, max_bytes: usize, label: &str) -> Result<(), Failure> {
+    if raw.is_empty() || raw.len() > max_bytes || raw.contains('\0') {
+        return Err(bad_request(format!(
+            "`{label}` must be non-empty UTF-8 SVG (max {} KiB, no NUL bytes).",
+            max_bytes / 1024
+        )));
+    }
+    let mut rest = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("<?") {
+            let Some(end) = after.find("?>") else {
+                return Err(bad_request(format!("`{label}` has an unclosed XML declaration.")));
+            };
+            rest = &after[end + 2..];
+        } else if let Some(after) = rest.strip_prefix("<!--") {
+            let Some(end) = after.find("-->") else {
+                return Err(bad_request(format!("`{label}` has an unclosed XML comment.")));
+            };
+            rest = &after[end + 3..];
+        } else {
+            break;
+        }
+    }
+    let head_ok = rest.len() >= 4
+        && rest.as_bytes()[..4].eq_ignore_ascii_case(b"<svg")
+        && rest
+            .as_bytes()
+            .get(4)
+            .is_some_and(|b| b.is_ascii_whitespace() || matches!(*b, b'>' | b'/'));
+    if !head_ok {
+        return Err(bad_request(format!(
+            "`{label}` must be an SVG document starting with `<svg`."
+        )));
+    }
+    let lower = raw.to_ascii_lowercase();
+    let scrubbed = lower
+        .replace("xmlns=\"http://www.w3.org/2000/svg\"", "")
+        .replace("xmlns='http://www.w3.org/2000/svg'", "")
+        .replace("xmlns:xlink=\"http://www.w3.org/1999/xlink\"", "")
+        .replace("xmlns:xlink='http://www.w3.org/1999/xlink'", "");
+    for forbidden in [
+        "<script",
+        "</script",
+        "<foreignobject",
+        "<iframe",
+        "<embed",
+        "<object",
+        "javascript:",
+        "vbscript:",
+        "data:text/html",
+        "http://",
+        "https://",
+    ] {
+        if scrubbed.contains(forbidden) {
+            return Err(bad_request(format!(
+                "`{label}` contains disallowed SVG content (`{forbidden}`)."
+            )));
+        }
+    }
+    // Check inside tags for inline event handler attributes (`on<letters>=`).
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'>' {
+                if (bytes[i].is_ascii_whitespace() || bytes[i] == b'/')
+                    && bytes.get(i + 1..i + 3) == Some(b"on")
+                {
+                    let mut j = i + 3;
+                    while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                        j += 1;
+                    }
+                    let has_letters = j > i + 3;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if has_letters && bytes.get(j) == Some(&b'=') {
+                        return Err(bad_request(format!(
+                            "`{label}` contains disallowed inline SVG event handler attribute."
+                        )));
+                    }
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Validate an image file path, read it with a size bound, and sniff its format.
+fn read_and_sniff_image(
+    path: &Path,
+    max_bytes: u64,
+    allow_bitmap_formats: bool,
+    label: &str,
+) -> Result<(&'static str, Vec<u8>), Failure> {
+    let raw = path.to_string_lossy();
+    if !path.is_absolute()
+        || raw.len() > 1024
+        || raw.chars().any(char::is_control)
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(bad_request(format!(
+            "`{label}` must be a clean absolute path without `..` or control characters."
+        )));
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| bad_request(format!("Could not open `{}`: {e}.", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| bad_request(format!("Could not stat `{}`: {e}.", path.display())))?;
+    if !meta.is_file() {
+        return Err(bad_request(format!(
+            "`{}` must be a regular file.",
+            path.display()
+        )));
+    }
+    if meta.len() == 0 || meta.len() > max_bytes {
+        return Err(bad_request(format!(
+            "`{}` must be between 1 byte and {} MiB.",
+            path.display(),
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| bad_request(format!("Could not read `{}`: {e}.", path.display())))?;
+    if bytes.is_empty() || bytes.len() as u64 > max_bytes {
+        return Err(bad_request(format!(
+            "`{}` exceeds the {} MiB limit.",
+            path.display(),
+            max_bytes / (1024 * 1024)
+        )));
+    }
+
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok(("png", bytes));
+    }
+    if allow_bitmap_formats {
+        if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            return Ok(("jpg", bytes));
+        }
+        if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            return Ok(("webp", bytes));
+        }
+        if bytes.len() >= 12
+            && (&bytes[4..12] == b"ftypavif" || &bytes[4..12] == b"ftypavis")
+        {
+            return Ok(("avif", bytes));
+        }
+    }
+    let svg_cap = if allow_bitmap_formats {
+        WALLPAPER_SVG_MAX_BYTES
+    } else {
+        ICON_SVG_MAX_BYTES
+    };
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        if validate_safe_svg(text, svg_cap, label).is_ok() {
+            return Ok(("svg", bytes));
+        }
+    }
+    let allowed = if allow_bitmap_formats {
+        "PNG, JPEG, WebP, AVIF, or safe SVG"
+    } else {
+        "PNG or safe SVG"
+    };
+    Err(bad_request(format!(
+        "`{}` is not a supported {allowed} image.",
+        path.display()
+    )))
+}
+
+fn check_dest_no_symlink(dest: &Path) -> Result<bool, Failure> {
+    match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(bad_request(format!(
+                    "Refusing to overwrite symlink `{}`.",
+                    dest.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(bad_request(format!(
+                    "Target `{}` exists and is not a regular file.",
+                    dest.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(failed(format!("Could not inspect `{}`: {e}", dest.display()))),
+    }
+}
+
+fn check_dir_no_symlink(dir: &Path) -> Result<bool, Failure> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(bad_request(format!(
+                    "Refusing to write inside symlink directory `{}`.",
+                    dir.display()
+                )));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(bad_request(format!(
+                    "Target `{}` exists and is not a directory.",
+                    dir.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(failed(format!("Could not inspect `{}`: {e}", dir.display()))),
+    }
+}
+
+fn write_atomic_no_symlink(dest: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    let dir = dest
+        .parent()
+        .ok_or_else(|| failed("Invalid destination path."))?;
+    check_dir_no_symlink(dir)?;
+    fs::create_dir_all(dir)
+        .map_err(|e| failed(format!("Could not create `{}`: {e}", dir.display())))?;
+    check_dest_no_symlink(dest)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".recmcp-{}-{seq}.tmp", std::process::id()));
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(failed(format!(
+            "Could not write temporary file for `{}`: {e}",
+            dest.display()
+        )));
+    }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(failed(format!(
+            "Could not move temporary file into `{}`: {e}",
+            dest.display()
+        )));
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------- wallpaper save
+
+pub(crate) struct WallpaperPlan {
+    pub(crate) id: String,
+    pub(crate) source_path: Option<PathBuf>,
+    pub(crate) path: PathBuf,
+    pub(crate) format: &'static str,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) exists: bool,
+    pub(crate) same_file: bool,
+    pub(crate) move_source: bool,
+    pub(crate) apply: bool,
+    pub(crate) fill_mode: Option<String>,
+}
+
+fn derive_id_from_path(path: &Path) -> Result<String, Failure> {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let cleaned: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(['-', '_']);
+    if trimmed.is_empty() {
+        return Err(bad_request(
+            "Could not derive a wallpaper `id` from `source_path`; specify `id` explicitly.",
+        ));
+    }
+    let id: String = trimmed.chars().take(64).collect();
+    validate_scheme_id(&id)?;
+    Ok(id)
+}
+
+pub(crate) fn plan_wallpaper_save(
+    spec: &Map<String, Value>,
+    dev: bool,
+) -> Result<WallpaperPlan, Failure> {
+    let source_path_opt = spec
+        .get("source_path")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_str()
+                .ok_or_else(|| bad_request("`source_path` must be text."))
+                .map(PathBuf::from)
+        })
+        .transpose()?;
+    let svg_opt = spec
+        .get("svg")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_str()
+                .ok_or_else(|| bad_request("`svg` must be text."))
+                .map(str::to_string)
+        })
+        .transpose()?;
+
+    if source_path_opt.is_some() == svg_opt.is_some() {
+        return Err(bad_request(
+            "Provide exactly one of `source_path` or `svg`.",
+        ));
+    }
+    let move_source = match spec.get("move_source") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad_request("`move_source` must be true or false.")),
+    };
+    if move_source && svg_opt.is_some() {
+        return Err(bad_request("`move_source` only applies when using `source_path`."));
+    }
+    let apply = match spec.get("apply") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad_request("`apply` must be true or false.")),
+    };
+    let fill_mode = match spec.get("fill_mode").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| bad_request("`fill_mode` must be text."))?;
+            if !WALLPAPER_FILL_MODES.contains(&s) {
+                return Err(bad_request(format!(
+                    "`fill_mode` must be one of: {}.",
+                    WALLPAPER_FILL_MODES.join(", ")
+                )));
+            }
+            Some(s.to_string())
+        }
+    };
+    if fill_mode.is_some() && !apply {
+        return Err(bad_request("`fill_mode` requires `apply: true`."));
+    }
+    if apply && resolve_bin("plasma-apply-wallpaperimage", dev).is_none() {
+        return Err(failed(
+            "`plasma-apply-wallpaperimage` is not installed on this system (pass `apply: false` to only save the wallpaper).",
+        ));
+    }
+
+    let (format, bytes, id) = if let Some(ref src) = source_path_opt {
+        let (fmt, data) = read_and_sniff_image(src, WALLPAPER_MAX_BYTES, true, "source_path")?;
+        let id = match spec.get("id").filter(|v| !v.is_null()) {
+            Some(v) => {
+                let s = v.as_str().ok_or_else(|| bad_request("`id` must be text."))?;
+                validate_scheme_id(s)?;
+                s.to_string()
+            }
+            None => derive_id_from_path(src)?,
+        };
+        (fmt, data, id)
+    } else {
+        let svg = svg_opt.as_deref().unwrap_or_default();
+        let id = spec
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad_request("`id` is required when saving an inline `svg` wallpaper."))?;
+        validate_scheme_id(id)?;
+        validate_safe_svg(svg, WALLPAPER_SVG_MAX_BYTES, "svg")?;
+        ("svg", svg.as_bytes().to_vec(), id.to_string())
+    };
+
+    let data = data_dir().ok_or_else(|| {
+        failed("Cannot determine user data directory (neither XDG_DATA_HOME nor HOME is set).")
+    })?;
+    let wp_dir = data.join("wallpapers");
+    check_dir_no_symlink(&wp_dir)?;
+    let dest = wp_dir.join(format!("{id}.{format}"));
+    let exists = check_dest_no_symlink(&dest)?;
+    let same_file = match (&source_path_opt, exists) {
+        (Some(src), true) => match (fs::canonicalize(src), fs::canonicalize(&dest)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        },
+        _ => false,
+    };
+
+    Ok(WallpaperPlan {
+        id,
+        source_path: source_path_opt,
+        path: dest,
+        format,
+        bytes,
+        exists,
+        same_file,
+        move_source,
+        apply,
+        fill_mode,
+    })
+}
+
+#[derive(Debug)]
+struct WallpaperSaveOwn {
+    dev: bool,
+    id: String,
+    source_path: Option<PathBuf>,
+    path: PathBuf,
+    format: &'static str,
+    bytes: Vec<u8>,
+    same_file: bool,
+    move_source: bool,
+    apply: bool,
+    fill_mode: Option<String>,
+}
+
+impl Own for WallpaperSaveOwn {
+    fn compose(&self, ctx: &Ctx) -> Result<Value, Failure> {
+        let byte_len = self.bytes.len();
+        if !self.same_file {
+            write_atomic_no_symlink(&self.path, &self.bytes)?;
+        }
+        let mut source_removed = false;
+        let mut source_remove_error: Option<String> = None;
+        if self.move_source && !self.same_file {
+            if let Some(ref src) = self.source_path {
+                match fs::remove_file(src) {
+                    Ok(()) => source_removed = true,
+                    Err(e) => source_remove_error = Some(e.to_string()),
+                }
+            }
+        }
+        if self.apply {
+            let bin = resolve_bin("plasma-apply-wallpaperimage", self.dev).ok_or_else(|| {
+                failed("`plasma-apply-wallpaperimage` is not installed on this system.")
+            })?;
+            let mut argv = Vec::new();
+            if let Some(ref mode) = self.fill_mode {
+                argv.push("--fill-mode".to_string());
+                argv.push(mode.clone());
+            }
+            argv.push(self.path.to_string_lossy().into_owned());
+            let out = run_cmd(&bin, &argv, ctx.deadline).map_err(failed)?;
+            if !out.ok {
+                return Err(failed(format!(
+                    "Wallpaper saved to `{}`, but `plasma-apply-wallpaperimage` failed (exit {}): {}",
+                    self.path.display(),
+                    out.code,
+                    first_err(&out)
+                )));
+            }
+        }
+        let mut out = json!({
+            "id": self.id,
+            "path": self.path.to_string_lossy(),
+            "format": self.format,
+            "bytes": byte_len,
+            "moved": self.move_source && !self.same_file,
+            "source_removed": source_removed,
+            "applied": self.apply,
+            "fill_mode": self.fill_mode,
+        });
+        if let Some(err) = source_remove_error {
+            out["source_remove_error"] = json!(err);
+        }
+        Ok(out)
+    }
+}
+
+fn build_wallpaper_save(call: &Call, context: &Context) -> Result<Prepared, Failure> {
+    let spec = call
+        .args()
+        .get("spec")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| bad_request("`spec` must be an object."))?;
+    let plan = plan_wallpaper_save(&spec, context.dev)?;
+    Ok(Prepared::Read(OpRead::own_within(
+        WallpaperSaveOwn {
+            dev: context.dev,
+            id: plan.id,
+            source_path: plan.source_path,
+            path: plan.path,
+            format: plan.format,
+            bytes: plan.bytes,
+            same_file: plan.same_file,
+            move_source: plan.move_source,
+            apply: plan.apply,
+            fill_mode: plan.fill_mode,
+        },
+        KDE_LIMIT,
+    )))
+}
+
+// ------------------------------------------------------------ icon theme save
+
+#[derive(Debug, Clone)]
+pub(crate) struct IconEntryPlan {
+    pub(crate) category: String,
+    pub(crate) name: String,
+    pub(crate) dir_rel: String,
+    pub(crate) rel_path: String,
+    pub(crate) dest: PathBuf,
+    pub(crate) bytes: Vec<u8>,
+}
+
+pub(crate) struct IconThemePlan {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) comment: String,
+    pub(crate) inherits: Vec<String>,
+    pub(crate) theme_dir: PathBuf,
+    pub(crate) exists: bool,
+    pub(crate) icons: Vec<IconEntryPlan>,
+    pub(crate) apply: bool,
+}
+
+fn validate_icon_name(name: &str) -> Result<(), Failure> {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return Err(bad_request("Icon `name` must not be empty."));
+    };
+    if name.len() > 128
+        || name.contains("..")
+        || !first.is_ascii_alphanumeric()
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(bad_request(
+            "Icon `name` must start with a letter or digit and contain only ASCII letters, digits, `.`, `_`, or `-` (no `..`, max 128 chars).",
+        ));
+    }
+    Ok(())
+}
+
+fn icon_context(category: &str) -> &'static str {
+    match category {
+        "apps" => "Applications",
+        "places" => "Places",
+        "actions" => "Actions",
+        "status" => "Status",
+        "devices" => "Devices",
+        "mimetypes" => "MimeTypes",
+        "categories" => "Categories",
+        "emblems" => "Emblems",
+        _ => "Applications",
+    }
+}
+
+pub(crate) fn plan_icon_theme_save(
+    spec: &Map<String, Value>,
+    dev: bool,
+) -> Result<IconThemePlan, Failure> {
+    let id = spec
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad_request("`id` is required."))?;
+    validate_scheme_id(id)?;
+
+    let name = match spec.get("name").filter(|v| !v.is_null()) {
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| bad_request("`name` must be text."))?
+            .to_string(),
+        None => id.to_string(),
+    };
+    validate_scheme_name(&name)?;
+
+    let comment = match spec.get("comment").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| bad_request("`comment` must be text."))?;
+            if s.is_empty()
+                || s.len() > 160
+                || s.chars()
+                    .any(|c| c.is_control() || matches!(c, '[' | ']' | '='))
+            {
+                return Err(bad_request(
+                    "`comment` must be 1-160 plain characters without control characters, `[`, `]`, or `=`.",
+                ));
+            }
+            s.to_string()
+        }
+        None => "Custom KDE icon theme".to_string(),
+    };
+
+    let inherits = match spec.get("inherits").filter(|v| !v.is_null()) {
+        None => vec![
+            "breeze-dark".to_string(),
+            "breeze".to_string(),
+            "hicolor".to_string(),
+        ],
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| bad_request("`inherits` must be an array of 1 to 4 theme ids."))?;
+            if arr.is_empty() || arr.len() > 4 {
+                return Err(bad_request("`inherits` must contain 1 to 4 theme ids."));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| bad_request("`inherits` entries must be strings."))?;
+                validate_theme_id(s, "inherits")?;
+                if s == id {
+                    return Err(bad_request(format!(
+                        "`inherits` must not include the theme itself (`{id}`)."
+                    )));
+                }
+                if !out.iter().any(|x| x == s) {
+                    out.push(s.to_string());
+                }
+            }
+            out
+        }
+    };
+
+    let apply = match spec.get("apply") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad_request("`apply` must be true or false.")),
+    };
+    if apply && resolve_bin("kwriteconfig6", dev).is_none() {
+        return Err(failed(
+            "`kwriteconfig6` is not installed on this system (pass `apply: false` to only save the icon theme).",
+        ));
+    }
+
+    let icons_arr = spec
+        .get("icons")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad_request("`icons` is required (array of 1 to 64 icon definitions)."))?;
+    if icons_arr.is_empty() || icons_arr.len() > 64 {
+        return Err(bad_request("`icons` must contain 1 to 64 icon definitions."));
+    }
+
+    let data = data_dir().ok_or_else(|| {
+        failed("Cannot determine user data directory (neither XDG_DATA_HOME nor HOME is set).")
+    })?;
+    let icons_root = data.join("icons");
+    check_dir_no_symlink(&icons_root)?;
+    let theme_dir = icons_root.join(id);
+    let exists = check_dir_no_symlink(&theme_dir)?;
+    check_dest_no_symlink(&theme_dir.join("index.theme"))?;
+
+    let mut seen = BTreeSet::new();
+    let mut icons = Vec::with_capacity(icons_arr.len());
+    for (idx, item) in icons_arr.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| bad_request(format!("`icons[{idx}]` must be an object.")))?;
+        for k in obj.keys() {
+            if !matches!(k.as_str(), "category" | "name" | "svg" | "source_path") {
+                return Err(bad_request(format!(
+                    "Unknown property `{k}` in `icons[{idx}]`. Allowed: category, name, svg, source_path."
+                )));
+            }
+        }
+        let category = obj
+            .get("category")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad_request(format!("`icons[{idx}].category` is required.")))?;
+        if !ICON_CATEGORIES.contains(&category) {
+            return Err(bad_request(format!(
+                "`icons[{idx}].category` must be one of: {}.",
+                ICON_CATEGORIES.join(", ")
+            )));
+        }
+        let icon_name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad_request(format!("`icons[{idx}].name` is required.")))?;
+        validate_icon_name(icon_name)?;
+        if !seen.insert((category.to_string(), icon_name.to_string())) {
+            return Err(bad_request(format!(
+                "Duplicate icon `{category}/{icon_name}` in `icons`."
+            )));
+        }
+
+        let svg_opt = obj.get("svg").filter(|v| !v.is_null());
+        let src_opt = obj.get("source_path").filter(|v| !v.is_null());
+        if svg_opt.is_some() == src_opt.is_some() {
+            return Err(bad_request(format!(
+                "`icons[{idx}]` must provide exactly one of `svg` or `source_path`."
+            )));
+        }
+
+        let (fmt, bytes) = if let Some(v) = svg_opt {
+            let s = v
+                .as_str()
+                .ok_or_else(|| bad_request(format!("`icons[{idx}].svg` must be text.")))?;
+            validate_safe_svg(s, ICON_SVG_MAX_BYTES, &format!("icons[{idx}].svg"))?;
+            ("svg", s.as_bytes().to_vec())
+        } else {
+            let p = src_opt
+                .and_then(Value::as_str)
+                .ok_or_else(|| bad_request(format!("`icons[{idx}].source_path` must be text.")))?;
+            read_and_sniff_image(
+                Path::new(p),
+                ICON_MAX_BYTES,
+                false,
+                &format!("icons[{idx}].source_path"),
+            )?
+        };
+
+        let size_dir = if fmt == "svg" { "scalable" } else { "128x128" };
+        let dir_rel = format!("{size_dir}/{category}");
+        let rel_path = format!("{dir_rel}/{icon_name}.{fmt}");
+        let dest = theme_dir.join(&rel_path);
+        check_dir_no_symlink(&theme_dir.join(size_dir))?;
+        check_dir_no_symlink(&theme_dir.join(&dir_rel))?;
+        check_dest_no_symlink(&dest)?;
+
+        icons.push(IconEntryPlan {
+            category: category.to_string(),
+            name: icon_name.to_string(),
+            dir_rel,
+            rel_path,
+            dest,
+            bytes,
+        });
+    }
+
+    Ok(IconThemePlan {
+        id: id.to_string(),
+        name,
+        comment,
+        inherits,
+        theme_dir,
+        exists,
+        icons,
+        apply,
+    })
+}
+
+fn render_index_theme(name: &str, comment: &str, inherits: &[String], dirs: &BTreeSet<String>) -> String {
+    let dir_list: Vec<&str> = dirs.iter().map(String::as_str).collect();
+    let mut out = format!(
+        "[Icon Theme]\n\
+         Name={name}\n\
+         Comment={comment}\n\
+         Inherits={}\n\
+         Directories={}\n\n",
+        inherits.join(","),
+        dir_list.join(","),
+    );
+    for d in dirs {
+        let Some((size_dir, cat)) = d.split_once('/') else {
+            continue;
+        };
+        let size = if size_dir == "128x128" { 128 } else { 48 };
+        out.push_str(&format!(
+            "[{d}]\n\
+             Size={size}\n\
+             MinSize=16\n\
+             MaxSize=512\n\
+             Context={}\n\
+             Type=Scalable\n\n",
+            icon_context(cat),
+        ));
+    }
+    out
+}
+
+#[derive(Debug)]
+struct IconThemeSaveOwn {
+    dev: bool,
+    id: String,
+    name: String,
+    comment: String,
+    inherits: Vec<String>,
+    theme_dir: PathBuf,
+    icons: Vec<IconEntryPlan>,
+    apply: bool,
+}
+
+impl Own for IconThemeSaveOwn {
+    fn compose(&self, ctx: &Ctx) -> Result<Value, Failure> {
+        check_dir_no_symlink(&self.theme_dir)?;
+        fs::create_dir_all(&self.theme_dir).map_err(|e| {
+            failed(format!(
+                "Could not create `{}`: {e}",
+                self.theme_dir.display()
+            ))
+        })?;
+
+        let mut dirs = BTreeSet::new();
+        for icon in &self.icons {
+            write_atomic_no_symlink(&icon.dest, &icon.bytes)?;
+            dirs.insert(icon.dir_rel.clone());
+        }
+
+        // Preserve any existing scalable/<cat> and 128x128/<cat> directories.
+        for size_dir in ["scalable", "128x128"] {
+            let base = self.theme_dir.join(size_dir);
+            let Ok(meta) = fs::symlink_metadata(&base) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&base) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Some(cat) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if !ICON_CATEGORIES.contains(&cat.as_str()) {
+                    continue;
+                }
+                if let Ok(m) = fs::symlink_metadata(entry.path()) {
+                    if m.file_type().is_dir() && !m.file_type().is_symlink() {
+                        dirs.insert(format!("{size_dir}/{cat}"));
+                    }
+                }
+            }
+        }
+
+        let index_text = render_index_theme(&self.name, &self.comment, &self.inherits, &dirs);
+        write_atomic_no_symlink(&self.theme_dir.join("index.theme"), index_text.as_bytes())?;
+
+        // Invalidate Plasma icon cache if present as a regular file.
+        let mut cache_cleared = false;
+        if let Some(cache) = cache_dir() {
+            let kcache = cache.join("icon-cache.kcache");
+            if let Ok(meta) = fs::symlink_metadata(&kcache) {
+                if meta.file_type().is_file() && fs::remove_file(&kcache).is_ok() {
+                    cache_cleared = true;
+                }
+            }
+        }
+
+        // Best-effort sycoca refresh when kbuildsycoca6 is present.
+        if let Some(sycoca) = resolve_bin("kbuildsycoca6", self.dev) {
+            let _ = run_cmd(&sycoca, &["--noincremental".to_string()], ctx.deadline);
+        }
+
+        let live_reload = if self.apply {
+            let kw = resolve_bin("kwriteconfig6", self.dev).ok_or_else(|| {
+                failed("`kwriteconfig6` is not installed on this system.")
+            })?;
+            let args = vec![
+                "--file".to_string(),
+                "kdeglobals".to_string(),
+                "--group".to_string(),
+                "Icons".to_string(),
+                "--key".to_string(),
+                "Theme".to_string(),
+                "--type".to_string(),
+                "string".to_string(),
+                "--notify".to_string(),
+                "--".to_string(),
+                self.id.clone(),
+            ];
+            let out = run_cmd(&kw, &args, ctx.deadline).map_err(failed)?;
+            if !out.ok {
+                return Err(failed(format!(
+                    "Icon theme saved to `{}`, but `kwriteconfig6` failed (exit {}): {}",
+                    self.theme_dir.display(),
+                    out.code,
+                    first_err(&out)
+                )));
+            }
+            notify_global_settings(self.dev, 4, ctx.deadline)
+        } else {
+            json!({"status": "skipped"})
+        };
+
+        let written: Vec<String> = self.icons.iter().map(|i| i.rel_path.clone()).collect();
+        Ok(json!({
+            "id": self.id,
+            "name": self.name,
+            "path": self.theme_dir.to_string_lossy(),
+            "inherits": self.inherits,
+            "icons_written": written,
+            "applied": self.apply,
+            "cache_cleared": cache_cleared,
+            "live_reload": live_reload,
+        }))
+    }
+}
+
+fn build_icon_theme_save(call: &Call, context: &Context) -> Result<Prepared, Failure> {
+    let spec = call
+        .args()
+        .get("spec")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| bad_request("`spec` must be an object."))?;
+    let plan = plan_icon_theme_save(&spec, context.dev)?;
+    Ok(Prepared::Read(OpRead::own_within(
+        IconThemeSaveOwn {
+            dev: context.dev,
+            id: plan.id,
+            name: plan.name,
+            comment: plan.comment,
+            inherits: plan.inherits,
+            theme_dir: plan.theme_dir,
+            icons: plan.icons,
+            apply: plan.apply,
         },
         KDE_LIMIT,
     )))

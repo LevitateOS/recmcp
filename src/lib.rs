@@ -147,6 +147,7 @@ const DESKTOP_VARS: &[&str] = &[
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
     "XDG_DATA_DIRS",
+    "XDG_CACHE_HOME",
     "XDG_CURRENT_DESKTOP",
     "WAYLAND_DISPLAY",
     "DISPLAY",
