@@ -121,6 +121,14 @@ static RECAGENT: OnceLock<Option<PathBuf>> = OnceLock::new();
 #[cfg(feature = "system")]
 static RECFIREWALL: OnceLock<Option<PathBuf>> = OnceLock::new();
 
+/// A stand-in for reclogin-page: `RECLOGIN_PAGE_BIN` with `--dev`.
+#[cfg(feature = "system")]
+static RECLOGIN_PAGE: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Optional brand directory override for `reclogin-page` with `--dev`.
+#[cfg(feature = "system")]
+static RECLOGIN_BRAND_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+
 /// What `main` does before it serves with `--dev`.
 #[cfg(feature = "system")]
 pub fn remember_stand_ins() {
@@ -131,6 +139,18 @@ pub fn remember_stand_ins() {
     };
     let _ = RECAGENT.set(named("RECAGENT_BIN"));
     let _ = RECFIREWALL.set(named("RECMCP_RECFIREWALL"));
+    let _ = RECLOGIN_PAGE.set(named("RECLOGIN_PAGE_BIN"));
+    let _ = RECLOGIN_BRAND_DIR.set(named("RECLOGIN_BRAND_DIR"));
+}
+
+#[cfg(feature = "system")]
+pub(crate) fn reclogin_brand_dir() -> Option<&'static Path> {
+    RECLOGIN_BRAND_DIR.get().and_then(Option::as_deref)
+}
+
+#[cfg(feature = "system")]
+pub(crate) fn reclogin_page_stand_in() -> Option<&'static Path> {
+    RECLOGIN_PAGE.get().and_then(Option::as_deref)
 }
 
 #[cfg(feature = "system")]

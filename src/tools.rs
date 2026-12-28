@@ -34,6 +34,8 @@ mod firewall;
 #[cfg(feature = "system")]
 mod firewalld;
 #[cfg(feature = "system")]
+mod login_page;
+#[cfg(feature = "system")]
 mod rules;
 #[cfg(feature = "system")]
 mod spare;
@@ -91,12 +93,22 @@ pub struct Caller<'a> {
     pub host: &'a Host,
 }
 
-/// A tool's answer: the same facts twice, in words and as JSON.
+/// An inline image content block returned alongside a tool's text (never placed
+/// in `structuredContent` or `text`).
+#[derive(Debug, Clone)]
+pub struct ImageBlock {
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
+/// A tool's answer: the same facts twice, in words and as JSON, plus optional
+/// inline image blocks (e.g. rendered login page previews).
 #[derive(Debug, Clone)]
 pub struct Reply {
     /// The one text block, at most 12 KB.
     pub text: String,
     pub structured: Value,
+    pub images: Vec<ImageBlock>,
 }
 
 type Out = Result<Reply, Stop>;
@@ -1011,6 +1023,114 @@ const WRITTEN: &[Tool] = &[
         output: || out(json!({"run": {"type": "string"}, "state": {"type": "string"}}), &["run", "state"]),
         run: stop_run,
     },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "login_page_guide",
+        title: "Read login Agent Page guide",
+        description: "Reads the complete reclogin Agent Page Standard 0.1 guide: allowed HTML/CSS/SVG, granular protected login slots, CSS custom property hooks, limits, and local images. Call this before designing a login page.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({
+            "target": {"type": "string", "enum": ["me", "system"], "description": "Which login page (`me` or `system`)."}
+        }), &[]),
+        output: || out(json!({"status": {"type": "string"}, "standard": {"type": "string"}, "guide": {"type": "string"}}), &["status"]),
+        run: login_page::login_page_guide,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "login_page_get",
+        title: "Read login Agent Page",
+        description: "Reads the live login Agent Page HTML/CSS, version history (`what`: `versions`), available local images (`what`: `images`), editable pages (`what`: `pages`), or a saved preview (`preview_id`).",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({
+            "target": {"type": "string", "enum": ["me", "system"], "description": "Which login page (`me` or `system`)."},
+            "what": {"type": "string", "enum": ["page", "versions", "images", "pages"], "description": "What to read."},
+            "preview_id": text_schema("Read a specific saved preview."),
+            "version_id": text_schema("Read a specific earlier version.")
+        }), &[]),
+        output: || out(json!({"status": {"type": "string"}}), &["status"]),
+        run: login_page::login_page_get,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "login_page_preview",
+        title: "Preview login Agent Page",
+        description: "Validates HTML and CSS (or atomic `edits` against the live page, or an earlier `version_id`) against Agent Page Standard 0.1 including drawn-page protected-slot checks, saves a private 24h preview, and returns an inline PNG preview image. Never changes the live login screen.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+        open_world: false,
+        input: || obj(json!({
+            "target": {"type": "string", "enum": ["me", "system"], "description": "Which login page (`me` or `system`)."},
+            "html": text_schema("Full Agent Page HTML fragment."),
+            "css": text_schema("Full Agent Page CSS."),
+            "edits": {"type": "array", "description": "Atomic edits: [{file: 'html'|'css', old, new, all?}]."},
+            "version_id": text_schema("Preview an earlier version from history."),
+            "disclosure": {"type": "string", "enum": ["human-only", "ai-assisted", "ai-autonomous"], "description": "Who wrote the visible words (Standard 7.2)."},
+            "size": text_schema("Preview dimensions as WxH (default 1280x800).")
+        }), &[]),
+        output: || out(json!({
+            "status": {"type": "string"},
+            "preview_id": {"type": "string"},
+            "target": {"type": "string"},
+            "html_errors": {"type": "array"},
+            "css_errors": {"type": "array"},
+            "warnings": {"type": "array"}
+        }), &["status"]),
+        run: login_page::login_page_preview,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "login_page_publish",
+        title: "Publish login Agent Page",
+        description: "Re-validates and atomically publishes an exact `preview_id` to the live login screen (`me` or `system`). Asks the person first and snapshots the previous live page for rollback.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+        open_world: false,
+        input: || obj(json!({
+            "target": {"type": "string", "enum": ["me", "system"], "description": "Which login page (`me` or `system`)."},
+            "preview_id": text_schema("Exact preview_id returned by login_page_preview.")
+        }), &["preview_id"]),
+        output: || out(json!({"status": {"type": "string"}, "target": {"type": "string"}, "version_id": {"type": "string"}}), &["status"]),
+        run: login_page::login_page_publish,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "login_page_remove",
+        title: "Remove login Agent Page",
+        description: "Archives and removes the live login Agent Page for `me` or `system`, restoring the built-in login screen. Asks the person first.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: true,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({
+            "target": {"type": "string", "enum": ["me", "system"], "description": "Which login page (`me` or `system`)."},
+            "confirm": {"type": "boolean", "description": "Must be true."}
+        }), &["confirm"]),
+        output: || out(json!({"status": {"type": "string"}, "target": {"type": "string"}, "removed": {"type": "boolean"}}), &["status"]),
+        run: login_page::login_page_remove,
+    },
     Tool {
         name: "page_read",
         title: "Read for a page",
@@ -1049,7 +1169,21 @@ pub(crate) fn offered() -> impl Iterator<Item = &'static Tool> {
     TOOLS
         .iter()
         .filter(|tool| tool.name != "rules" || has_rules())
+        .filter(|tool| !tool.name.starts_with("login_page_") || has_login_page())
         .filter(|tool| has_firewall_tool(tool.name))
+}
+
+/// Whether `reclogin-page` was here when the server started, and with it the
+/// `login_page_*` tools.
+pub(crate) fn has_login_page() -> bool {
+    #[cfg(feature = "system")]
+    {
+        login_page::offered()
+    }
+    #[cfg(not(feature = "system"))]
+    {
+        false
+    }
 }
 
 /// The one firewall's tools: recfirewall's, or else the tool of firewalld.
@@ -1213,6 +1347,7 @@ fn tell_person(arguments: &Value, _: &Caller) -> Out {
     Ok(Reply {
         text: "Sent. Whether the person has seen it cannot be known from here.".to_string(),
         structured: json!({"sent": true}),
+        images: Vec::new(),
     })
 }
 
@@ -1417,6 +1552,16 @@ fn reply(doc: Doc, structured: Value) -> Out {
     Ok(Reply {
         text: doc.finish(),
         structured,
+        images: Vec::new(),
+    })
+}
+
+#[cfg(feature = "system")]
+fn reply_with_images(doc: Doc, structured: Value, images: Vec<ImageBlock>) -> Out {
+    Ok(Reply {
+        text: doc.finish(),
+        structured,
+        images,
     })
 }
 
@@ -4116,6 +4261,7 @@ fn page_answer(value: Value) -> Out {
     Ok(Reply {
         text: "The answer is for the page that asked.".to_string(),
         structured,
+        images: Vec::new(),
     })
 }
 
@@ -4191,6 +4337,7 @@ fn page_change(arguments: &Value, caller: &Caller) -> Out {
         return Ok(Reply {
             text: nothing.clone(),
             structured: json!({"nothing": nothing}),
+            images: Vec::new(),
         });
     }
     let started = go(caller, "page_change", &plan, None)?;
@@ -4198,10 +4345,12 @@ fn page_change(arguments: &Value, caller: &Caller) -> Out {
         Some(run) => Ok(Reply {
             text: format!("Started run {run}."),
             structured: json!({"run": run}),
+            images: Vec::new(),
         }),
         None => Ok(Reply {
             text: "Done.".to_string(),
             structured: started.answer.unwrap_or_else(|| json!({})),
+            images: Vec::new(),
         }),
     }
 }

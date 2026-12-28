@@ -131,8 +131,10 @@ pub fn serve_with(surface: Surface, options: Options, host_asks: bool) -> anyhow
     // program here and not a page at its first opening.
     let pages = web::document(&surface)
         .map_err(|why| anyhow::anyhow!("The pages could not be made: {why}"))?;
-    // Also once: whether there is a recagent to offer `rules` for.
+    // Also once: whether there is a recagent to offer `rules` for, and
+    // reclogin-page for `login_page_*`.
     tools::has_rules();
+    tools::has_login_page();
     // And which firewall is here.
     #[cfg(feature = "system")]
     crate::ops::firewalld::instead();
@@ -988,6 +990,7 @@ impl Server {
                 Reply {
                     text,
                     structured: json!({ SAID_NO: true }),
+                    images: Vec::new(),
                 },
                 true,
             ),
@@ -996,6 +999,7 @@ impl Server {
                 Reply {
                     text,
                     structured: json!({ SAID_NO: true, NOT_SHOWN: true }),
+                    images: Vec::new(),
                 },
                 true,
             ),
@@ -1307,8 +1311,16 @@ fn replied(tool: &Tool, reply: Reply, declined: bool) -> Value {
     clean_all(&mut structured);
     let text = clean::clean(&reply.text, LONGEST_TEXT);
     add_message(tool, &mut structured, &text, declined);
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    for img in reply.images {
+        content.push(json!({
+            "type": "image",
+            "data": img.data_base64,
+            "mimeType": img.mime_type,
+        }));
+    }
     json!({
-        "content": [{ "type": "text", "text": text }],
+        "content": content,
         "structuredContent": structured,
         "isError": false,
     })

@@ -44,6 +44,8 @@ pub mod recipe;
 #[cfg(feature = "system")]
 pub mod firewalld;
 #[cfg(feature = "system")]
+pub mod login_page;
+#[cfg(feature = "system")]
 pub mod system;
 
 // ------------------------------------------------------------------ the table

@@ -94,6 +94,7 @@ pub(crate) fn get(begun: &Begun, id: &str) -> Option<Value> {
         Err(Stop::Failed(failure)) => tools::Reply {
             text: failure.text,
             structured: json!({ "run": id }),
+            images: Vec::new(),
         },
         Err(_) => return None,
     };

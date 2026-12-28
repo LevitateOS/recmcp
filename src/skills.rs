@@ -42,6 +42,7 @@ const SOURCES: &[(&str, &str)] = &[
     skill!("system", "report-a-crash"),
     skill!("system", "write-a-recipe"),
     skill!("system", "react-to-events"),
+    skill!("system", "login-page"),
 ];
 #[cfg(not(feature = "system"))]
 const SOURCES: &[(&str, &str)] = &[

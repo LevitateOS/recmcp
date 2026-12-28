@@ -135,11 +135,23 @@ fn answered(mut answer: Value, after: Option<String>) -> Out {
     for line in left.into_iter().chain(after) {
         doc.line(line);
     }
-    let Reply { text, structured } = reply(doc, answer)?;
+    let Reply {
+        text,
+        structured,
+        images,
+    } = reply(doc, answer)?;
     if failed {
-        Err(Stop::Answered(Box::new(Reply { text, structured })))
+        Err(Stop::Answered(Box::new(Reply {
+            text,
+            structured,
+            images,
+        })))
     } else {
-        Ok(Reply { text, structured })
+        Ok(Reply {
+            text,
+            structured,
+            images,
+        })
     }
 }
 

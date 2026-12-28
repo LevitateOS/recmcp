@@ -114,6 +114,8 @@ const TABLE: &[Row] = &[
         &["action", "port", "from", "why"],
     ),
     ("recipes.put", CHANGE, CHANGE, &["name", "text"]),
+    ("login_page.publish", CHANGE, CHANGE, &["target", "preview_id", "preview_dir"]),
+    ("login_page.remove", CHANGE, CHANGE, &["target"]),
     ("system.restart", CHANGE, CHANGE, &[]),
 ];
 /// The arguments of operations of [`TABLE`] that only the person uses, with
@@ -135,6 +137,7 @@ const SETS: &[&[Op]] = &[
     ops::system::OPS,
     ops::system::PUT_RECIPE,
     ops::firewalld::OPS,
+    ops::login_page::OPS,
 ];
 
 /// The longest request, and how long it may take to come.
@@ -727,7 +730,8 @@ fn carry_out(asked: Do, uid: u32) -> Result<Done, Failure> {
         store: None,
         approvals: Vec::new(),
     };
-    let prepared = ops::prepare(op, &asked.args, &context)?;
+    let bound_args = ops::login_page::bind_caller(op.name, &asked.args, uid)?;
+    let prepared = ops::prepare(op, &bound_args, &context)?;
     if let Prepared::Read(read) = &prepared {
         if !read.changes() {
             covered(uid, &asked.op, &asked.args)?;

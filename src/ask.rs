@@ -61,7 +61,9 @@ fn unasked(binding: &Binding) -> bool {
 /// `--host-asks`. Every tool of the agent that changes something goes through
 /// [`need`], but for the one that stops a run, which is always allowed.
 pub fn may_need_yes(tool: &Tool) -> bool {
-    tool.side == Side::Agent && !tool.read_only && tool.name != "stop_run"
+    tool.side == Side::Agent
+        && !tool.read_only
+        && !matches!(tool.name, "stop_run" | "login_page_preview")
 }
 
 /// What a pass is good for: the agent's tool, and the operation behind it.
@@ -501,6 +503,16 @@ pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
         "recipes.put" => format!(
             "install -m 644 {name}.rhai /var/lib/recipe/recipes/{name}.rhai",
             name = text("name")
+        ),
+        "login_page.publish" => format!(
+            "reclogin-page publish --target {} --preview {} --preview-dir {}",
+            quoted(text("target")),
+            quoted(text("preview_id")),
+            quoted(text("preview_dir"))
+        ),
+        "login_page.remove" => format!(
+            "reclogin-page remove --confirm --target {}",
+            quoted(text("target"))
         ),
         other => format!("recab, for {other}"),
     };
