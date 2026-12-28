@@ -1204,6 +1204,54 @@ const WRITTEN: &[Tool] = &[
     },
     #[cfg(feature = "system")]
     Tool {
+        name: "kde_color_scheme_save",
+        title: "Save a KDE color scheme",
+        description: "Creates or updates a user-scoped `.colors` scheme in `~/.local/share/color-schemes/` from a built-in OS preset (`acornos-dark`, `acornos-light`, `emberos-dark`, `emberos-light`, `levitateos-dark`, `levitateos-light`) or a custom `#RRGGBB` palette (auto-deriving omitted roles), and optionally applies it immediately with `plasma-apply-colorscheme`. No root needed; asks the person first.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({
+            "preset": {"type": "string", "enum": crate::ops::kde::COLOR_SCHEME_PRESETS, "description": "Built-in OS color palette preset."},
+            "id": text_schema("Scheme id / filename stem (defaults to preset id, e.g. `AcornOSDark`)."),
+            "name": text_schema("Human-readable display name (defaults to preset name or `id`)."),
+            "palette": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Custom `#RRGGBB` colors (overrides `preset` when set; requires `surface`, `text`, and `accent` without `preset`).",
+                "properties": {
+                    "surface": text_schema("Window background (`#RRGGBB`)."),
+                    "surface_raised": text_schema("View/button/tooltip background (`#RRGGBB`)."),
+                    "surface_sunken": text_schema("Alternate row / sunken background (`#RRGGBB`)."),
+                    "text": text_schema("Primary foreground text (`#RRGGBB`)."),
+                    "text_muted": text_schema("Inactive / muted text (`#RRGGBB`)."),
+                    "accent": text_schema("Selection, link, and focus color (`#RRGGBB`)."),
+                    "highlight": text_schema("Visited link / secondary accent (`#RRGGBB`)."),
+                    "band": text_schema("Header / active titlebar background (`#RRGGBB`)."),
+                    "on_band": text_schema("Header / active titlebar foreground (`#RRGGBB`)."),
+                    "ok": text_schema("Positive status color (`#RRGGBB`)."),
+                    "warn": text_schema("Neutral / warning status color (`#RRGGBB`)."),
+                    "bad": text_schema("Negative / error status color (`#RRGGBB`).")
+                }
+            },
+            "apply": {"type": "boolean", "description": "Apply immediately via `plasma-apply-colorscheme` (default true)."}
+        }), &[]),
+        output: || out(json!({
+            "id": {"type": "string"},
+            "name": {"type": "string"},
+            "path": {"type": "string"},
+            "applied": {"type": "boolean"},
+            "preset": {"type": ["string", "null"]},
+            "palette": {"type": "object"},
+            "confirmed_by": {"type": "string"}
+        }), &["id", "path", "applied"]),
+        run: kde::kde_color_scheme_save,
+    },
+    #[cfg(feature = "system")]
+    Tool {
         name: "kde_setting_get",
         title: "Read a KDE System Setting",
         description: "Reads one user-scoped KDE Plasma 6 System Settings value from `~/.config/<file>` via `kreadconfig6`. Call without `file` to list allowed config files and common setting keys.",

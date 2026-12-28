@@ -314,8 +314,8 @@ def check_kde_visibility(binary):
                 bad("kde", "missing kde-personalization prompt when KDE is present")
             if "skill://kde-personalization/SKILL.md" not in res_uris:
                 bad("kde", "missing kde-personalization resource when KDE is present")
-            if len(kde_tools) != 8:
-                bad("kde", f"expected 8 kde_* tools when KDE is present, got {kde_tools}")
+            if len(kde_tools) != 9:
+                bad("kde", f"expected 9 kde_* tools when KDE is present, got {kde_tools}")
             if "kde_look" not in instructions:
                 bad("kde", "missing KDE bullet in instructions when KDE is present")
             if len(instructions.encode()) > 2048:

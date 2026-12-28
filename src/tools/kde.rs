@@ -352,7 +352,93 @@ pub(super) fn kde_look_set(arguments: &Value, caller: &Caller) -> Out {
     reply(doc, out)
 }
 
-// ------------------------------------------------------------ kde_setting_get
+// ------------------------------------------------------ kde_color_scheme_save
+
+pub(super) fn kde_color_scheme_save(arguments: &Value, caller: &Caller) -> Out {
+    let given = args(
+        arguments,
+        "kde_color_scheme_save",
+        &["preset", "id", "name", "palette", "apply"],
+    )?;
+    let spec_obj = given.0.clone();
+    let scheme = kde::plan_color_scheme(&spec_obj, caller.options.dev)?;
+    let op = op_named(caller, "kde.color_scheme_save")?;
+
+    let mut text = format!(
+        "Save a KDE Plasma color scheme for this account on {}:\n",
+        crate::mcp::system()
+    );
+    text.push_str(&format!("- Scheme: {} (`{}`)\n", scheme.name, scheme.id));
+    if let Some(preset) = &scheme.preset {
+        text.push_str(&format!("- Preset: {preset}\n"));
+    }
+    text.push_str(&format!(
+        "- File: {}{}\n",
+        scheme.path.display(),
+        if scheme.exists {
+            " (overwrites existing file)"
+        } else {
+            ""
+        }
+    ));
+    text.push_str(&format!(
+        "- Colors: surface={}, text={}, accent={}, band={}\n",
+        scheme.summary["surface"].as_str().unwrap_or(""),
+        scheme.summary["text"].as_str().unwrap_or(""),
+        scheme.summary["accent"].as_str().unwrap_or(""),
+        scheme.summary["band"].as_str().unwrap_or(""),
+    ));
+    if scheme.apply {
+        text.push_str(&format!(
+            "Command: plasma-apply-colorscheme {}",
+            q_arg(&scheme.id)
+        ));
+    } else {
+        text.push_str("Will save the file without applying it.");
+    }
+
+    let plan = Plan {
+        op,
+        args: json!({ "spec": Value::Object(spec_obj) }),
+        question: Some(question(
+            text,
+            if scheme.apply {
+                "Save and apply scheme"
+            } else {
+                "Save scheme"
+            },
+            "Cancel",
+        )?),
+        approvals: Vec::new(),
+        programs: Vec::new(),
+        nothing: None,
+        left_out: Vec::new(),
+    };
+    let (answer, confirmed) = run_confirmed(caller, "kde_color_scheme_save", &plan)?;
+    let mut doc = Doc::new();
+    if scheme.apply {
+        doc.line(format!(
+            "Saved and applied KDE color scheme `{}` ({}).",
+            scheme.id,
+            scheme.path.display()
+        ));
+    } else {
+        doc.line(format!(
+            "Saved KDE color scheme `{}` ({}).",
+            scheme.id,
+            scheme.path.display()
+        ));
+    }
+    let said = confirmed_words(confirmed);
+    if !said.is_empty() {
+        doc.line(said);
+    }
+    let mut out = answer;
+    if let Some(m) = out.as_object_mut() {
+        m.insert("confirmed_by".to_string(), json!(confirmed_name(confirmed)));
+    }
+    reply(doc, out)
+}
 
 pub(super) fn kde_setting_get(arguments: &Value, caller: &Caller) -> Out {
     let given = args(

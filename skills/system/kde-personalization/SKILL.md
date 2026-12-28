@@ -10,6 +10,8 @@ Use these tools on systems with KDE Plasma 6 installed. Every change runs as the
 1. Call `kde_look` with `what` set to overview (default), global themes, color schemes, desktop themes, cursor themes, icon themes, wallpapers, fonts, or panel to see current values and installed options.
 2. Call `kde_look_set` with the fields to update: `global_theme`, `reset_layout`, `color_scheme`, `accent_color`, `desktop_theme`, `cursor_theme`, `cursor_size`, `icon_theme`, `widget_style`, `wallpaper`, `wallpaper_fill_mode`, `fonts`, or `panel`.
 3. Only pass `reset_layout=true` with `global_theme` when the person explicitly wants their panel and widget layout reset to the theme default.
+4. For stock upstream KDE Breeze on LevitateOS (whose global theme defaults point at the OS scheme and wallpaper), call `kde_look_set` with `color_scheme` set to BreezeDark or BreezeLight, `desktop_theme` set to default or breeze-dark, `icon_theme` set to breeze-dark or breeze, `cursor_theme`, and `wallpaper` set to `/usr/share/wallpapers/Next`.
+5. To create and apply a custom color scheme (or switch to a built-in OS palette) in one call, use `kde_color_scheme_save` with `preset` set to acornos-dark, acornos-light, emberos-dark, emberos-light, levitateos-dark, or levitateos-light, or with `id`, optional `name`, and `palette` containing `#RRGGBB` values (at least surface, text, and accent when no `preset` is given). Pass `apply=false` to save without activating.
 
 ## User-scoped System Settings
 

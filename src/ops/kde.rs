@@ -121,6 +121,30 @@ pub(crate) const SETTING_TYPES: &[&str] = &["string", "bool", "int", "double", "
 pub(crate) const DISPLAY_ROTATIONS: &[&str] = &["none", "normal", "left", "right", "inverted"];
 /// Power profiles accepted by `powerprofilesctl`.
 pub(crate) const POWER_PROFILES: &[&str] = &["power-saver", "balanced", "performance"];
+/// Built-in OS color scheme presets matching `recipes/os-facts.rhai`.
+pub(crate) const COLOR_SCHEME_PRESETS: &[&str] = &[
+    "acornos-dark",
+    "acornos-light",
+    "emberos-dark",
+    "emberos-light",
+    "levitateos-dark",
+    "levitateos-light",
+];
+/// Allowed palette keys in `kde_color_scheme_save`.
+const PALETTE_KEYS: &[&str] = &[
+    "surface",
+    "surface_raised",
+    "surface_sunken",
+    "text",
+    "text_muted",
+    "accent",
+    "highlight",
+    "band",
+    "on_band",
+    "ok",
+    "warn",
+    "bad",
+];
 
 /// Font role mappings from tool JSON keys to `(group, key)` in `kdeglobals`.
 pub(crate) const FONT_ROLES: &[(&str, &str, &str)] = &[
@@ -140,6 +164,14 @@ pub static OPS: &[Op] = &[
         answer: Answer::Json,
         changes: true,
         build: build_look_set,
+    },
+    Op {
+        name: "kde.color_scheme_save",
+        arguments: &[Argument::new("spec", Kind::Other(pass_object))],
+        who: Who::Person,
+        answer: Answer::Json,
+        changes: true,
+        build: build_color_scheme_save,
     },
     Op {
         name: "kde.setting_set",
@@ -1749,6 +1781,806 @@ fn build_power_set(call: &Call, context: &Context) -> Result<Prepared, Failure> 
         .ok_or_else(|| failed("powerprofilesctl is not installed on this system."))?;
     Ok(Prepared::Read(OpRead::own_within(
         PowerSetOwn { bin, profile },
+        KDE_LIMIT,
+    )))
+}
+
+// ------------------------------------------------------------- color schemes
+
+#[derive(Debug, Clone, Copy)]
+struct Rgb(u8, u8, u8);
+
+impl Rgb {
+    fn parse(raw: &str, label: &str) -> Result<Rgb, Failure> {
+        let hex = raw.strip_prefix('#').ok_or_else(|| {
+            bad_request(format!("`{label}` must be a `#RRGGBB` hex color."))
+        })?;
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(bad_request(format!(
+                "`{label}` must be a 6-digit `#RRGGBB` hex color."
+            )));
+        }
+        let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| bad_request(label))?;
+        let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| bad_request(label))?;
+        let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| bad_request(label))?;
+        Ok(Rgb(r, g, b))
+    }
+
+    fn hex(self) -> String {
+        format!("#{:02X}{:02X}{:02X}", self.0, self.1, self.2)
+    }
+
+    fn kde(self) -> String {
+        format!("{},{},{}", self.0, self.1, self.2)
+    }
+
+    fn is_dark(self) -> bool {
+        (0.2126 * f64::from(self.0) + 0.7152 * f64::from(self.1) + 0.0722 * f64::from(self.2))
+            / 255.0
+            < 0.5
+    }
+
+    fn mix(self, other: Rgb, t: f64) -> Rgb {
+        let ch = |a: u8, b: u8| -> u8 {
+            (f64::from(a) * (1.0 - t) + f64::from(b) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Rgb(ch(self.0, other.0), ch(self.1, other.1), ch(self.2, other.2))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SchemePalette {
+    surface: Rgb,
+    surface_raised: Rgb,
+    surface_sunken: Rgb,
+    text: Rgb,
+    text_muted: Rgb,
+    accent: Rgb,
+    highlight: Rgb,
+    band: Rgb,
+    on_band: Rgb,
+    ok: Rgb,
+    warn: Rgb,
+    bad: Rgb,
+}
+
+impl SchemePalette {
+    fn summary(&self) -> Value {
+        json!({
+            "surface": self.surface.hex(),
+            "surface_raised": self.surface_raised.hex(),
+            "surface_sunken": self.surface_sunken.hex(),
+            "text": self.text.hex(),
+            "text_muted": self.text_muted.hex(),
+            "accent": self.accent.hex(),
+            "highlight": self.highlight.hex(),
+            "band": self.band.hex(),
+            "on_band": self.on_band.hex(),
+            "ok": self.ok.hex(),
+            "warn": self.warn.hex(),
+            "bad": self.bad.hex(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StatusColors {
+    accent: Rgb,
+    highlight: Rgb,
+    ok: Rgb,
+    warn: Rgb,
+    bad: Rgb,
+}
+
+/// Companion OS palettes matching `recipes/os-facts.rhai`.
+fn os_palette(os_id: &str, dark: bool) -> SchemePalette {
+    match (os_id, dark) {
+        ("acornos", false) => SchemePalette {
+            surface: Rgb(0xE6, 0xDF, 0xCF),
+            surface_raised: Rgb(0xEF, 0xE9, 0xDB),
+            surface_sunken: Rgb(0xD9, 0xD1, 0xBE),
+            text: Rgb(0x24, 0x1A, 0x12),
+            text_muted: Rgb(0x6B, 0x5D, 0x4F),
+            accent: Rgb(0x64, 0x45, 0x32),
+            highlight: Rgb(0x21, 0x44, 0x38),
+            band: Rgb(0x64, 0x45, 0x32),
+            on_band: Rgb(0xF2, 0xEE, 0xE4),
+            ok: Rgb(0x2F, 0x6B, 0x3F),
+            warn: Rgb(0x7F, 0x52, 0x00),
+            bad: Rgb(0xB2, 0x2F, 0x27),
+        },
+        ("acornos", true) => SchemePalette {
+            surface: Rgb(0x1F, 0x17, 0x11),
+            surface_raised: Rgb(0x2B, 0x20, 0x19),
+            surface_sunken: Rgb(0x15, 0x0F, 0x0A),
+            text: Rgb(0xF2, 0xEE, 0xE4),
+            text_muted: Rgb(0xA8, 0x98, 0x86),
+            accent: Rgb(0xE4, 0xCB, 0xA6),
+            highlight: Rgb(0xC7, 0xD9, 0xBA),
+            band: Rgb(0x64, 0x45, 0x32),
+            on_band: Rgb(0xF2, 0xEE, 0xE4),
+            ok: Rgb(0xA9, 0xCF, 0x9A),
+            warn: Rgb(0xF0, 0xB8, 0x66),
+            bad: Rgb(0xF0, 0xA4, 0x97),
+        },
+        ("emberos", false) => SchemePalette {
+            surface: Rgb(0xE6, 0xDB, 0xDA),
+            surface_raised: Rgb(0xEF, 0xE6, 0xE5),
+            surface_sunken: Rgb(0xD9, 0xCB, 0xC9),
+            text: Rgb(0x24, 0x14, 0x16),
+            text_muted: Rgb(0x6E, 0x55, 0x58),
+            accent: Rgb(0x6D, 0x28, 0x2E),
+            highlight: Rgb(0x21, 0x44, 0x38),
+            band: Rgb(0x6D, 0x28, 0x2E),
+            on_band: Rgb(0xF2, 0xEE, 0xE4),
+            ok: Rgb(0x2F, 0x6B, 0x3F),
+            warn: Rgb(0x7F, 0x52, 0x00),
+            bad: Rgb(0xB2, 0x2F, 0x27),
+        },
+        ("emberos", true) => SchemePalette {
+            surface: Rgb(0x1E, 0x13, 0x14),
+            surface_raised: Rgb(0x2A, 0x1B, 0x1D),
+            surface_sunken: Rgb(0x14, 0x0C, 0x0D),
+            text: Rgb(0xF2, 0xEE, 0xE4),
+            text_muted: Rgb(0xA8, 0x92, 0x94),
+            accent: Rgb(0xE4, 0xC0, 0xBE),
+            highlight: Rgb(0xC7, 0xD9, 0xBA),
+            band: Rgb(0x6D, 0x28, 0x2E),
+            on_band: Rgb(0xF2, 0xEE, 0xE4),
+            ok: Rgb(0xA9, 0xCF, 0x9A),
+            warn: Rgb(0xF0, 0xB8, 0x66),
+            bad: Rgb(0xF0, 0xA4, 0x97),
+        },
+        ("levitateos", false) => SchemePalette {
+            surface: Rgb(0xDD, 0xE2, 0xD2),
+            surface_raised: Rgb(0xE8, 0xEC, 0xDF),
+            surface_sunken: Rgb(0xCF, 0xD6, 0xC3),
+            text: Rgb(0x14, 0x22, 0x1A),
+            text_muted: Rgb(0x5C, 0x64, 0x59),
+            accent: Rgb(0x21, 0x44, 0x38),
+            highlight: Rgb(0x64, 0x45, 0x32),
+            band: Rgb(0x21, 0x44, 0x38),
+            on_band: Rgb(0xF2, 0xEE, 0xE4),
+            ok: Rgb(0x2F, 0x6B, 0x3F),
+            warn: Rgb(0x7F, 0x52, 0x00),
+            bad: Rgb(0xB2, 0x2F, 0x27),
+        },
+        _ => SchemePalette {
+            surface: Rgb(0x14, 0x22, 0x1A),
+            surface_raised: Rgb(0x1D, 0x2D, 0x24),
+            surface_sunken: Rgb(0x0D, 0x17, 0x11),
+            text: Rgb(0xF2, 0xEE, 0xE4),
+            text_muted: Rgb(0x9A, 0xA8, 0x9D),
+            accent: Rgb(0xC7, 0xD9, 0xBA),
+            highlight: Rgb(0xE4, 0xCB, 0xA6),
+            band: Rgb(0x21, 0x44, 0x38),
+            on_band: Rgb(0xF2, 0xEE, 0xE4),
+            ok: Rgb(0xA9, 0xCF, 0x9A),
+            warn: Rgb(0xF0, 0xB8, 0x66),
+            bad: Rgb(0xF0, 0xA4, 0x97),
+        },
+    }
+}
+
+fn preset_meta(preset: &str) -> Result<(&'static str, bool, &'static str, &'static str), Failure> {
+    match preset {
+        "acornos-dark" => Ok(("acornos", true, "AcornOSDark", "AcornOS Dark")),
+        "acornos-light" => Ok(("acornos", false, "AcornOSLight", "AcornOS Light")),
+        "emberos-dark" => Ok(("emberos", true, "EmberOSDark", "EmberOS Dark")),
+        "emberos-light" => Ok(("emberos", false, "EmberOSLight", "EmberOS Light")),
+        "levitateos-dark" => Ok(("levitateos", true, "LevitateOSDark", "LevitateOS Dark")),
+        "levitateos-light" => Ok(("levitateos", false, "LevitateOSLight", "LevitateOS Light")),
+        _ => Err(bad_request(format!(
+            "`preset` must be one of: {}.",
+            COLOR_SCHEME_PRESETS.join(", ")
+        ))),
+    }
+}
+
+fn status_on(bg: Rgb, base: &SchemePalette, os_id: Option<&str>) -> StatusColors {
+    if let Some(os) = os_id {
+        let p = os_palette(os, bg.is_dark());
+        return StatusColors {
+            accent: p.accent,
+            highlight: p.highlight,
+            ok: p.ok,
+            warn: p.warn,
+            bad: p.bad,
+        };
+    }
+    if bg.is_dark() {
+        let accent = if base.accent.is_dark() {
+            base.accent.mix(Rgb(242, 238, 228), 0.5)
+        } else {
+            base.accent
+        };
+        let highlight = if base.highlight.is_dark() {
+            base.highlight.mix(Rgb(242, 238, 228), 0.5)
+        } else {
+            base.highlight
+        };
+        StatusColors {
+            accent,
+            highlight,
+            ok: Rgb(169, 207, 154),
+            warn: Rgb(240, 184, 102),
+            bad: Rgb(240, 164, 151),
+        }
+    } else {
+        let accent = if !base.accent.is_dark() {
+            base.accent.mix(Rgb(20, 24, 22), 0.4)
+        } else {
+            base.accent
+        };
+        let highlight = if !base.highlight.is_dark() {
+            base.highlight.mix(Rgb(20, 24, 22), 0.4)
+        } else {
+            base.highlight
+        };
+        StatusColors {
+            accent,
+            highlight,
+            ok: Rgb(47, 107, 63),
+            warn: Rgb(127, 82, 0),
+            bad: Rgb(178, 47, 39),
+        }
+    }
+}
+
+fn kde_group(
+    name: &str,
+    bg: Rgb,
+    alt: Rgb,
+    fg: Rgb,
+    inactive: Rgb,
+    status: StatusColors,
+) -> String {
+    format!(
+        "[{name}]\n\
+         BackgroundAlternate={}\n\
+         BackgroundNormal={}\n\
+         DecorationFocus={}\n\
+         DecorationHover={}\n\
+         ForegroundActive={}\n\
+         ForegroundInactive={}\n\
+         ForegroundLink={}\n\
+         ForegroundNegative={}\n\
+         ForegroundNeutral={}\n\
+         ForegroundNormal={}\n\
+         ForegroundPositive={}\n\
+         ForegroundVisited={}\n\n",
+        alt.kde(),
+        bg.kde(),
+        status.accent.kde(),
+        status.accent.kde(),
+        status.accent.kde(),
+        inactive.kde(),
+        status.accent.kde(),
+        status.bad.kde(),
+        status.warn.kde(),
+        fg.kde(),
+        status.ok.kde(),
+        status.highlight.kde(),
+    )
+}
+
+/// Render a full KDE Plasma 6 `.colors` file matching `recipes/look.rhai::kde_colour_scheme`.
+fn render_kde_color_scheme(id: &str, name: &str, p: &SchemePalette, os_id: Option<&str>) -> String {
+    let base_s = StatusColors {
+        accent: p.accent,
+        highlight: p.highlight,
+        ok: p.ok,
+        warn: p.warn,
+        bad: p.bad,
+    };
+    let s_raw = status_on(p.accent, p, os_id);
+    let s = StatusColors {
+        accent: p.surface,
+        highlight: p.surface,
+        ok: s_raw.ok,
+        warn: s_raw.warn,
+        bad: s_raw.bad,
+    };
+    let b = status_on(p.band, p, os_id);
+    let mut t = String::new();
+    t.push_str(
+        "[ColorEffects:Disabled]\n\
+         Color=56,56,56\n\
+         ColorAmount=0\n\
+         ColorEffect=0\n\
+         ContrastAmount=0.65\n\
+         ContrastEffect=1\n\
+         IntensityAmount=0.1\n\
+         IntensityEffect=2\n\n\
+         [ColorEffects:Inactive]\n\
+         ChangeSelectionColor=true\n\
+         Color=112,111,110\n\
+         ColorAmount=0.025\n\
+         ColorEffect=2\n\
+         ContrastAmount=0.1\n\
+         ContrastEffect=2\n\
+         Enable=false\n\
+         IntensityAmount=0\n\
+         IntensityEffect=0\n\n",
+    );
+    t.push_str(&kde_group(
+        "Colors:Button",
+        p.surface_raised,
+        p.surface_raised.mix(p.accent, 0.25),
+        p.text,
+        p.text_muted,
+        base_s,
+    ));
+    t.push_str(&kde_group(
+        "Colors:Complementary",
+        p.band,
+        p.band.mix(p.on_band, 0.1),
+        p.on_band,
+        p.on_band.mix(p.band, 0.35),
+        b,
+    ));
+    t.push_str(&kde_group(
+        "Colors:Header",
+        p.band,
+        p.band.mix(p.on_band, 0.1),
+        p.on_band,
+        p.on_band.mix(p.band, 0.35),
+        b,
+    ));
+    t.push_str(&kde_group(
+        "Colors:Header][Inactive",
+        p.surface,
+        p.surface_sunken,
+        p.text,
+        p.text_muted,
+        base_s,
+    ));
+    t.push_str(&kde_group(
+        "Colors:Selection",
+        p.accent,
+        p.accent.mix(p.surface, 0.5),
+        p.surface,
+        p.surface.mix(p.accent, 0.3),
+        s,
+    ));
+    t.push_str(&kde_group(
+        "Colors:Tooltip",
+        p.surface_raised,
+        p.surface,
+        p.text,
+        p.text_muted,
+        base_s,
+    ));
+    t.push_str(&kde_group(
+        "Colors:View",
+        p.surface_raised,
+        p.surface_sunken,
+        p.text,
+        p.text_muted,
+        base_s,
+    ));
+    t.push_str(&kde_group(
+        "Colors:Window",
+        p.surface,
+        p.surface_sunken,
+        p.text,
+        p.text_muted,
+        base_s,
+    ));
+    t.push_str(&format!(
+        "[WM]\n\
+         activeBackground={}\n\
+         activeBlend={}\n\
+         activeForeground={}\n\
+         inactiveBackground={}\n\
+         inactiveBlend={}\n\
+         inactiveForeground={}\n\n\
+         [General]\n\
+         ColorScheme={id}\n\
+         Name={name}\n\
+         shadeSortColumn=true\n\n\
+         [KDE]\n\
+         contrast=4\n",
+        p.band.kde(),
+        p.band.kde(),
+        p.on_band.kde(),
+        p.surface_sunken.kde(),
+        p.surface_sunken.kde(),
+        p.text_muted.kde(),
+    ));
+    t
+}
+
+fn validate_scheme_id(id: &str) -> Result<(), Failure> {
+    let mut bytes = id.bytes();
+    let Some(first) = bytes.next() else {
+        return Err(bad_request("`id` must not be empty."));
+    };
+    if id.len() > 64
+        || !first.is_ascii_alphanumeric()
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(bad_request(
+            "`id` must start with a letter or digit and contain only ASCII letters, digits, `_`, or `-` (max 64 chars).",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_scheme_name(name: &str) -> Result<(), Failure> {
+    if name.is_empty()
+        || name.len() > 80
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '[' | ']' | '='))
+    {
+        return Err(bad_request(
+            "`name` must be 1-80 plain characters without control characters, `[`, `]`, or `=`.",
+        ));
+    }
+    Ok(())
+}
+
+/// Validated color scheme plan returned before user confirmation.
+pub(crate) struct ColorSchemePlan {
+    pub(crate) preset: Option<String>,
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) exists: bool,
+    pub(crate) apply: bool,
+    pub(crate) summary: Value,
+    pub(crate) contents: String,
+}
+
+/// Validate a `kde_color_scheme_save` specification and render the `.colors` file.
+pub(crate) fn plan_color_scheme(
+    spec: &Map<String, Value>,
+    dev: bool,
+) -> Result<ColorSchemePlan, Failure> {
+    let preset = match spec.get("preset").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| bad_request("`preset` must be text."))?;
+            Some(s.to_string())
+        }
+    };
+    let meta = match preset.as_deref() {
+        Some(p) => Some(preset_meta(p)?),
+        None => None,
+    };
+
+    let id = match spec.get("id").filter(|v| !v.is_null()) {
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| bad_request("`id` must be text."))?
+            .to_string(),
+        None => match meta {
+            Some((_, _, default_id, _)) => default_id.to_string(),
+            None => {
+                return Err(bad_request(
+                    "`id` is required when `preset` is not specified.",
+                ));
+            }
+        },
+    };
+    validate_scheme_id(&id)?;
+
+    let name = match spec.get("name").filter(|v| !v.is_null()) {
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| bad_request("`name` must be text."))?
+            .to_string(),
+        None => match meta {
+            Some((_, _, _, default_name)) => default_name.to_string(),
+            None => id.clone(),
+        },
+    };
+    validate_scheme_name(&name)?;
+
+    let apply = match spec.get("apply") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad_request("`apply` must be true or false.")),
+    };
+    if apply && resolve_bin("plasma-apply-colorscheme", dev).is_none() {
+        return Err(failed(
+            "`plasma-apply-colorscheme` is not installed on this system, so the color scheme cannot be applied (pass `apply: false` to only save the file).",
+        ));
+    }
+
+    let overrides = match spec.get("palette").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let map = v
+                .as_object()
+                .ok_or_else(|| bad_request("`palette` must be an object of `#RRGGBB` colors."))?;
+            for k in map.keys() {
+                if !PALETTE_KEYS.contains(&k.as_str()) {
+                    return Err(bad_request(format!(
+                        "Unknown palette color `{k}`. Allowed: {}.",
+                        PALETTE_KEYS.join(", ")
+                    )));
+                }
+            }
+            Some(map)
+        }
+    };
+
+    let parse_role = |map: &Map<String, Value>, key: &str| -> Result<Option<Rgb>, Failure> {
+        match map.get(key).filter(|v| !v.is_null()) {
+            None => Ok(None),
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| bad_request(format!("`palette.{key}` must be a `#RRGGBB` string.")))?;
+                Ok(Some(Rgb::parse(s, &format!("palette.{key}"))?))
+            }
+        }
+    };
+
+    let (palette, os_id) = match meta {
+        Some((os_id, dark, _, _)) => {
+            let mut p = os_palette(os_id, dark);
+            if let Some(map) = overrides {
+                if let Some(c) = parse_role(map, "surface")? {
+                    p.surface = c;
+                }
+                if let Some(c) = parse_role(map, "surface_raised")? {
+                    p.surface_raised = c;
+                }
+                if let Some(c) = parse_role(map, "surface_sunken")? {
+                    p.surface_sunken = c;
+                }
+                if let Some(c) = parse_role(map, "text")? {
+                    p.text = c;
+                }
+                if let Some(c) = parse_role(map, "text_muted")? {
+                    p.text_muted = c;
+                }
+                if let Some(c) = parse_role(map, "accent")? {
+                    p.accent = c;
+                }
+                if let Some(c) = parse_role(map, "highlight")? {
+                    p.highlight = c;
+                }
+                if let Some(c) = parse_role(map, "band")? {
+                    p.band = c;
+                }
+                if let Some(c) = parse_role(map, "on_band")? {
+                    p.on_band = c;
+                }
+                if let Some(c) = parse_role(map, "ok")? {
+                    p.ok = c;
+                }
+                if let Some(c) = parse_role(map, "warn")? {
+                    p.warn = c;
+                }
+                if let Some(c) = parse_role(map, "bad")? {
+                    p.bad = c;
+                }
+            }
+            (p, Some(os_id))
+        }
+        None => {
+            let map = overrides.ok_or_else(|| {
+                bad_request("Provide either `preset` or a `palette` with at least `surface`, `text`, and `accent`.")
+            })?;
+            let surface = parse_role(map, "surface")?.ok_or_else(|| {
+                bad_request("`palette.surface` is required when `preset` is not specified.")
+            })?;
+            let text = parse_role(map, "text")?.ok_or_else(|| {
+                bad_request("`palette.text` is required when `preset` is not specified.")
+            })?;
+            let accent = parse_role(map, "accent")?.ok_or_else(|| {
+                bad_request("`palette.accent` is required when `preset` is not specified.")
+            })?;
+            let dark = surface.is_dark();
+            let surface_raised = parse_role(map, "surface_raised")?.unwrap_or_else(|| {
+                if dark {
+                    surface.mix(text, 0.06)
+                } else {
+                    surface.mix(Rgb(255, 255, 255), 0.35)
+                }
+            });
+            let surface_sunken = parse_role(map, "surface_sunken")?.unwrap_or_else(|| {
+                if dark {
+                    surface.mix(Rgb(0, 0, 0), 0.35)
+                } else {
+                    surface.mix(text, 0.07)
+                }
+            });
+            let text_muted = parse_role(map, "text_muted")?.unwrap_or_else(|| text.mix(surface, 0.35));
+            let highlight = parse_role(map, "highlight")?.unwrap_or(accent);
+            let band = parse_role(map, "band")?.unwrap_or_else(|| {
+                if dark {
+                    surface.mix(accent, 0.25)
+                } else {
+                    accent
+                }
+            });
+            let on_band = parse_role(map, "on_band")?.unwrap_or_else(|| {
+                if band.is_dark() {
+                    Rgb(242, 238, 228)
+                } else {
+                    Rgb(20, 24, 22)
+                }
+            });
+            let ok = parse_role(map, "ok")?.unwrap_or(if dark {
+                Rgb(169, 207, 154)
+            } else {
+                Rgb(47, 107, 63)
+            });
+            let warn = parse_role(map, "warn")?.unwrap_or(if dark {
+                Rgb(240, 184, 102)
+            } else {
+                Rgb(127, 82, 0)
+            });
+            let bad = parse_role(map, "bad")?.unwrap_or(if dark {
+                Rgb(240, 164, 151)
+            } else {
+                Rgb(178, 47, 39)
+            });
+            (
+                SchemePalette {
+                    surface,
+                    surface_raised,
+                    surface_sunken,
+                    text,
+                    text_muted,
+                    accent,
+                    highlight,
+                    band,
+                    on_band,
+                    ok,
+                    warn,
+                    bad,
+                },
+                None,
+            )
+        }
+    };
+
+    let data = data_dir()
+        .ok_or_else(|| failed("Cannot determine user data directory (neither XDG_DATA_HOME nor HOME is set)."))?;
+    let path = data.join("color-schemes").join(format!("{id}.colors"));
+    let exists = match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(bad_request(format!(
+                    "Refusing to overwrite symlink `{}`.",
+                    path.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(bad_request(format!(
+                    "Target `{}` exists and is not a regular file.",
+                    path.display()
+                )));
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(failed(format!(
+                "Could not inspect `{}`: {e}",
+                path.display()
+            )));
+        }
+    };
+
+    let summary = palette.summary();
+    let contents = render_kde_color_scheme(&id, &name, &palette, os_id);
+    Ok(ColorSchemePlan {
+        preset,
+        id,
+        name,
+        path,
+        exists,
+        apply,
+        summary,
+        contents,
+    })
+}
+
+#[derive(Debug)]
+struct ColorSchemeSaveOwn {
+    dev: bool,
+    preset: Option<String>,
+    id: String,
+    name: String,
+    path: PathBuf,
+    apply: bool,
+    summary: Value,
+    contents: String,
+}
+
+impl Own for ColorSchemeSaveOwn {
+    fn compose(&self, ctx: &Ctx) -> Result<Value, Failure> {
+        let dir = self
+            .path
+            .parent()
+            .ok_or_else(|| failed("Invalid color scheme destination path."))?;
+        fs::create_dir_all(dir).map_err(|e| {
+            failed(format!(
+                "Could not create `{}`: {e}",
+                dir.display()
+            ))
+        })?;
+        // Re-check right before writing so a symlink cannot be followed.
+        if let Ok(meta) = fs::symlink_metadata(&self.path) {
+            if meta.file_type().is_symlink() {
+                return Err(bad_request(format!(
+                    "Refusing to overwrite symlink `{}`.",
+                    self.path.display()
+                )));
+            }
+        }
+        let tmp_path = dir.join(format!(".recmcp-{}.tmp", std::process::id()));
+        if let Err(e) = fs::write(&tmp_path, self.contents.as_bytes()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(failed(format!(
+                "Could not write temporary color scheme file: {e}"
+            )));
+        }
+        if let Err(e) = fs::rename(&tmp_path, &self.path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(failed(format!(
+                "Could not save `{}`: {e}",
+                self.path.display()
+            )));
+        }
+
+        if self.apply {
+            let bin = resolve_bin("plasma-apply-colorscheme", self.dev).ok_or_else(|| {
+                failed("`plasma-apply-colorscheme` is not installed on this system.")
+            })?;
+            let out = run_cmd(&bin, std::slice::from_ref(&self.id), ctx.deadline).map_err(failed)?;
+            if !out.ok {
+                return Err(failed(format!(
+                    "Color scheme saved to `{}`, but `plasma-apply-colorscheme {}` failed (exit {}): {}",
+                    self.path.display(),
+                    self.id,
+                    out.code,
+                    first_err(&out)
+                )));
+            }
+        }
+
+        Ok(json!({
+            "id": self.id,
+            "name": self.name,
+            "path": self.path.to_string_lossy(),
+            "applied": self.apply,
+            "preset": self.preset,
+            "palette": self.summary,
+        }))
+    }
+}
+
+fn build_color_scheme_save(call: &Call, context: &Context) -> Result<Prepared, Failure> {
+    let spec = call
+        .args()
+        .get("spec")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| bad_request("`spec` must be an object."))?;
+    let plan = plan_color_scheme(&spec, context.dev)?;
+    Ok(Prepared::Read(OpRead::own_within(
+        ColorSchemeSaveOwn {
+            dev: context.dev,
+            preset: plan.preset,
+            id: plan.id,
+            name: plan.name,
+            path: plan.path,
+            apply: plan.apply,
+            summary: plan.summary,
+            contents: plan.contents,
+        },
         KDE_LIMIT,
     )))
 }

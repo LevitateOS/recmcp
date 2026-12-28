@@ -61,7 +61,7 @@ pub(crate) fn text(here: &str) -> String {
         ""
     };
     let kde = if crate::tools::has_kde() {
-        "- KDE Plasma: `kde_look`/`kde_look_set`, `kde_setting_get`/`kde_setting_set`, `kde_display_get`/`kde_display_set`, `kde_power_get`/`kde_power_set`.\n"
+        "- KDE Plasma: `kde_look`/`kde_look_set`, `kde_color_scheme_save`, `kde_setting_get`/`kde_setting_set`, `kde_display_get`/`kde_display_set`, `kde_power_get`/`kde_power_set`.\n"
     } else {
         ""
     };
