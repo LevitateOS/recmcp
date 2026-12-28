@@ -131,10 +131,11 @@ pub fn serve_with(surface: Surface, options: Options, host_asks: bool) -> anyhow
     // program here and not a page at its first opening.
     let pages = web::document(&surface)
         .map_err(|why| anyhow::anyhow!("The pages could not be made: {why}"))?;
-    // Also once: whether there is a recagent to offer `rules` for, and
-    // reclogin-page for `login_page_*`.
+    // Also once: whether there is a recagent to offer `rules` for,
+    // reclogin-page for `login_page_*`, and KDE Plasma for `kde_*`.
     tools::has_rules();
     tools::has_login_page();
+    tools::has_kde();
     // And which firewall is here.
     #[cfg(feature = "system")]
     crate::ops::firewalld::instead();

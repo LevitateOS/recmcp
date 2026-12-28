@@ -26,6 +26,8 @@ static SURFACE: Surface = Surface {
         ops::system::PUT_RECIPE,
         #[cfg(feature = "system")]
         ops::firewalld::OPS,
+        #[cfg(feature = "system")]
+        ops::kde::OPS,
     ],
     files: &[],
     store: None,
@@ -155,6 +157,8 @@ fn main() -> anyhow::Result<()> {
             }
             #[cfg(feature = "system")]
             recmcp::remember_connection();
+            #[cfg(feature = "system")]
+            recmcp::remember_desktop();
             #[cfg(feature = "system")]
             if cli.dev {
                 recmcp::remember_stand_ins();

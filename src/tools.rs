@@ -34,6 +34,8 @@ mod firewall;
 #[cfg(feature = "system")]
 mod firewalld;
 #[cfg(feature = "system")]
+mod kde;
+#[cfg(feature = "system")]
 mod login_page;
 #[cfg(feature = "system")]
 mod rules;
@@ -1131,6 +1133,192 @@ const WRITTEN: &[Tool] = &[
         output: || out(json!({"status": {"type": "string"}, "target": {"type": "string"}, "removed": {"type": "boolean"}}), &["status"]),
         run: login_page::login_page_remove,
     },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "kde_look",
+        title: "Inspect KDE Plasma look-and-feel",
+        description: "Reads active KDE Plasma 6 look-and-feel settings and lists installed options (`what`: `overview`, `global_themes`, `color_schemes`, `desktop_themes`, `cursor_themes`, `icon_themes`, `wallpapers`, `fonts`, or `panel`). Read-only and user-scoped.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({
+            "what": {"type": "string", "enum": ["overview", "global_themes", "color_schemes", "desktop_themes", "cursor_themes", "icon_themes", "wallpapers", "fonts", "panel"], "description": "Which look-and-feel area to inspect (default `overview`)."}
+        }), &[]),
+        output: || out(json!({"what": {"type": "string"}}), &["what"]),
+        run: kde::kde_look,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "kde_look_set",
+        title: "Change KDE Plasma look-and-feel",
+        description: "Applies user-scoped KDE Plasma 6 look-and-feel changes using installed Plasma tools: global theme (with optional `reset_layout`), color scheme, accent color, Plasma desktop style, cursor theme/size, icon theme, widget style, wallpaper (with optional `wallpaper_fill_mode`), fonts, and primary panel settings. No root needed; asks the person first.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: true,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({
+            "global_theme": text_schema("Global Theme package id from `kde_look` with `what` `global_themes`."),
+            "reset_layout": {"type": "boolean", "description": "With `global_theme`: reset panel and desktop widget layout to the theme default."},
+            "color_scheme": text_schema("Color scheme name from `kde_look` with `what` `color_schemes`."),
+            "accent_color": text_schema("Hex color (`#RRGGBB`) or SVG color name."),
+            "desktop_theme": text_schema("Plasma style name from `kde_look` with `what` `desktop_themes`."),
+            "cursor_theme": text_schema("Cursor theme id from `kde_look` with `what` `cursor_themes`."),
+            "cursor_size": {"type": "integer", "minimum": 12, "maximum": 128, "description": "Cursor size in pixels."},
+            "icon_theme": text_schema("Installed icon theme id from `kde_look` with `what` `icon_themes`."),
+            "widget_style": text_schema("Qt widget style name (e.g. `Breeze`)."),
+            "wallpaper": text_schema("Absolute path to an image file or installed wallpaper package directory."),
+            "wallpaper_fill_mode": {"type": "string", "enum": crate::ops::kde::WALLPAPER_FILL_MODES, "description": "With `wallpaper`: how to scale the image."},
+            "fonts": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "general": text_schema("UI font (Qt font string)."),
+                    "fixed": text_schema("Monospace font (Qt font string)."),
+                    "smallest_readable": text_schema("Small font (Qt font string)."),
+                    "toolbar": text_schema("Toolbar font (Qt font string)."),
+                    "menu": text_schema("Menu font (Qt font string)."),
+                    "window_title": text_schema("Window titlebar font (Qt font string).")
+                }
+            },
+            "panel": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "location": {"type": "string", "enum": crate::ops::kde::PANEL_LOCATIONS},
+                    "alignment": {"type": "string", "enum": crate::ops::kde::PANEL_ALIGNMENTS},
+                    "visibility": {"type": "string", "enum": crate::ops::kde::PANEL_HIDING},
+                    "floating": {"type": "boolean"},
+                    "height": {"type": "integer", "minimum": 20, "maximum": 120}
+                }
+            }
+        }), &[]),
+        output: || out(json!({"applied": {"type": "array"}, "live_reload": {"type": "array"}, "confirmed_by": {"type": "string"}}), &["applied"]),
+        run: kde::kde_look_set,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "kde_setting_get",
+        title: "Read a KDE System Setting",
+        description: "Reads one user-scoped KDE Plasma 6 System Settings value from `~/.config/<file>` via `kreadconfig6`. Call without `file` to list allowed config files and common setting keys.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({
+            "file": text_schema("Allowed KDE config file name (omit to list allowed files and common keys)."),
+            "groups": {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "string"}, "description": "Config section path, e.g. [\"General\"] or [\"PlasmaViews\", \"Panel 2\"]."},
+            "key": text_schema("Config key name."),
+            "default": text_schema("Fallback value if unset.")
+        }), &[]),
+        output: || out(json!({}), &[]),
+        run: kde::kde_setting_get,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "kde_setting_set",
+        title: "Change a KDE System Setting",
+        description: "Writes or deletes one user-scoped KDE Plasma 6 System Settings key in `~/.config/<file>` via `kwriteconfig6 --notify`, triggering live KWin/KGlobalSettings/ScreenSaver reload where supported. Blocks sensitive credential/restriction keys, needs no root, and asks the person first with before and after values.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: true,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({
+            "file": text_schema("Writable KDE config file name from `kde_setting_get`."),
+            "groups": {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "string"}, "description": "Config section path, e.g. [\"NightColor\"]."},
+            "key": text_schema("Config key name."),
+            "value": text_schema("New value (omit when `delete` is true)."),
+            "type": {"type": "string", "enum": crate::ops::kde::SETTING_TYPES, "description": "KConfig value type (default `string`)."},
+            "delete": {"type": "boolean", "description": "Delete the key to reset it to the default."},
+            "reload": {"type": "boolean", "description": "Trigger live D-Bus reload after writing (default true)."}
+        }), &["file", "groups", "key"]),
+        output: || out(json!({"file": {"type": "string"}, "groups": {"type": "array"}, "key": {"type": "string"}, "before": {"type": ["string", "null"]}, "after": {"type": ["string", "null"]}, "deleted": {"type": "boolean"}, "live_reload": {"type": "object"}, "confirmed_by": {"type": "string"}}), &["file", "key"]),
+        run: kde::kde_setting_set,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "kde_display_get",
+        title: "Inspect KDE display outputs",
+        description: "Reads connected display outputs, resolutions, scaling, rotation, and enabled state via `kscreen-doctor --json`.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({}), &[]),
+        output: || out(json!({}), &[]),
+        run: kde::kde_display_get,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "kde_display_set",
+        title: "Change a KDE display output",
+        description: "Configures a display output via `kscreen-doctor` (enable/disable, mode, scale, rotation). Asks the person first.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: true,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({
+            "output": text_schema("Display connector name from `kde_display_get`, e.g. `HDMI-A-1`."),
+            "enable": {"type": "boolean", "description": "Enable or disable the output."},
+            "mode": text_schema("Mode index (e.g. `1`) or `WxH` / `WxH@Hz` (e.g. `1920x1080@60`)."),
+            "scale": {"type": "number", "minimum": 0.5, "maximum": 4.0, "description": "Scale factor."},
+            "rotation": {"type": "string", "enum": crate::ops::kde::DISPLAY_ROTATIONS}
+        }), &["output"]),
+        output: || out(json!({"output": {"type": "string"}, "applied": {"type": "array"}, "confirmed_by": {"type": "string"}}), &["output"]),
+        run: kde::kde_display_set,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "kde_power_get",
+        title: "Inspect power profile",
+        description: "Reads the active and available power profiles via `powerprofilesctl`.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({}), &[]),
+        output: || out(json!({"active": {"type": "string"}, "available": {"type": "array", "items": {"type": "string"}}}), &["active", "available"]),
+        run: kde::kde_power_get,
+    },
+    #[cfg(feature = "system")]
+    Tool {
+        name: "kde_power_set",
+        title: "Change power profile",
+        description: "Switches the system power profile (`power-saver`, `balanced`, or `performance`) via `powerprofilesctl`. Asks the person first.",
+        side: Side::Agent,
+        visible_to: &[Side::Agent],
+        shows: false,
+        read_only: false,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+        input: || obj(json!({
+            "profile": {"type": "string", "enum": crate::ops::kde::POWER_PROFILES}
+        }), &["profile"]),
+        output: || out(json!({"profile": {"type": "string"}, "before": {"type": ["string", "null"]}, "confirmed_by": {"type": "string"}}), &["profile"]),
+        run: kde::kde_power_set,
+    },
     Tool {
         name: "page_read",
         title: "Read for a page",
@@ -1170,7 +1358,21 @@ pub(crate) fn offered() -> impl Iterator<Item = &'static Tool> {
         .iter()
         .filter(|tool| tool.name != "rules" || has_rules())
         .filter(|tool| !tool.name.starts_with("login_page_") || has_login_page())
+        .filter(|tool| !tool.name.starts_with("kde_") || has_kde())
         .filter(|tool| has_firewall_tool(tool.name))
+}
+
+/// Whether KDE Plasma 6 was here when the server started, and with it the
+/// `kde_*` tools, instructions bullet, and `kde-personalization` skill.
+pub(crate) fn has_kde() -> bool {
+    #[cfg(feature = "system")]
+    {
+        kde::offered()
+    }
+    #[cfg(not(feature = "system"))]
+    {
+        false
+    }
 }
 
 /// Whether `reclogin-page` was here when the server started, and with it the

@@ -36,9 +36,12 @@ def bad(skill, text):
     problems.append(f"{skill}: {text}")
 
 
-# The skills and tools differ with the firewall: any file stands in for
-# recfirewall, and a path with nothing there is a system with firewalld.
+# The skills and tools differ with the firewall and with KDE Plasma: any file
+# stands in for recfirewall, a path with nothing there is firewalld, and a
+# temporary directory with plasma-apply-lookandfeel stands in for KDE Plasma 6.
 firewall = None
+kde_dir = None
+tmp_kde_dir = None
 
 
 def ask(binary, home, methods):
@@ -46,9 +49,17 @@ def ask(binary, home, methods):
         json.dumps({"jsonrpc": "2.0", "id": i, "method": m, "params": {**p, "_meta": META}})
         for i, (m, p) in enumerate(methods)
     ]
-    # `rules` is offered only where there is a recagent. Nothing is called here,
-    # so any file stands in, and what the skills say about it is checked too.
-    env = {"PATH": os.environ["PATH"], "HOME": home, "RECAGENT_BIN": binary, "RECLOGIN_PAGE_BIN": binary, "RECMCP_RECFIREWALL": firewall or binary}
+    # `rules` is offered only where there is a recagent, `login_page_*` where
+    # there is reclogin-page, and `kde_*` / `kde-personalization` where KDE
+    # Plasma 6 is installed. Nothing is called here, so stand-ins suffice.
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": home,
+        "RECAGENT_BIN": binary,
+        "RECLOGIN_PAGE_BIN": binary,
+        "RECMCP_RECFIREWALL": firewall or binary,
+        "RECMCP_KDE_BIN_DIR": kde_dir or "/nonexistent",
+    }
     out = subprocess.run(
         [binary, "--dev"], input="\n".join(lines) + "\n", capture_output=True, text=True, env=env, timeout=60
     ).stdout
@@ -271,11 +282,88 @@ def main():
         print("\n".join(problems))
         sys.exit(1)
     with_ = "firewalld" if firewall else "recfirewall"
-    print(f"{len(skills)} skills checked against {binary}, with {with_}")
+    with_kde = "with KDE" if kde_dir and kde_dir != "/nonexistent" else "without KDE"
+    print(f"{len(skills)} skills checked against {binary}, with {with_}, {with_kde}")
+
+
+def check_kde_visibility(binary):
+    home = tempfile.mkdtemp(prefix="recmcp-kde-check-")
+    try:
+        listed, tools_answer, prompts_answer, resources_answer, disc = ask(
+            binary,
+            home,
+            [
+                ("skills/list", {}),
+                ("tools/list", {}),
+                ("prompts/list", {}),
+                ("resources/list", {}),
+                ("server/discover", {}),
+            ],
+        )
+        skill_uris = [s["uri"] for s in listed["result"]["skills"]]
+        tool_names = [t["name"] for t in tools_answer["result"]["tools"]]
+        prompt_names = [p["name"] for p in prompts_answer["result"]["prompts"]]
+        res_uris = [r["uri"] for r in resources_answer["result"]["resources"]]
+        instructions = disc["result"].get("instructions", "")
+        has_kde = bool(kde_dir and kde_dir != "/nonexistent")
+        kde_tools = [t for t in tool_names if t.startswith("kde_")]
+        if has_kde:
+            if "skill://kde-personalization/SKILL.md" not in skill_uris:
+                bad("kde", "missing kde-personalization skill when KDE is present")
+            if "kde-personalization" not in prompt_names:
+                bad("kde", "missing kde-personalization prompt when KDE is present")
+            if "skill://kde-personalization/SKILL.md" not in res_uris:
+                bad("kde", "missing kde-personalization resource when KDE is present")
+            if len(kde_tools) != 8:
+                bad("kde", f"expected 8 kde_* tools when KDE is present, got {kde_tools}")
+            if "kde_look" not in instructions:
+                bad("kde", "missing KDE bullet in instructions when KDE is present")
+            if len(instructions.encode()) > 2048:
+                bad("kde", f"instructions exceeded 2048 bytes ({len(instructions.encode())})")
+        else:
+            if kde_tools:
+                bad("kde", f"kde_* tools leaked when KDE is absent: {kde_tools}")
+            if any("kde" in u for u in skill_uris):
+                bad("kde", f"kde skill leaked when KDE is absent: {skill_uris}")
+            if any("kde" in p for p in prompt_names):
+                bad("kde", f"kde prompt leaked when KDE is absent: {prompt_names}")
+            if any("kde" in r for r in res_uris):
+                bad("kde", f"kde resource leaked when KDE is absent: {res_uris}")
+            if "kde plasma" in instructions.lower() or "kde_" in instructions:
+                bad("kde", "KDE instructions bullet leaked when KDE is absent")
+        if problems:
+            print("\n".join(problems))
+            sys.exit(1)
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
 
 
 main()
-# A container's build knows no firewall.
+# A container's build knows neither firewall nor KDE Plasma.
 if "system" in tools_of_the_build:
+    binary = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
+        os.environ.get("CARGO_TARGET_DIR") or json.loads(
+            subprocess.run(
+                ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                capture_output=True, text=True, check=True,
+                cwd=os.path.dirname(os.path.abspath(__file__)),
+            ).stdout
+        )["target_directory"],
+        "debug",
+        "recmcp",
+    )
+    kde_dir = "/nonexistent"
+    check_kde_visibility(binary)
     firewall = "/nonexistent"
     main()
+    firewall = None
+    tmp_kde_dir = tempfile.mkdtemp(prefix="recmcp-mock-kde-")
+    try:
+        marker = os.path.join(tmp_kde_dir, "plasma-apply-lookandfeel")
+        open(marker, "w").close()
+        os.chmod(marker, 0o755)
+        kde_dir = tmp_kde_dir
+        main()
+        check_kde_visibility(binary)
+    finally:
+        shutil.rmtree(tmp_kde_dir, ignore_errors=True)

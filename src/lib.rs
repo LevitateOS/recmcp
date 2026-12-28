@@ -129,6 +129,49 @@ static RECLOGIN_PAGE: OnceLock<Option<PathBuf>> = OnceLock::new();
 #[cfg(feature = "system")]
 static RECLOGIN_BRAND_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 
+/// Optional directory override for KDE Plasma 6 binaries with `--dev`.
+#[cfg(feature = "system")]
+static KDE_BIN_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Desktop session environment variables remembered before `account::settle`
+/// clears the inherited environment. Passed only to KDE user-scoped tools so
+/// live D-Bus reloads, Wayland display queries, and XDG directories keep working.
+#[cfg(feature = "system")]
+static DESKTOP_ENV: OnceLock<Vec<(String, String)>> = OnceLock::new();
+
+/// Variables preserved solely for KDE Plasma 6 user-scoped helpers.
+#[cfg(feature = "system")]
+const DESKTOP_VARS: &[&str] = &[
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_DATA_DIRS",
+    "XDG_CURRENT_DESKTOP",
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+];
+
+/// What `main` does before `account::settle`: keep the session variables that
+/// KDE Plasma 6 user tools need.
+#[cfg(feature = "system")]
+pub fn remember_desktop() {
+    let vars = DESKTOP_VARS
+        .iter()
+        .filter_map(|name| {
+            let val = std::env::var(name).ok()?;
+            (!val.is_empty() && !val.chars().any(char::is_control))
+                .then(|| ((*name).to_string(), val))
+        })
+        .collect();
+    let _ = DESKTOP_ENV.set(vars);
+}
+
+#[cfg(feature = "system")]
+pub(crate) fn desktop_env() -> &'static [(String, String)] {
+    DESKTOP_ENV.get().map(Vec::as_slice).unwrap_or(&[])
+}
+
 /// What `main` does before it serves with `--dev`.
 #[cfg(feature = "system")]
 pub fn remember_stand_ins() {
@@ -141,6 +184,12 @@ pub fn remember_stand_ins() {
     let _ = RECFIREWALL.set(named("RECMCP_RECFIREWALL"));
     let _ = RECLOGIN_PAGE.set(named("RECLOGIN_PAGE_BIN"));
     let _ = RECLOGIN_BRAND_DIR.set(named("RECLOGIN_BRAND_DIR"));
+    let _ = KDE_BIN_DIR.set(named("RECMCP_KDE_BIN_DIR"));
+}
+
+#[cfg(feature = "system")]
+pub(crate) fn kde_bin_dir_stand_in() -> Option<&'static Path> {
+    KDE_BIN_DIR.get().and_then(Option::as_deref)
 }
 
 #[cfg(feature = "system")]

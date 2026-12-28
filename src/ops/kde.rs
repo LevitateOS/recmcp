@@ -1,0 +1,1754 @@
+//! User-scoped KDE Plasma 6 personalization and System Settings operations
+//! (feature `system`).
+//!
+//! Every operation runs as the calling account (`Who::Person`) without root.
+//! Changes are registered in `OPS` with `changes: true` so `ask::need` enforces
+//! confirmation, HMAC-sealed `requestState` binding, `--strict`, and
+//! `--host-asks` before any KDE command runs.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Read;
+use std::os::fd::AsRawFd;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+
+use crate::ops::{
+    bad_request, failed, tool, Answer, Argument, Call, Context, Ctx, Kind, Op, Own, Prepared,
+    Read as OpRead, Who,
+};
+use crate::wire::Failure;
+
+/// How long one KDE CLI command batch may take.
+const KDE_LIMIT: Duration = Duration::from_secs(30);
+const STDOUT_CAP: usize = 1024 * 1024;
+const STDERR_CAP: usize = 64 * 1024;
+const POLL_MILLIS: i32 = 20;
+const GRACE: Duration = Duration::from_millis(200);
+
+/// Marker binary uniquely identifying a KDE Plasma 6 desktop installation
+/// (`plasma-workspace`), as opposed to standalone KDE apps (which only bring
+/// `kwriteconfig6`).
+const PLASMA_MARKER: &str = "plasma-apply-lookandfeel";
+
+/// Allowed KDE Plasma 6 config files for read access (`kde_setting_get`).
+pub(crate) const READABLE_FILES: &[&str] = &[
+    "kdeglobals",
+    "kwinrc",
+    "kwinrulesrc",
+    "plasmarc",
+    "plasmashellrc",
+    "plasma-org.kde.plasma.desktop-appletsrc",
+    "kcminputrc",
+    "kxkbrc",
+    "kglobalshortcutsrc",
+    "kscreenlockerrc",
+    "ksmserverrc",
+    "powerdevilrc",
+    "powermanagementprofilesrc",
+    "baloofilerc",
+    "krunnerrc",
+    "kactivitymanagerdrc",
+    "dolphinrc",
+    "klipperrc",
+    "kaccessrc",
+    "kcmfonts",
+    "systemsettingsrc",
+    "plasma-localerc",
+    "ktimezonedrc",
+    "klaunchrc",
+    "ksplashrc",
+    "kiorc",
+    "touchpadrc",
+    "kwalletrc",
+];
+
+/// Allowed KDE Plasma 6 config files for write/delete access (`kde_setting_set`).
+/// `kwalletrc`, `kglobalshortcutsrc`, `kwinrulesrc`, `ktimezonedrc`, and
+/// `plasma-org.kde.plasma.desktop-appletsrc` stay read-only here to avoid
+/// credential changes, arbitrary shortcut execution bindings, or layout
+/// corruption.
+pub(crate) const WRITABLE_FILES: &[&str] = &[
+    "kdeglobals",
+    "kwinrc",
+    "plasmarc",
+    "plasmashellrc",
+    "kcminputrc",
+    "kxkbrc",
+    "kscreenlockerrc",
+    "ksmserverrc",
+    "powerdevilrc",
+    "powermanagementprofilesrc",
+    "baloofilerc",
+    "krunnerrc",
+    "kactivitymanagerdrc",
+    "dolphinrc",
+    "klipperrc",
+    "kaccessrc",
+    "kcmfonts",
+    "systemsettingsrc",
+    "plasma-localerc",
+    "klaunchrc",
+    "ksplashrc",
+    "kiorc",
+    "touchpadrc",
+];
+
+/// Wallpaper fill modes supported by `plasma-apply-wallpaperimage --fill-mode`.
+pub(crate) const WALLPAPER_FILL_MODES: &[&str] = &[
+    "stretch",
+    "preserveAspectFit",
+    "preserveAspectCrop",
+    "tile",
+    "tileVertically",
+    "tileHorizontally",
+    "pad",
+];
+
+/// Panel edge locations supported by Plasma 6 `evaluateScript`.
+pub(crate) const PANEL_LOCATIONS: &[&str] = &["top", "bottom", "left", "right"];
+/// Panel alignments supported by Plasma 6 `evaluateScript`.
+pub(crate) const PANEL_ALIGNMENTS: &[&str] = &["left", "center", "right"];
+/// Panel hiding modes supported by Plasma 6 `evaluateScript`.
+pub(crate) const PANEL_HIDING: &[&str] = &["none", "autohide", "dodgewindows", "windowsgobelow"];
+/// Types accepted by `kwriteconfig6 --type`.
+pub(crate) const SETTING_TYPES: &[&str] = &["string", "bool", "int", "double", "path", "list"];
+/// KScreen rotations accepted by `kscreen-doctor`.
+pub(crate) const DISPLAY_ROTATIONS: &[&str] = &["none", "normal", "left", "right", "inverted"];
+/// Power profiles accepted by `powerprofilesctl`.
+pub(crate) const POWER_PROFILES: &[&str] = &["power-saver", "balanced", "performance"];
+
+/// Font role mappings from tool JSON keys to `(group, key)` in `kdeglobals`.
+pub(crate) const FONT_ROLES: &[(&str, &str, &str)] = &[
+    ("general", "General", "font"),
+    ("fixed", "General", "fixed"),
+    ("smallest_readable", "General", "smallestReadableFont"),
+    ("toolbar", "General", "toolBarFont"),
+    ("menu", "General", "menuFont"),
+    ("window_title", "WM", "activeFont"),
+];
+
+pub static OPS: &[Op] = &[
+    Op {
+        name: "kde.look_set",
+        arguments: &[Argument::new("spec", Kind::Other(pass_object))],
+        who: Who::Person,
+        answer: Answer::Json,
+        changes: true,
+        build: build_look_set,
+    },
+    Op {
+        name: "kde.setting_set",
+        arguments: &[
+            Argument::new("file", Kind::Other(check_writable_file)),
+            Argument::new("groups", Kind::Other(check_groups)),
+            Argument::new("key", Kind::Other(check_key)),
+            Argument::new("value", Kind::Other(pass_string)).optional(),
+            Argument::new("type", Kind::Other(check_setting_type)).optional(),
+            Argument::new("delete", Kind::Bool).optional(),
+            Argument::new("reload", Kind::Bool).optional(),
+        ],
+        who: Who::Person,
+        answer: Answer::Json,
+        changes: true,
+        build: build_setting_set,
+    },
+    Op {
+        name: "kde.display_set",
+        arguments: &[
+            Argument::new("output", Kind::Other(check_output_name)),
+            Argument::new("enable", Kind::Bool).optional(),
+            Argument::new("mode", Kind::Other(check_mode)).optional(),
+            Argument::new("scale", Kind::Other(check_scale)).optional(),
+            Argument::new("rotation", Kind::Other(check_rotation)).optional(),
+        ],
+        who: Who::Person,
+        answer: Answer::Json,
+        changes: true,
+        build: build_display_set,
+    },
+    Op {
+        name: "kde.power_set",
+        arguments: &[Argument::new("profile", Kind::Other(check_power_profile))],
+        who: Who::Person,
+        answer: Answer::Json,
+        changes: true,
+        build: build_power_set,
+    },
+];
+
+// ------------------------------------------------------------------ detection
+
+/// Whether KDE Plasma 6 is installed on this system (honouring
+/// `RECMCP_KDE_BIN_DIR` under `--dev`).
+pub(crate) fn available() -> bool {
+    if let Some(dir) = crate::kde_bin_dir_stand_in() {
+        return dir.join(PLASMA_MARKER).is_file();
+    }
+    Path::new(&tool(PLASMA_MARKER)).is_file()
+}
+
+/// Resolve a KDE/session helper binary. When `RECMCP_KDE_BIN_DIR` is set under
+/// `--dev`, resolution is strictly confined to that directory so dev checks
+/// never leak to host binaries.
+pub(crate) fn resolve_bin(name: &str, dev: bool) -> Option<PathBuf> {
+    if dev {
+        if let Some(dir) = crate::kde_bin_dir_stand_in() {
+            let p = dir.join(name);
+            return p.is_file().then_some(p);
+        }
+    }
+    let p = PathBuf::from(tool(name));
+    p.is_file().then_some(p)
+}
+
+/// Resolve the Qt6 D-Bus CLI (`qdbus6`, then `qdbus-qt6`).
+pub(crate) fn resolve_qdbus(dev: bool) -> Option<PathBuf> {
+    resolve_bin("qdbus6", dev).or_else(|| resolve_bin("qdbus-qt6", dev))
+}
+
+/// Summary of which KDE Plasma 6 helper binaries exist here.
+pub(crate) fn tool_availability(dev: bool) -> Value {
+    let has = |name: &str| resolve_bin(name, dev).is_some();
+    json!({
+        "plasma-apply-lookandfeel": has("plasma-apply-lookandfeel"),
+        "plasma-apply-colorscheme": has("plasma-apply-colorscheme"),
+        "plasma-apply-wallpaperimage": has("plasma-apply-wallpaperimage"),
+        "plasma-apply-cursortheme": has("plasma-apply-cursortheme"),
+        "plasma-apply-desktoptheme": has("plasma-apply-desktoptheme"),
+        "kreadconfig6": has("kreadconfig6"),
+        "kwriteconfig6": has("kwriteconfig6"),
+        "qdbus6": resolve_qdbus(dev).is_some(),
+        "dbus-send": has("dbus-send"),
+        "kscreen-doctor": has("kscreen-doctor"),
+        "powerprofilesctl": has("powerprofilesctl"),
+    })
+}
+
+/// User's XDG config directory (`$XDG_CONFIG_HOME`, else `$HOME/.config`).
+pub(crate) fn config_dir() -> Option<PathBuf> {
+    desktop_var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|h| h.join(".config"))
+        })
+}
+
+/// User's XDG data directory (`$XDG_DATA_HOME`, else `$HOME/.local/share`).
+pub(crate) fn data_dir() -> Option<PathBuf> {
+    desktop_var("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|h| h.join(".local/share"))
+        })
+}
+
+/// XDG data search directories (user first, then `$XDG_DATA_DIRS` or defaults).
+pub(crate) fn data_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(d) = data_dir() {
+        dirs.push(d);
+    }
+    if let Some(raw) = desktop_var("XDG_DATA_DIRS") {
+        for part in std::env::split_paths(raw) {
+            if part.is_absolute() && !dirs.contains(&part) {
+                dirs.push(part);
+            }
+        }
+    } else {
+        for fallback in ["/usr/local/share", "/usr/share"] {
+            let p = PathBuf::from(fallback);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
+fn desktop_var(name: &str) -> Option<&str> {
+    crate::desktop_env()
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+}
+
+// ----------------------------------------------------------------- subprocess
+
+/// Output of one KDE user-scoped command.
+pub(crate) struct CmdOut {
+    pub(crate) ok: bool,
+    pub(crate) code: i32,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+}
+
+/// Run a KDE user-scoped command with the remembered desktop session variables,
+/// `LC_ALL=C`, `current_dir("/")`, no stdin, bounded stdout/stderr, and a hard
+/// deadline.
+pub(crate) fn run_cmd(bin: &Path, args: &[String], deadline: Instant) -> Result<CmdOut, String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .current_dir("/")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    for (k, v) in crate::desktop_env() {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("could not run `{}`: {e}", bin.display()))?;
+    let group = child.id() as i32;
+    let stdout = child.stdout.take().ok_or("missing stdout pipe")?;
+    let stderr = child.stderr.take().ok_or("missing stderr pipe")?;
+    let out_fd = stdout.as_raw_fd();
+    let err_fd = stderr.as_raw_fd();
+    for fd in [out_fd, err_fd] {
+        unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
+    }
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
+    let mut out_open = true;
+    let mut err_open = true;
+    let mut status = None;
+    let mut ended = None;
+    let mut timed_out = false;
+    let mut too_big = false;
+    loop {
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    status = Some(st);
+                    ended = Some(Instant::now());
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    unsafe { libc::kill(-group, libc::SIGKILL) };
+                    let _ = child.wait();
+                    return Err(format!("could not wait for `{}`: {e}", bin.display()));
+                }
+            }
+        }
+        if let Some(at) = ended {
+            if (!out_open && !err_open) || at.elapsed() > GRACE {
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            timed_out = status.is_none();
+            if timed_out {
+                break;
+            }
+        }
+        let mut fds = [
+            libc::pollfd {
+                fd: if out_open { out_fd } else { -1 },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if err_open { err_fd } else { -1 },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, POLL_MILLIS) } > 0 {
+            if fds[0].revents != 0 {
+                match drain_nonblock(out_fd, &mut out_buf, STDOUT_CAP, false) {
+                    1 => {}
+                    0 => out_open = false,
+                    _ => {
+                        too_big = true;
+                        break;
+                    }
+                }
+            }
+            if fds[1].revents != 0 && drain_nonblock(err_fd, &mut err_buf, STDERR_CAP, true) != 1 {
+                err_open = false;
+            }
+        }
+    }
+    if timed_out || too_big || (ended.is_some() && (out_open || err_open)) {
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+        if status.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    if timed_out {
+        return Err(format!("`{}` timed out.", bin.display()));
+    }
+    if too_big {
+        return Err(format!(
+            "`{}` wrote more than {} KiB.",
+            bin.display(),
+            STDOUT_CAP / 1024
+        ));
+    }
+    let st = status.ok_or_else(|| format!("`{}` did not finish.", bin.display()))?;
+    Ok(CmdOut {
+        ok: st.success() && st.signal().is_none(),
+        code: st.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out_buf).into_owned(),
+        stderr: String::from_utf8_lossy(&err_buf).into_owned(),
+    })
+}
+
+/// 1 = open, 0 = closed, -1 = over cap (when not discarding).
+fn drain_nonblock(fd: i32, into: &mut Vec<u8>, cap: usize, discard: bool) -> i32 {
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n > 0 {
+            let n = n as usize;
+            let room = cap.saturating_sub(into.len());
+            if n > room && !discard {
+                return -1;
+            }
+            into.extend_from_slice(&chunk[..n.min(room)]);
+            continue;
+        }
+        if n == 0 {
+            return 0;
+        }
+        match std::io::Error::last_os_error().kind() {
+            std::io::ErrorKind::Interrupted => continue,
+            std::io::ErrorKind::WouldBlock => return 1,
+            _ => return 0,
+        }
+    }
+}
+
+/// Read one key from a KDE config file via `kreadconfig6`.
+pub(crate) fn kreadconfig(
+    dev: bool,
+    file: &str,
+    groups: &[String],
+    key: &str,
+    default: Option<&str>,
+) -> Result<Option<String>, String> {
+    let bin = resolve_bin("kreadconfig6", dev)
+        .ok_or_else(|| "kreadconfig6 is not installed on this system.".to_string())?;
+    let mut args = vec!["--file".to_string(), file.to_string()];
+    for g in groups {
+        args.push("--group".to_string());
+        args.push(g.clone());
+    }
+    args.push("--key".to_string());
+    args.push(key.to_string());
+    if let Some(d) = default {
+        args.push("--default".to_string());
+        args.push(d.to_string());
+    }
+    let out = run_cmd(&bin, &args, Instant::now() + KDE_LIMIT)?;
+    if !out.ok {
+        return Err(format!(
+            "kreadconfig6 failed (exit {}): {}",
+            out.code,
+            first_err(&out)
+        ));
+    }
+    let val = out.stdout.trim_end_matches(['\r', '\n']);
+    if val.is_empty() && default.is_none() {
+        Ok(None)
+    } else {
+        Ok(Some(val.to_string()))
+    }
+}
+
+fn first_err(out: &CmdOut) -> String {
+    let s = out.stderr.trim();
+    if !s.is_empty() {
+        s.to_string()
+    } else {
+        out.stdout.trim().to_string()
+    }
+}
+
+/// Best-effort live reload notification for `KGlobalSettings.notifyChange`.
+/// Types: 0=PaletteChanged, 1=FontChanged, 2=StyleChanged, 4=IconChanged, 5=CursorChanged.
+fn notify_global_settings(dev: bool, change_type: i32, deadline: Instant) -> Value {
+    if let Some(qdbus) = resolve_qdbus(dev) {
+        let args = vec![
+            "org.kde.KGlobalSettings".to_string(),
+            "/KGlobalSettings".to_string(),
+            "org.kde.KGlobalSettings.notifyChange".to_string(),
+            change_type.to_string(),
+            "0".to_string(),
+        ];
+        return match run_cmd(&qdbus, &args, deadline) {
+            Ok(out) if out.ok => json!({"status": "sent", "via": "qdbus"}),
+            Ok(out) => json!({"status": "failed", "via": "qdbus", "detail": first_err(&out)}),
+            Err(e) => json!({"status": "failed", "via": "qdbus", "detail": e}),
+        };
+    }
+    if let Some(dbus_send) = resolve_bin("dbus-send", dev) {
+        let args = vec![
+            "--session".to_string(),
+            "--type=signal".to_string(),
+            "/KGlobalSettings".to_string(),
+            "org.kde.KGlobalSettings.notifyChange".to_string(),
+            format!("int32:{change_type}"),
+            "int32:0".to_string(),
+        ];
+        return match run_cmd(&dbus_send, &args, deadline) {
+            Ok(out) if out.ok => json!({"status": "sent", "via": "dbus-send"}),
+            Ok(out) => json!({"status": "failed", "via": "dbus-send", "detail": first_err(&out)}),
+            Err(e) => json!({"status": "failed", "via": "dbus-send", "detail": e}),
+        };
+    }
+    json!({"status": "unavailable", "detail": "Neither qdbus6/qdbus-qt6 nor dbus-send is installed; kwriteconfig6 --notify was used instead."})
+}
+
+fn notify_kwin(dev: bool, deadline: Instant) -> Value {
+    let Some(qdbus) = resolve_qdbus(dev) else {
+        return json!({"status": "unavailable", "detail": "qdbus6/qdbus-qt6 is not installed; restart KWin or log out to apply all changes."});
+    };
+    let args = vec![
+        "org.kde.KWin".to_string(),
+        "/KWin".to_string(),
+        "reconfigure".to_string(),
+    ];
+    match run_cmd(&qdbus, &args, deadline) {
+        Ok(out) if out.ok => json!({"status": "sent", "via": "qdbus"}),
+        Ok(out) => json!({"status": "failed", "via": "qdbus", "detail": first_err(&out)}),
+        Err(e) => json!({"status": "failed", "via": "qdbus", "detail": e}),
+    }
+}
+
+fn notify_screenlocker(dev: bool, deadline: Instant) -> Value {
+    let Some(qdbus) = resolve_qdbus(dev) else {
+        return json!({"status": "unavailable", "detail": "qdbus6/qdbus-qt6 is not installed."});
+    };
+    let args = vec![
+        "org.freedesktop.ScreenSaver".to_string(),
+        "/ScreenSaver".to_string(),
+        "configure".to_string(),
+    ];
+    match run_cmd(&qdbus, &args, deadline) {
+        Ok(out) if out.ok => json!({"status": "sent", "via": "qdbus"}),
+        Ok(out) => json!({"status": "failed", "via": "qdbus", "detail": first_err(&out)}),
+        Err(e) => json!({"status": "failed", "via": "qdbus", "detail": e}),
+    }
+}
+
+fn reload_for_setting(dev: bool, file: &str, groups: &[String], deadline: Instant) -> Value {
+    match file {
+        "kwinrc" => notify_kwin(dev, deadline),
+        "kscreenlockerrc" => notify_screenlocker(dev, deadline),
+        "kdeglobals" => {
+            let group = groups.first().map(String::as_str).unwrap_or("");
+            let code = match group {
+                "Icons" => 4,
+                "WM" => 1,
+                "KDE" => 2,
+                _ => 0,
+            };
+            notify_global_settings(dev, code, deadline)
+        }
+        "kcminputrc" => notify_global_settings(dev, 5, deadline),
+        _ => json!({"status": "notify_flag", "detail": "kwriteconfig6 --notify was sent."}),
+    }
+}
+
+// ------------------------------------------------------------ discovery reads
+
+/// List installed icon themes from standard XDG icon directories.
+pub(crate) fn list_icon_themes() -> Vec<Value> {
+    let mut seen = BTreeSet::new();
+    let mut themes = Vec::new();
+    for base in data_dirs() {
+        let icons = base.join("icons");
+        let Ok(entries) = fs::read_dir(&icons) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(id) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if id.starts_with('.') || id == "default" || !path.is_dir() {
+                continue;
+            }
+            let index = path.join("index.theme");
+            let Ok(text) = read_small_text(&index, 64 * 1024) else {
+                continue;
+            };
+            let mut in_section = false;
+            let mut display_name = None;
+            let mut hidden = false;
+            let mut has_dirs = false;
+            for line in text.lines() {
+                let t = line.trim();
+                if t.starts_with('[') && t.ends_with(']') {
+                    in_section = t == "[Icon Theme]";
+                } else if in_section {
+                    if let Some(v) = t.strip_prefix("Name=") {
+                        if display_name.is_none() {
+                            display_name = Some(v.trim().to_string());
+                        }
+                    } else if let Some(v) = t.strip_prefix("Hidden=") {
+                        hidden = v.trim().eq_ignore_ascii_case("true");
+                    } else if let Some(v) = t.strip_prefix("Directories=") {
+                        has_dirs = !v.trim().is_empty();
+                    }
+                }
+            }
+            if !hidden && has_dirs && seen.insert(id.to_string()) {
+                themes.push(json!({
+                    "id": id,
+                    "name": display_name.unwrap_or_else(|| id.to_string()),
+                }));
+            }
+        }
+    }
+    themes.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    themes
+}
+
+/// Check whether an icon theme id exists in XDG icon directories.
+pub(crate) fn icon_theme_exists(id: &str) -> bool {
+    data_dirs().iter().any(|base| {
+        let p = base.join("icons").join(id);
+        p.is_dir() && p.join("index.theme").is_file()
+    })
+}
+
+/// List installed wallpaper packages/images from XDG wallpaper directories.
+pub(crate) fn list_wallpapers() -> Vec<Value> {
+    let mut seen = BTreeSet::new();
+    let mut found = Vec::new();
+    for base in data_dirs() {
+        let dir = base.join("wallpapers");
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || !seen.insert(name.to_string()) {
+                continue;
+            }
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.is_dir() || meta.is_file() {
+                    found.push(json!({
+                        "name": name,
+                        "path": path.to_string_lossy(),
+                        "kind": if meta.is_dir() { "package" } else { "image" },
+                    }));
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    found
+}
+
+/// Extract active wallpaper `Image=` lines from `plasma-org.kde.plasma.desktop-appletsrc`.
+pub(crate) fn read_active_wallpapers() -> Vec<String> {
+    let Some(cfg) = config_dir() else {
+        return Vec::new();
+    };
+    let Ok(text) = read_small_text(&cfg.join("plasma-org.kde.plasma.desktop-appletsrc"), 256 * 1024)
+    else {
+        return Vec::new();
+    };
+    let mut imgs = Vec::new();
+    let mut in_wallpaper = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_wallpaper = t.contains("[Wallpaper][");
+        } else if in_wallpaper {
+            if let Some(val) = t.strip_prefix("Image=") {
+                let v = val.trim();
+                if !v.is_empty() && !imgs.iter().any(|x| x == v) {
+                    imgs.push(v.to_string());
+                }
+            }
+        }
+    }
+    imgs
+}
+
+/// Summarize panels found in `plasma-org.kde.plasma.desktop-appletsrc` and `plasmashellrc`.
+pub(crate) fn read_panels() -> Vec<Value> {
+    let Some(cfg) = config_dir() else {
+        return Vec::new();
+    };
+    let applets = read_small_text(&cfg.join("plasma-org.kde.plasma.desktop-appletsrc"), 256 * 1024)
+        .unwrap_or_default();
+    let shell = read_small_text(&cfg.join("plasmashellrc"), 128 * 1024).unwrap_or_default();
+
+    let mut panel_ids: Vec<(String, Map<String, Value>)> = Vec::new();
+    let mut cur_id: Option<String> = None;
+    let mut cur_plugin = String::new();
+    let mut cur_loc = String::new();
+    let mut cur_form = String::new();
+
+    let flush = |id: &mut Option<String>,
+                 plugin: &mut String,
+                 loc: &mut String,
+                 form: &mut String,
+                 out: &mut Vec<(String, Map<String, Value>)>| {
+        if let Some(pid) = id.take() {
+            if plugin.contains("panel") {
+                let mut m = Map::new();
+                m.insert("id".to_string(), json!(pid));
+                if !loc.is_empty() {
+                    m.insert("location".to_string(), json!(location_word(loc)));
+                }
+                if !form.is_empty() {
+                    m.insert("formfactor".to_string(), json!(form.clone()));
+                }
+                out.push((pid, m));
+            }
+        }
+        plugin.clear();
+        loc.clear();
+        form.clear();
+    };
+
+    for line in applets.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            flush(&mut cur_id, &mut cur_plugin, &mut cur_loc, &mut cur_form, &mut panel_ids);
+            if let Some(rest) = t.strip_prefix("[Containments][").and_then(|s| s.strip_suffix(']')) {
+                if !rest.contains('[') && rest.chars().all(|c| c.is_ascii_digit()) {
+                    cur_id = Some(rest.to_string());
+                }
+            }
+        } else if cur_id.is_some() {
+            if let Some(v) = t.strip_prefix("plugin=") {
+                cur_plugin = v.trim().to_string();
+            } else if let Some(v) = t.strip_prefix("location=") {
+                cur_loc = v.trim().to_string();
+            } else if let Some(v) = t.strip_prefix("formfactor=") {
+                cur_form = v.trim().to_string();
+            }
+        }
+    }
+    flush(&mut cur_id, &mut cur_plugin, &mut cur_loc, &mut cur_form, &mut panel_ids);
+
+    // Enrich with floating, visibility, alignment, and thickness from plasmashellrc.
+    let mut active_panel: Option<String> = None;
+    let mut is_defaults = false;
+    for line in shell.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            active_panel = None;
+            is_defaults = false;
+            if let Some(rest) = t.strip_prefix("[PlasmaViews][Panel ") {
+                if let Some((pid, tail)) = rest.split_once(']') {
+                    active_panel = Some(pid.to_string());
+                    is_defaults = tail == "[Defaults]";
+                }
+            }
+        } else if let Some(ref pid) = active_panel {
+            if let Some((_, map)) = panel_ids.iter_mut().find(|(id, _)| id == pid) {
+                if is_defaults {
+                    if let Some(v) = t.strip_prefix("thickness=") {
+                        if let Ok(n) = v.trim().parse::<u64>() {
+                            map.insert("height".to_string(), json!(n));
+                        }
+                    }
+                } else if let Some(v) = t.strip_prefix("floating=") {
+                    let v = v.trim();
+                    map.insert(
+                        "floating".to_string(),
+                        json!(v == "1" || v.eq_ignore_ascii_case("true")),
+                    );
+                } else if let Some(v) = t.strip_prefix("panelVisibility=") {
+                    map.insert("visibility".to_string(), json!(visibility_word(v.trim())));
+                } else if let Some(v) = t.strip_prefix("alignment=") {
+                    map.insert("alignment".to_string(), json!(alignment_word(v.trim())));
+                }
+            }
+        }
+    }
+    panel_ids.into_iter().map(|(_, m)| Value::Object(m)).collect()
+}
+
+fn location_word(code: &str) -> &str {
+    match code {
+        "3" => "top",
+        "4" => "bottom",
+        "5" => "left",
+        "6" => "right",
+        "0" | "1" | "2" => "floating",
+        other => other,
+    }
+}
+
+fn visibility_word(code: &str) -> &str {
+    match code {
+        "0" => "none",
+        "1" => "autohide",
+        "2" => "dodgewindows",
+        "3" => "windowsgobelow",
+        other => other,
+    }
+}
+
+fn alignment_word(code: &str) -> &str {
+    match code {
+        "1" => "left",
+        "2" => "right",
+        "132" => "center",
+        other => other,
+    }
+}
+
+fn read_small_text(path: &Path, limit: u64) -> Result<String, String> {
+    let f = fs::File::open(path).map_err(|e| e.to_string())?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err("not a small regular file".to_string());
+    }
+    let mut buf = String::new();
+    f.take(limit)
+        .read_to_string(&mut buf)
+        .map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+// ----------------------------------------------------------------- validation
+
+pub(crate) fn safe_token(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && !s.starts_with('-')
+        && !s.contains("..")
+        && s.chars().all(|c| !c.is_control())
+}
+
+pub(crate) fn validate_theme_id(name: &str, label: &str) -> Result<(), Failure> {
+    if !safe_token(name, 128) || name.contains('/') || name.contains('\\') {
+        return Err(bad_request(format!(
+            "`{label}` must be a theme identifier (no `/`, no leading `-`, max 128 chars)."
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_accent_color(raw: &str) -> Result<(), Failure> {
+    if let Some(hex) = raw.strip_prefix('#') {
+        if (hex.len() == 6 || hex.len() == 3) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(());
+        }
+        return Err(bad_request(
+            "`accent_color` hex values must be `#RGB` or `#RRGGBB`.",
+        ));
+    }
+    if !raw.is_empty() && raw.len() <= 40 && raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Ok(());
+    }
+    Err(bad_request(
+        "`accent_color` must be a hex color (`#RRGGBB`) or an SVG color name (letters only).",
+    ))
+}
+
+pub(crate) fn validate_wallpaper_path(raw: &str) -> Result<(), Failure> {
+    if !raw.starts_with('/') || raw.len() > 1024 || raw.chars().any(char::is_control) {
+        return Err(bad_request(
+            "`wallpaper` must be an absolute path without control characters.",
+        ));
+    }
+    let path = Path::new(raw);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(bad_request("`wallpaper` must not contain `..` segments."));
+    }
+    let meta = fs::metadata(path)
+        .map_err(|e| bad_request(format!("`wallpaper` path is not accessible: {e}.")))?;
+    if !meta.is_file() && !meta.is_dir() {
+        return Err(bad_request(
+            "`wallpaper` must be an image file or an installed wallpaper package directory.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_font_spec(raw: &str, role: &str) -> Result<(), Failure> {
+    if raw.is_empty() || raw.len() > 200 || raw.starts_with('-') || raw.chars().any(char::is_control) {
+        return Err(bad_request(format!(
+            "`fonts.{role}` must be a plain Qt font string (max 200 chars, no control characters)."
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_readable_file(s: &str) -> Result<(), Failure> {
+    if !READABLE_FILES.contains(&s) {
+        return Err(bad_request(format!(
+            "`file` must be one of the allowed KDE config files: {}.",
+            READABLE_FILES.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+fn check_writable_file(_: &Op, _: &Argument, v: &Value) -> Result<Value, Failure> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| bad_request("`file` must be text."))?;
+    if !WRITABLE_FILES.contains(&s) {
+        return Err(bad_request(format!(
+            "`file` `{s}` is not writable through recmcp. Allowed: {}.",
+            WRITABLE_FILES.join(", ")
+        )));
+    }
+    Ok(v.clone())
+}
+
+pub(crate) fn validate_groups_slice(groups: &[String]) -> Result<(), Failure> {
+    if groups.is_empty() || groups.len() > 6 {
+        return Err(bad_request("`groups` must contain 1 to 6 group names."));
+    }
+    for g in groups {
+        if g.is_empty()
+            || g.len() > 80
+            || g.starts_with('-')
+            || g.chars()
+                .any(|c| c.is_control() || matches!(c, '[' | ']' | '=' | '/'))
+        {
+            return Err(bad_request(format!(
+                "Invalid group name `{g}`: 1-80 plain characters, no leading `-`, `[`, `]`, `=`, or `/`."
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_groups(_: &Op, _: &Argument, v: &Value) -> Result<Value, Failure> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| bad_request("`groups` must be an array of strings."))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| bad_request("`groups` items must be strings."))?;
+        out.push(s.to_string());
+    }
+    validate_groups_slice(&out)?;
+    Ok(v.clone())
+}
+
+pub(crate) fn validate_key_name(key: &str) -> Result<(), Failure> {
+    if key.is_empty()
+        || key.len() > 120
+        || key.starts_with('-')
+        || key
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '[' | ']' | '='))
+    {
+        return Err(bad_request(
+            "`key` must be 1-120 plain characters without leading `-`, `[`, `]`, or `=`.",
+        ));
+    }
+    Ok(())
+}
+
+fn check_key(_: &Op, _: &Argument, v: &Value) -> Result<Value, Failure> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| bad_request("`key` must be text."))?;
+    validate_key_name(s)?;
+    Ok(v.clone())
+}
+
+fn check_setting_type(_: &Op, _: &Argument, v: &Value) -> Result<Value, Failure> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| bad_request("`type` must be text."))?;
+    if !SETTING_TYPES.contains(&s) {
+        return Err(bad_request(format!(
+            "`type` must be one of: {}.",
+            SETTING_TYPES.join(", ")
+        )));
+    }
+    Ok(v.clone())
+}
+
+pub(crate) fn validate_setting_value(val: &str, typ: &str) -> Result<(), Failure> {
+    if val.len() > 512 || val.chars().any(char::is_control) {
+        return Err(bad_request(
+            "`value` must be plain text (at most 512 bytes, no control characters).",
+        ));
+    }
+    match typ {
+        "bool" if val != "true" && val != "false" => {
+            Err(bad_request("With `type` `bool`, `value` must be `true` or `false`."))
+        }
+        "int" if val.parse::<i64>().is_err() => {
+            Err(bad_request("With `type` `int`, `value` must be a whole number."))
+        }
+        "double" if !val.parse::<f64>().is_ok_and(f64::is_finite) => {
+            Err(bad_request("With `type` `double`, `value` must be a finite number."))
+        }
+        "path" => {
+            if !(val.starts_with('/') || val.starts_with("$HOME/") || val.starts_with("~/"))
+                || Path::new(val)
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+            {
+                Err(bad_request(
+                    "With `type` `path`, `value` must start with `/`, `$HOME/`, or `~/` and contain no `..`.",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_output_name(_: &Op, _: &Argument, v: &Value) -> Result<Value, Failure> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| bad_request("`output` must be text."))?;
+    if s.is_empty()
+        || s.len() > 64
+        || s.starts_with('-')
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(bad_request(
+            "`output` must be a connector name such as `HDMI-A-1` or `eDP-1`.",
+        ));
+    }
+    Ok(v.clone())
+}
+
+fn check_mode(_: &Op, _: &Argument, v: &Value) -> Result<Value, Failure> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| bad_request("`mode` must be text."))?;
+    let is_id = !s.is_empty() && s.len() <= 6 && s.bytes().all(|b| b.is_ascii_digit());
+    let is_res = {
+        let (res, hz) = match s.split_once('@') {
+            Some((r, h)) => (r, Some(h)),
+            None => (s, None),
+        };
+        let res_ok = res.split_once('x').is_some_and(|(w, h)| {
+            !w.is_empty()
+                && !h.is_empty()
+                && w.bytes().all(|b| b.is_ascii_digit())
+                && h.bytes().all(|b| b.is_ascii_digit())
+                && w.parse::<u32>().is_ok_and(|n| (320..=16384).contains(&n))
+                && h.parse::<u32>().is_ok_and(|n| (200..=16384).contains(&n))
+        });
+        let hz_ok = hz.is_none_or(|h| h.parse::<f64>().is_ok_and(|n| n.is_finite() && (1.0..=1000.0).contains(&n)));
+        res_ok && hz_ok
+    };
+    if is_id || is_res {
+        Ok(v.clone())
+    } else {
+        Err(bad_request(
+            "`mode` must be a mode index (e.g. `1`) or `WxH` / `WxH@Hz` (e.g. `1920x1080@60`).",
+        ))
+    }
+}
+
+fn check_scale(_: &Op, _: &Argument, v: &Value) -> Result<Value, Failure> {
+    let n = v
+        .as_f64()
+        .ok_or_else(|| bad_request("`scale` must be a number between 0.5 and 4.0."))?;
+    if !n.is_finite() || !(0.5..=4.0).contains(&n) {
+        return Err(bad_request("`scale` must be between 0.5 and 4.0."));
+    }
+    Ok(v.clone())
+}
+
+fn check_rotation(_: &Op, _: &Argument, v: &Value) -> Result<Value, Failure> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| bad_request("`rotation` must be text."))?;
+    if !DISPLAY_ROTATIONS.contains(&s) {
+        return Err(bad_request(format!(
+            "`rotation` must be one of: {}.",
+            DISPLAY_ROTATIONS.join(", ")
+        )));
+    }
+    Ok(v.clone())
+}
+
+fn check_power_profile(_: &Op, _: &Argument, v: &Value) -> Result<Value, Failure> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| bad_request("`profile` must be text."))?;
+    if !POWER_PROFILES.contains(&s) {
+        return Err(bad_request(format!(
+            "`profile` must be one of: {}.",
+            POWER_PROFILES.join(", ")
+        )));
+    }
+    Ok(v.clone())
+}
+
+fn pass_object(_: &Op, _: &Argument, v: &Value) -> Result<Value, Failure> {
+    if !v.is_object() {
+        return Err(bad_request("`spec` must be an object."));
+    }
+    Ok(v.clone())
+}
+
+fn pass_string(_: &Op, _: &Argument, v: &Value) -> Result<Value, Failure> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| bad_request("`value` must be text."))?;
+    if s.len() > 512 || s.chars().any(char::is_control) {
+        return Err(bad_request("`value` must be plain text (at most 512 bytes)."));
+    }
+    Ok(v.clone())
+}
+
+pub(crate) fn is_restricted_write(file: &str, groups: &[String]) -> bool {
+    file == "kdeglobals"
+        && groups
+            .iter()
+            .any(|g| g.eq_ignore_ascii_case("KDE Action Restrictions"))
+}
+
+pub(crate) fn is_screenlock_disable(file: &str, groups: &[String], key: &str, value: &str) -> bool {
+    file == "kscreenlockerrc"
+        && groups.len() == 1
+        && groups[0] == "Daemon"
+        && matches!(key, "Autolock" | "Lock" | "LockOnResume" | "LockOnStart" | "RequirePassword")
+        && (value.eq_ignore_ascii_case("false") || value == "0")
+}
+
+/// Format a number cleanly for `kscreen-doctor output.<name>.scale.<val>`.
+pub(crate) fn format_scale(n: f64) -> String {
+    let s = format!("{n:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+// ------------------------------------------------------------------ op builds
+
+/// One validated command step to execute under `Who::Person`.
+#[derive(Debug, Clone)]
+pub(crate) struct Step {
+    pub(crate) label: String,
+    pub(crate) bin: PathBuf,
+    pub(crate) args: Vec<String>,
+}
+
+/// Validated look-and-feel plan: commands, human-readable descriptions, and
+/// `KGlobalSettings.notifyChange` codes to emit afterwards.
+pub(crate) struct LookPlan {
+    pub(crate) steps: Vec<Step>,
+    pub(crate) descriptions: Vec<String>,
+    pub(crate) notify_codes: Vec<i32>,
+}
+
+/// Build the exact command sequence for a `kde_look_set` spec object.
+pub(crate) fn plan_look_steps(
+    spec: &Map<String, Value>,
+    dev: bool,
+) -> Result<LookPlan, Failure> {
+    let mut steps = Vec::new();
+    let mut descriptions = Vec::new();
+    let mut notify_codes = Vec::new();
+
+    let need_bin = |name: &str| -> Result<PathBuf, Failure> {
+        resolve_bin(name, dev).ok_or_else(|| {
+            failed(format!("`{name}` is not installed on this system, so this look-and-feel change cannot be applied."))
+        })
+    };
+    let str_opt = |k: &str| spec.get(k).and_then(Value::as_str);
+    let bool_opt = |k: &str| spec.get(k).and_then(Value::as_bool).unwrap_or(false);
+
+    if let Some(gt) = str_opt("global_theme") {
+        validate_theme_id(gt, "global_theme")?;
+        let mut args = vec!["--apply".to_string(), gt.to_string()];
+        let reset = bool_opt("reset_layout");
+        if reset {
+            args.push("--resetLayout".to_string());
+        }
+        steps.push(Step {
+            label: "global_theme".to_string(),
+            bin: need_bin("plasma-apply-lookandfeel")?,
+            args,
+        });
+        descriptions.push(if reset {
+            format!("Global theme -> {gt} (WARNING: resets panel and desktop widget layout!)")
+        } else {
+            format!("Global theme -> {gt}")
+        });
+    } else if bool_opt("reset_layout") {
+        return Err(bad_request("`reset_layout` requires `global_theme`."));
+    }
+
+    let color_scheme = str_opt("color_scheme");
+    let accent_color = str_opt("accent_color");
+    if color_scheme.is_some() || accent_color.is_some() {
+        let mut args = Vec::new();
+        if let Some(cs) = color_scheme {
+            validate_theme_id(cs, "color_scheme")?;
+            args.push(cs.to_string());
+            descriptions.push(format!("Color scheme -> {cs}"));
+        }
+        if let Some(ac) = accent_color {
+            validate_accent_color(ac)?;
+            args.push("--accent-color".to_string());
+            args.push(ac.to_string());
+            descriptions.push(format!("Accent color -> {ac}"));
+        }
+        steps.push(Step {
+            label: "color_scheme".to_string(),
+            bin: need_bin("plasma-apply-colorscheme")?,
+            args,
+        });
+    }
+
+    if let Some(dt) = str_opt("desktop_theme") {
+        validate_theme_id(dt, "desktop_theme")?;
+        steps.push(Step {
+            label: "desktop_theme".to_string(),
+            bin: need_bin("plasma-apply-desktoptheme")?,
+            args: vec![dt.to_string()],
+        });
+        descriptions.push(format!("Plasma desktop style -> {dt}"));
+    }
+
+    let cursor_theme = str_opt("cursor_theme");
+    let cursor_size = spec.get("cursor_size").and_then(Value::as_u64);
+    if let Some(sz) = cursor_size {
+        if !(12..=128).contains(&sz) {
+            return Err(bad_request("`cursor_size` must be between 12 and 128."));
+        }
+    }
+    if cursor_theme.is_some() || cursor_size.is_some() {
+        if let Some(ct) = cursor_theme {
+            validate_theme_id(ct, "cursor_theme")?;
+            let mut args = vec![ct.to_string()];
+            if let Some(sz) = cursor_size {
+                args.push("--size".to_string());
+                args.push(sz.to_string());
+                descriptions.push(format!("Cursor -> {ct} (size {sz})"));
+            } else {
+                descriptions.push(format!("Cursor theme -> {ct}"));
+            }
+            steps.push(Step {
+                label: "cursor_theme".to_string(),
+                bin: need_bin("plasma-apply-cursortheme")?,
+                args,
+            });
+        } else if let Some(sz) = cursor_size {
+            if let Ok(Some(cur)) =
+                kreadconfig(dev, "kcminputrc", &["Mouse".to_string()], "cursorTheme", None)
+            {
+                if safe_token(&cur, 128) && !cur.contains('/') {
+                    steps.push(Step {
+                        label: "cursor_size".to_string(),
+                        bin: need_bin("plasma-apply-cursortheme")?,
+                        args: vec![cur, "--size".to_string(), sz.to_string()],
+                    });
+                } else {
+                    steps.push(kwrite_step(&need_bin("kwriteconfig6")?, "cursor_size", "kcminputrc", "Mouse", "cursorSize", "int", &sz.to_string()));
+                    notify_codes.push(5);
+                }
+            } else {
+                steps.push(kwrite_step(&need_bin("kwriteconfig6")?, "cursor_size", "kcminputrc", "Mouse", "cursorSize", "int", &sz.to_string()));
+                notify_codes.push(5);
+            }
+            descriptions.push(format!("Cursor size -> {sz}"));
+        }
+    }
+
+    if let Some(it) = str_opt("icon_theme") {
+        validate_theme_id(it, "icon_theme")?;
+        if !icon_theme_exists(it) {
+            return Err(bad_request(format!(
+                "Icon theme `{it}` is not installed. Call `kde_look` with `what` `icon_themes` to list installed themes."
+            )));
+        }
+        steps.push(kwrite_step(
+            &need_bin("kwriteconfig6")?,
+            "icon_theme",
+            "kdeglobals",
+            "Icons",
+            "Theme",
+            "string",
+            it,
+        ));
+        notify_codes.push(4);
+        descriptions.push(format!("Icon theme -> {it}"));
+    }
+
+    if let Some(ws) = str_opt("widget_style") {
+        validate_theme_id(ws, "widget_style")?;
+        steps.push(kwrite_step(
+            &need_bin("kwriteconfig6")?,
+            "widget_style",
+            "kdeglobals",
+            "KDE",
+            "widgetStyle",
+            "string",
+            ws,
+        ));
+        notify_codes.push(2);
+        descriptions.push(format!("Widget style -> {ws}"));
+    }
+
+    if let Some(wp) = str_opt("wallpaper") {
+        validate_wallpaper_path(wp)?;
+        let mut args = Vec::new();
+        if let Some(mode) = str_opt("wallpaper_fill_mode") {
+            if !WALLPAPER_FILL_MODES.contains(&mode) {
+                return Err(bad_request(format!(
+                    "`wallpaper_fill_mode` must be one of: {}.",
+                    WALLPAPER_FILL_MODES.join(", ")
+                )));
+            }
+            args.push("--fill-mode".to_string());
+            args.push(mode.to_string());
+            descriptions.push(format!("Wallpaper -> {wp} (fill: {mode})"));
+        } else {
+            descriptions.push(format!("Wallpaper -> {wp}"));
+        }
+        args.push(wp.to_string());
+        steps.push(Step {
+            label: "wallpaper".to_string(),
+            bin: need_bin("plasma-apply-wallpaperimage")?,
+            args,
+        });
+    } else if str_opt("wallpaper_fill_mode").is_some() {
+        return Err(bad_request("`wallpaper_fill_mode` requires `wallpaper`."));
+    }
+
+    if let Some(fonts_val) = spec.get("fonts").filter(|v| !v.is_null()) {
+        let fonts = fonts_val
+            .as_object()
+            .ok_or_else(|| bad_request("`fonts` must be an object."))?;
+        if fonts.is_empty() {
+            return Err(bad_request("`fonts` must specify at least one font role."));
+        }
+        let kw = need_bin("kwriteconfig6")?;
+        let mut any_font = false;
+        for (role, val) in fonts {
+            let Some((_, group, key)) = FONT_ROLES.iter().find(|(r, _, _)| r == role) else {
+                return Err(bad_request(format!(
+                    "Unknown font role `{role}`. Allowed: general, fixed, smallest_readable, toolbar, menu, window_title."
+                )));
+            };
+            let s = val
+                .as_str()
+                .ok_or_else(|| bad_request(format!("`fonts.{role}` must be text.")))?;
+            validate_font_spec(s, role)?;
+            steps.push(kwrite_step(&kw, &format!("fonts.{role}"), "kdeglobals", group, key, "string", s));
+            descriptions.push(format!("Font ({role}) -> {s}"));
+            any_font = true;
+        }
+        if any_font {
+            notify_codes.push(1);
+        }
+    }
+
+    if let Some(panel_val) = spec.get("panel").filter(|v| !v.is_null()) {
+        let panel = panel_val
+            .as_object()
+            .ok_or_else(|| bad_request("`panel` must be an object."))?;
+        let script = build_panel_script(panel, &mut descriptions)?;
+        let qdbus = resolve_qdbus(dev).ok_or_else(|| {
+            failed("qdbus6/qdbus-qt6 is not installed, so live panel layout changes cannot be applied.")
+        })?;
+        steps.push(Step {
+            label: "panel".to_string(),
+            bin: qdbus,
+            args: vec![
+                "org.kde.plasmashell".to_string(),
+                "/PlasmaShell".to_string(),
+                "org.kde.PlasmaShell.evaluateScript".to_string(),
+                script,
+            ],
+        });
+    }
+
+    if steps.is_empty() {
+        return Err(bad_request(
+            "Provide at least one look-and-feel setting to change.",
+        ));
+    }
+    notify_codes.sort_unstable();
+    notify_codes.dedup();
+    Ok(LookPlan {
+        steps,
+        descriptions,
+        notify_codes,
+    })
+}
+
+fn kwrite_step(
+    bin: &Path,
+    label: &str,
+    file: &str,
+    group: &str,
+    key: &str,
+    typ: &str,
+    val: &str,
+) -> Step {
+    Step {
+        label: label.to_string(),
+        bin: bin.to_path_buf(),
+        args: vec![
+            "--file".to_string(),
+            file.to_string(),
+            "--group".to_string(),
+            group.to_string(),
+            "--key".to_string(),
+            key.to_string(),
+            "--type".to_string(),
+            typ.to_string(),
+            "--notify".to_string(),
+            "--".to_string(),
+            val.to_string(),
+        ],
+    }
+}
+
+/// Build a strictly static JavaScript snippet for `PlasmaShell.evaluateScript`.
+/// Only enum-validated string literals and bounded integers are emitted.
+fn build_panel_script(
+    panel: &Map<String, Value>,
+    descriptions: &mut Vec<String>,
+) -> Result<String, Failure> {
+    let mut stmts = Vec::new();
+    let mut summary = Vec::new();
+    for (k, v) in panel {
+        match k.as_str() {
+            "location" => {
+                let s = v
+                    .as_str()
+                    .filter(|s| PANEL_LOCATIONS.contains(s))
+                    .ok_or_else(|| {
+                        bad_request(format!(
+                            "`panel.location` must be one of: {}.",
+                            PANEL_LOCATIONS.join(", ")
+                        ))
+                    })?;
+                stmts.push(format!("p.location = \"{s}\";"));
+                summary.push(format!("location={s}"));
+            }
+            "alignment" => {
+                let s = v
+                    .as_str()
+                    .filter(|s| PANEL_ALIGNMENTS.contains(s))
+                    .ok_or_else(|| {
+                        bad_request(format!(
+                            "`panel.alignment` must be one of: {}.",
+                            PANEL_ALIGNMENTS.join(", ")
+                        ))
+                    })?;
+                stmts.push(format!("p.alignment = \"{s}\";"));
+                summary.push(format!("alignment={s}"));
+            }
+            "visibility" => {
+                let s = v
+                    .as_str()
+                    .filter(|s| PANEL_HIDING.contains(s))
+                    .ok_or_else(|| {
+                        bad_request(format!(
+                            "`panel.visibility` must be one of: {}.",
+                            PANEL_HIDING.join(", ")
+                        ))
+                    })?;
+                stmts.push(format!("p.hiding = \"{s}\";"));
+                summary.push(format!("visibility={s}"));
+            }
+            "floating" => {
+                let b = v
+                    .as_bool()
+                    .ok_or_else(|| bad_request("`panel.floating` must be true or false."))?;
+                stmts.push(format!("p.floating = {};", if b { "true" } else { "false" }));
+                summary.push(format!("floating={b}"));
+            }
+            "height" => {
+                let n = v
+                    .as_u64()
+                    .filter(|n| (20..=120).contains(n))
+                    .ok_or_else(|| {
+                        bad_request("`panel.height` must be a whole number from 20 to 120.")
+                    })?;
+                stmts.push(format!("p.height = {n};"));
+                summary.push(format!("height={n}"));
+            }
+            other => {
+                return Err(bad_request(format!(
+                    "Unknown `panel` property `{other}`. Allowed: location, alignment, visibility, floating, height."
+                )));
+            }
+        }
+    }
+    if stmts.is_empty() {
+        return Err(bad_request("`panel` must specify at least one property."));
+    }
+    descriptions.push(format!("Primary panel -> {}", summary.join(", ")));
+    Ok(format!(
+        "var list = panels(); if (list.length === 0) {{ print(\"NO_PANEL\"); }} else {{ var p = list[0]; {} print(\"OK\"); }}",
+        stmts.join(" ")
+    ))
+}
+
+#[derive(Debug)]
+struct LookSetOwn {
+    dev: bool,
+    steps: Vec<Step>,
+    notify_codes: Vec<i32>,
+}
+
+impl Own for LookSetOwn {
+    fn compose(&self, ctx: &Ctx) -> Result<Value, Failure> {
+        let mut applied = Vec::new();
+        for step in &self.steps {
+            let out = run_cmd(&step.bin, &step.args, ctx.deadline)
+                .map_err(|e| failed(format!("Failed applying `{}`: {e}", step.label)))?;
+            if !out.ok {
+                return Err(failed(format!(
+                    "Applying `{}` failed (exit {}): {}",
+                    step.label,
+                    out.code,
+                    first_err(&out)
+                )));
+            }
+            if step.label == "panel" && out.stdout.contains("NO_PANEL") {
+                return Err(failed("No Plasma panel exists to modify."));
+            }
+            applied.push(step.label.clone());
+        }
+        let mut reloads = Vec::new();
+        for &code in &self.notify_codes {
+            reloads.push(json!({
+                "type": code,
+                "result": notify_global_settings(self.dev, code, ctx.deadline),
+            }));
+        }
+        Ok(json!({
+            "applied": applied,
+            "live_reload": reloads,
+        }))
+    }
+}
+
+fn build_look_set(call: &Call, context: &Context) -> Result<Prepared, Failure> {
+    let spec = call
+        .args()
+        .get("spec")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| bad_request("`spec` must be an object."))?;
+    let plan = plan_look_steps(&spec, context.dev)?;
+    Ok(Prepared::Read(OpRead::own_within(
+        LookSetOwn {
+            dev: context.dev,
+            steps: plan.steps,
+            notify_codes: plan.notify_codes,
+        },
+        KDE_LIMIT,
+    )))
+}
+
+#[derive(Debug)]
+struct SettingSetOwn {
+    dev: bool,
+    bin: PathBuf,
+    file: String,
+    groups: Vec<String>,
+    key: String,
+    value: Option<String>,
+    typ: String,
+    delete: bool,
+    reload: bool,
+}
+
+impl Own for SettingSetOwn {
+    fn compose(&self, ctx: &Ctx) -> Result<Value, Failure> {
+        let mut args = vec!["--file".to_string(), self.file.clone()];
+        for g in &self.groups {
+            args.push("--group".to_string());
+            args.push(g.clone());
+        }
+        args.push("--key".to_string());
+        args.push(self.key.clone());
+        if self.delete {
+            args.push("--delete".to_string());
+            args.push("--notify".to_string());
+        } else {
+            args.push("--type".to_string());
+            args.push(self.typ.clone());
+            args.push("--notify".to_string());
+            args.push("--".to_string());
+            args.push(self.value.clone().unwrap_or_default());
+        }
+        let out = run_cmd(&self.bin, &args, ctx.deadline).map_err(failed)?;
+        if !out.ok {
+            return Err(failed(format!(
+                "kwriteconfig6 failed (exit {}): {}",
+                out.code,
+                first_err(&out)
+            )));
+        }
+        let live_reload = if self.reload {
+            reload_for_setting(self.dev, &self.file, &self.groups, ctx.deadline)
+        } else {
+            json!({"status": "skipped"})
+        };
+        Ok(json!({
+            "file": self.file,
+            "groups": self.groups,
+            "key": self.key,
+            "after": self.value,
+            "deleted": self.delete,
+            "live_reload": live_reload,
+        }))
+    }
+}
+
+fn build_setting_set(call: &Call, context: &Context) -> Result<Prepared, Failure> {
+    let file = call.text("file").unwrap_or_default().to_string();
+    let groups: Vec<String> = call.texts("groups").into_iter().map(str::to_string).collect();
+    let key = call.text("key").unwrap_or_default().to_string();
+    let delete = call.flag("delete");
+    let value = call.text("value").map(str::to_string);
+    let typ = call.text("type").unwrap_or("string").to_string();
+    let reload = call.given("reload").unwrap_or(true);
+
+    if is_restricted_write(&file, &groups) {
+        return Err(bad_request(
+            "Writing `KDE Action Restrictions` in `kdeglobals` is not allowed through recmcp.",
+        ));
+    }
+    match (delete, &value) {
+        (true, Some(_)) => {
+            return Err(bad_request("Pass either `delete: true` or `value`, not both."));
+        }
+        (false, None) => {
+            return Err(bad_request("`value` is required unless `delete` is true."));
+        }
+        (false, Some(v)) => validate_setting_value(v, &typ)?,
+        (true, None) => {}
+    }
+    let bin = resolve_bin("kwriteconfig6", context.dev)
+        .ok_or_else(|| failed("kwriteconfig6 is not installed on this system."))?;
+    Ok(Prepared::Read(OpRead::own_within(
+        SettingSetOwn {
+            dev: context.dev,
+            bin,
+            file,
+            groups,
+            key,
+            value,
+            typ,
+            delete,
+            reload,
+        },
+        KDE_LIMIT,
+    )))
+}
+
+#[derive(Debug)]
+struct DisplaySetOwn {
+    bin: PathBuf,
+    output: String,
+    args: Vec<String>,
+}
+
+impl Own for DisplaySetOwn {
+    fn compose(&self, ctx: &Ctx) -> Result<Value, Failure> {
+        let out = run_cmd(&self.bin, &self.args, ctx.deadline).map_err(failed)?;
+        if !out.ok {
+            return Err(failed(format!(
+                "kscreen-doctor failed (exit {}): {}",
+                out.code,
+                first_err(&out)
+            )));
+        }
+        Ok(json!({
+            "output": self.output,
+            "applied": self.args,
+            "detail": out.stdout.trim(),
+        }))
+    }
+}
+
+fn build_display_set(call: &Call, context: &Context) -> Result<Prepared, Failure> {
+    let output = call.text("output").unwrap_or_default().to_string();
+    let mut args = Vec::new();
+    if let Some(en) = call.given("enable") {
+        args.push(format!("output.{output}.{}", if en { "enable" } else { "disable" }));
+    }
+    if let Some(mode) = call.text("mode") {
+        args.push(format!("output.{output}.mode.{mode}"));
+    }
+    if let Some(scale) = call.args().get("scale").and_then(Value::as_f64) {
+        args.push(format!("output.{output}.scale.{}", format_scale(scale)));
+    }
+    if let Some(rot) = call.text("rotation") {
+        args.push(format!("output.{output}.rotation.{rot}"));
+    }
+    if args.is_empty() {
+        return Err(bad_request(
+            "Specify at least one of `enable`, `mode`, `scale`, or `rotation`.",
+        ));
+    }
+    let bin = resolve_bin("kscreen-doctor", context.dev)
+        .ok_or_else(|| failed("kscreen-doctor is not installed on this system."))?;
+    Ok(Prepared::Read(OpRead::own_within(
+        DisplaySetOwn { bin, output, args },
+        KDE_LIMIT,
+    )))
+}
+
+#[derive(Debug)]
+struct PowerSetOwn {
+    bin: PathBuf,
+    profile: String,
+}
+
+impl Own for PowerSetOwn {
+    fn compose(&self, ctx: &Ctx) -> Result<Value, Failure> {
+        let out = run_cmd(
+            &self.bin,
+            &["set".to_string(), self.profile.clone()],
+            ctx.deadline,
+        )
+        .map_err(failed)?;
+        if !out.ok {
+            return Err(failed(format!(
+                "powerprofilesctl set failed (exit {}): {}",
+                out.code,
+                first_err(&out)
+            )));
+        }
+        Ok(json!({ "profile": self.profile }))
+    }
+}
+
+fn build_power_set(call: &Call, context: &Context) -> Result<Prepared, Failure> {
+    let profile = call.text("profile").unwrap_or_default().to_string();
+    let bin = resolve_bin("powerprofilesctl", context.dev)
+        .ok_or_else(|| failed("powerprofilesctl is not installed on this system."))?;
+    Ok(Prepared::Read(OpRead::own_within(
+        PowerSetOwn { bin, profile },
+        KDE_LIMIT,
+    )))
+}

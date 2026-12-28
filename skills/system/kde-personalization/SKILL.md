@@ -1,0 +1,23 @@
+---
+name: kde-personalization
+description: Personalize KDE Plasma 6 look-and-feel, displays, power profile, and user-scoped System Settings without root.
+---
+
+Use these tools on systems with KDE Plasma 6 installed. Every change runs as the calling account without root and asks the person first before writing or applying anything.
+
+## Look-and-feel
+
+1. Call `kde_look` with `what` set to overview (default), global themes, color schemes, desktop themes, cursor themes, icon themes, wallpapers, fonts, or panel to see current values and installed options.
+2. Call `kde_look_set` with the fields to update: `global_theme`, `reset_layout`, `color_scheme`, `accent_color`, `desktop_theme`, `cursor_theme`, `cursor_size`, `icon_theme`, `widget_style`, `wallpaper`, `wallpaper_fill_mode`, `fonts`, or `panel`.
+3. Only pass `reset_layout=true` with `global_theme` when the person explicitly wants their panel and widget layout reset to the theme default.
+
+## User-scoped System Settings
+
+1. Call `kde_setting_get` without `file` to list allowed KDE config files and common setting keys.
+2. Call `kde_setting_get(file="kwinrc", groups=["NightColor"], key="Active")` to inspect the current value before changing it.
+3. Call `kde_setting_set` with `file`, `groups`, `key`, and `value` (plus optional `type` and `reload`), or `delete=true` to reset a key to its default. Restricted credential and action-restriction keys are refused.
+
+## Displays and power
+
+- Call `kde_display_get` to inspect outputs, modes, scaling, and rotation, then `kde_display_set` to update `output` with `enable`, `mode`, `scale`, or `rotation`.
+- Call `kde_power_get` to check supported power profiles, then `kde_power_set` with `profile` set to power-saver, balanced, or performance.

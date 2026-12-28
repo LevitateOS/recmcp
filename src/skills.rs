@@ -43,6 +43,7 @@ const SOURCES: &[(&str, &str)] = &[
     skill!("system", "write-a-recipe"),
     skill!("system", "react-to-events"),
     skill!("system", "login-page"),
+    skill!("system", "kde-personalization"),
 ];
 #[cfg(not(feature = "system"))]
 const SOURCES: &[(&str, &str)] = &[
@@ -74,6 +75,7 @@ fn all() -> &'static [Skill] {
     ALL.get_or_init(|| {
         SOURCES
             .iter()
+            .filter(|(name, _)| *name != "kde-personalization" || crate::tools::has_kde())
             .map(|(name, text)| {
                 // Kept for as long as the server runs, as what is packed in is.
                 #[cfg(feature = "system")]
