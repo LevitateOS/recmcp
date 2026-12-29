@@ -498,6 +498,10 @@ Only `ask.rs` can make an `Allowed`, and `run::start` takes nothing else.
 The file `UPDATE-NEEDS` names the versions of other LevitateOS tools that this
 version needs; the release tools read it.
 
+## Package
+
+[recmcp.rhai](recmcp.rhai) is its Recipe package. There is one archive for systemd and one for OpenRC, each the installed tree: the tree LevitateOS's `install-tools` recipe makes of this program (built with `--features system`) and [system/](system/), and `usr/share/licenses/recmcp/` with `LICENSE-MIT`, `LICENSE-APACHE` and the build's `THIRD-PARTY-LICENSES.txt`. In place of `etc/codex/config.toml` it holds `codex/NAME/config.toml` for each system (`levitate`, `ember`, `bloodloss`; `acorn` in the OpenRC one), made from [config.toml.in](system/etc/codex/config.toml.in).
+
 ## Licence
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at
