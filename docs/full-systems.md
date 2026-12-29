@@ -32,7 +32,7 @@ and one computer per server, and it calls no model.
 | Level | The agent can | Worst case |
 | --- | --- | --- |
 | **look** (always there) | Read roots, releases, software, services, logs, disks and network, as far as the person may. Change the person's own software, after a question. | As today |
-| **prepare** | Also: copy the running root to the spare one, install a release there, and install, update or remove system software there | The spare root is spoiled and has to be copied again. Accounts and first-time files of software installed there stay in `/etc` and `/var` |
+| **prepare** | Also: copy the running root to the spare one, install a release there, install, update or remove system software there, and manage the system log (`logs_change`, asking nobody) | The spare root is spoiled and has to be copied again. Accounts and first-time files of software installed there stay in `/etc` and `/var`. Log settings in `/etc` are shared by both roots |
 | **change** | Also: start, stop and enable services, open and close ports, set a file in `/etc` back, choose the root that starts next, restart. Write recipes into the system and add or remove its recipe sources. With one root also: install, update and remove software for everyone | Recipes run as root, so a program of the account can get lasting root |
 
 - `sudo recmcp allow prepare` or `sudo recmcp allow change` gives it for 8 hours.
@@ -142,7 +142,8 @@ level `prepare` and asks nobody, and takes no `name`.
 | Further tool | What it does | Level |
 | --- | --- | --- |
 | `system` | Facts: what this computer is, what needs attention, roots, release, services, disks, network, and the level this agent has | look |
-| `logs` | Reads logs by service, time, importance and text | look |
+| `logs` | Summarizes message kinds (`summary`), compares starts/times/runs (`new`), reads lines with marks/paging/kind filter/metadata (`lines`), reads context (`around`), and shows retention/top senders (`kept`) | look |
+| `logs_change` | Sets journald retention (`keep`), per-service rate limits (`limit`/`unlimit`), or vacuums archived journal files (`clean_up`), without asking the person; `preview` needs no grant | prepare, and change with one root (never asks) |
 | `recover` | Finishes or undoes a system change that a power cut or a crash cut off (`recipe --system recover`, never `--abandon`) | prepare, and change with one root (asked) |
 | `root_changes` | What each root has that the other lacks, hand changes included, and what a copy would do | prepare |
 | `prepare_root` | Fills the spare root: a copy of the running one that keeps what the spare has of its own, or the newest release. With one root: installs the newest release into the running system (`recupdate apply`), asked every time | prepare, and change with one root |

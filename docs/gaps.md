@@ -32,6 +32,9 @@ the comment above `TABLE` say why they stay with the person.
   runs `sudo recboot refresh`.
 - `undo_settings` for any file outside the short list of looks, sound, language,
   keyboard, time and the terminal's programs.
+- Deleting single log lines or emptying the system log: journald has no way to
+  delete individual lines, and `logs_change(action="clean_up")` always keeps the
+  active journal file.
 
 ## On AcornOS
 
@@ -40,8 +43,12 @@ the comment above `TABLE` say why they stay with the person.
 - recagent is on AcornOS too. Where it is not installed, no agent starts by itself
   and there is no `rules`: an alert reaches an agent only while its chat is open.
 - The sender of a log line is not verified there: any account can write a line
-  that looks like a service's. recmcp takes no alert from the log for that
-  reason.
+  that looks like a service's. recmcp takes no alert (`service_failed`,
+  `log_flood`, `log_new_error`) from the log for that reason.
+- `logs_change` is not supported on AcornOS: BusyBox syslogd has no journald
+  drop-ins or per-service rate limits. `summary`, `new` (with a time or run id),
+  `lines` (including `kind` and single-line `at`), `around` and `kept` work from
+  `/var/log/messages*` with unverified senders.
 - OpenRC does not mark a service whose start by hand failed, so recmcp takes it
   from a service that leaves `starting` without being up. A start cancelled with
   Ctrl-C counts too, and one that failed while nobody listened is not told.

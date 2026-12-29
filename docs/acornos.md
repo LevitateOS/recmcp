@@ -75,11 +75,16 @@ refused until it has ended.
 
 ## The log
 
-- `logs` reads `/var/log/messages` and the older files beside it: by service,
-  time, importance and text. Both roots share them. The lines carry no year; it
-  is worked out from the order of the files and their dates.
+- `logs` reads `/var/log/messages` and the older files beside it: `summary`, `new`
+  (with a time or run id), `lines` (with `service`, `time`, `importance`, `text`,
+  `kind`, `before`/`after` and single-line `at`), `around`, and `kept`. Both roots
+  share them. The lines carry no year; it is worked out from the order of the
+  files and their dates.
+- `logs_change` is refused cleanly on AcornOS: BusyBox syslogd has no journald
+  settings or per-service rate limits.
 - `time` takes `boot`, `today`, `yesterday`, `-1h`, `2 hours ago`, a date, or a
-  date and time. Earlier starts of the computer have no word of their own.
+  date and time. Earlier starts of the computer have no word of their own
+  (`previous` and `start:-N` are refused).
 - A line need not arrive whole: BusyBox cuts one at 255 bytes.
 - The name before a line is what its sender called itself. It is not verified.
 - The image keeps 5 older files of 10 MB and runs `klogd`, so that what the
@@ -95,6 +100,7 @@ refused until it has ended.
 ## The alerts
 
 Neither is taken from the log, because anybody could make one up there.
+`log_flood` and `log_new_error` are not offered on AcornOS for the same reason.
 
 - **`service_failed`** comes from OpenRC's state in `/run/openrc`: at once for a
   service that did not start, when the computer (or a runlevel) started or later

@@ -116,6 +116,12 @@ const TABLE: &[Row] = &[
     ("recipes.put", CHANGE, CHANGE, &["name", "text"]),
     ("login_page.publish", CHANGE, CHANGE, &["target", "preview_id", "preview_dir"]),
     ("login_page.remove", CHANGE, CHANGE, &["target"]),
+    (
+        "logs.change",
+        PREPARE,
+        CHANGE,
+        &["action", "size", "days", "service", "lines", "why"],
+    ),
     ("system.restart", CHANGE, CHANGE, &[]),
 ];
 /// The arguments of operations of [`TABLE`] that only the person uses, with
@@ -136,6 +142,7 @@ const SETS: &[&[Op]] = &[
     ops::recipe::OWN_SOURCES,
     ops::system::OPS,
     ops::system::PUT_RECIPE,
+    ops::journal::OPS,
     ops::firewalld::OPS,
     ops::login_page::OPS,
 ];
@@ -845,6 +852,7 @@ fn changes_settings(op: &str, args: &Value) -> bool {
         "firewall.change" => true,
         _ if ops::firewalld::changes(op) => true,
         "services.do" => matches!(args["action"].as_str(), Some("enable" | "disable")),
+        "logs.change" => matches!(args["action"].as_str(), Some("keep" | "limit" | "unlimit")),
         _ => false,
     }
 }

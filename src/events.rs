@@ -40,6 +40,7 @@ use crate::grant::{self, Roots};
 use crate::host::{self, as_admin, Init};
 use crate::mcp::Wrong;
 use crate::openrc;
+use crate::ops::journal;
 use crate::ops::system::{
     crashed_now, failed_on_openrc, failed_units, unit_name, Programs, FAILED_SERVICES, OPS,
 };
@@ -166,6 +167,8 @@ const RELEASE: &str = "release_available";
 const FELL_BACK: &str = "root_fell_back";
 const SERVICE: &str = "service_failed";
 const DISK: &str = "disk_nearly_full";
+const LOG_FLOOD: &str = "log_flood";
+const LOG_NEW_ERROR: &str = "log_new_error";
 
 /// `events/list`: what this computer can tell. Without systemd and OpenRC nothing
 /// says that a service failed, and a system with one root has none to go back to.
@@ -248,6 +251,33 @@ pub(crate) fn list(context: &Context) -> Value {
             "free_bytes": { "type": "integer" },
         }), &["mount", "percent", "size_bytes", "free_bytes"]),
     }));
+    if !openrc && has_log(context) {
+        events.push(json!({
+            "name": LOG_FLOOD,
+            "title": "A program is flooding the log",
+            "description": "One sender wrote more than 1,000 log lines in a minute for three minutes in a row. No log text is included; use `logs` with `service` or `view` `kept` to inspect.",
+            "delivery": ["push"],
+            "inputSchema": nothing,
+            "payloadSchema": payload(json!({
+                "sender": { "type": "string", "description": "Verified sender from journald." },
+                "lines_per_minute": { "type": "integer", "description": "Average lines per minute in the flooding window." },
+                "found_at": { "type": "string" },
+            }), &["sender", "lines_per_minute", "found_at"]),
+        }));
+        events.push(json!({
+            "name": LOG_NEW_ERROR,
+            "title": "A new error appeared in the log",
+            "description": "A message kind with importance 0 to 3 that was not seen before in the log appeared. Told once per start of the computer. No log text is included; call `logs(view=\"lines\", kind=ID)` to read it.",
+            "delivery": ["push"],
+            "inputSchema": nothing,
+            "payloadSchema": payload(json!({
+                "sender": { "type": "string", "description": "Verified sender from journald." },
+                "importance": { "type": "integer", "description": "Syslog importance from 0 (emergency) to 3 (error)." },
+                "id": { "type": "string", "description": "8-character kind id for `logs(view=\"lines\", kind=ID)`." },
+                "found_at": { "type": "string" },
+            }), &["sender", "importance", "id", "found_at"]),
+        }));
+    }
     json!({ "events": events })
 }
 
@@ -276,6 +306,8 @@ enum What {
     FellBack,
     Service(Option<String>),
     Disk,
+    LogFlood,
+    LogNewError,
 }
 
 /// What `events/stream` asks for, checked.
@@ -300,7 +332,7 @@ impl Asked {
         let offered = list(context)["events"]
             .as_array()
             .is_some_and(|events| events.iter().any(|event| event["name"] == name));
-        let name = [RELEASE, FELL_BACK, SERVICE, DISK]
+        let name = [RELEASE, FELL_BACK, SERVICE, DISK, LOG_FLOOD, LOG_NEW_ERROR]
             .into_iter()
             .find(|known| offered && *known == name)
             .ok_or_else(|| Wrong {
@@ -352,6 +384,8 @@ impl Asked {
                 RELEASE => What::Release,
                 FELL_BACK => What::FellBack,
                 SERVICE => What::Service(service),
+                LOG_FLOOD => What::LogFlood,
+                LOG_NEW_ERROR => What::LogNewError,
                 _ => What::Disk,
             },
             cursor: match params.get("cursor") {
@@ -406,6 +440,11 @@ fn source(asked: &Asked) -> Result<(Box<dyn Source>, bool), Wrong> {
         What::Service(service) => boxed(Log::new(
             asked,
             Reading::Services(Services::new(&asked.context, service.clone())),
+        )?),
+        What::LogFlood => boxed(Log::new(asked, Reading::Flood(Flood::new()))?),
+        What::LogNewError => boxed(Log::new(
+            asked,
+            Reading::NewError(NewError::new(&asked.context)),
         )?),
         What::Disk => boxed((Disks::new(), false)),
     })
@@ -528,6 +567,8 @@ pub fn print(surface: &Surface, dev: bool) -> anyhow::Result<()> {
             Some(RELEASE) => (RELEASE, What::Release),
             Some(FELL_BACK) => (FELL_BACK, What::FellBack),
             Some(SERVICE) => (SERVICE, What::Service(None)),
+            Some(LOG_FLOOD) => (LOG_FLOOD, What::LogFlood),
+            Some(LOG_NEW_ERROR) => (LOG_NEW_ERROR, What::LogNewError),
             _ => (DISK, What::Disk),
         };
         let asked = Asked {
@@ -658,6 +699,8 @@ const LONGEST_ENTRY: usize = 64 * 1024;
 enum Reading {
     Services(Services),
     Recab,
+    Flood(Flood),
+    NewError(NewError),
 }
 
 /// The system log, followed by a `journalctl` that sleeps until there is
@@ -762,8 +805,30 @@ impl Log {
                 words.push("_UID=0".to_string());
                 words.push("_SYSTEMD_UNIT=recab-started.service".to_string());
             }
+            Reading::Flood(_) | Reading::NewError(_) => {}
         }
         words
+    }
+
+    fn output_fields(&self) -> &'static str {
+        match &self.reading {
+            Reading::Services(_) | Reading::Recab => {
+                "--output-fields=MESSAGE_ID,UNIT,UNIT_RESULT,MESSAGE"
+            }
+            Reading::Flood(_) => {
+                "--output-fields=_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,_COMM,_TRANSPORT,SYSLOG_IDENTIFIER"
+            }
+            Reading::NewError(_) => {
+                "--output-fields=PRIORITY,MESSAGE_ID,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,_COMM,_TRANSPORT,SYSLOG_IDENTIFIER,MESSAGE"
+            }
+        }
+    }
+
+    fn extra_options(&self) -> Vec<&'static str> {
+        match &self.reading {
+            Reading::NewError(_) => vec!["--priority=3"],
+            _ => Vec::new(),
+        }
     }
 
     /// Read the entries a new stream starts from with a finite query. A
@@ -771,14 +836,20 @@ impl Log {
     /// boot when it follows the new boot's active journal, so this asks for
     /// them explicitly; the follow then continues after the last one.
     fn history(&self) -> Result<Vec<Entry>, String> {
+        // Flood and NewError only follow live entries from now (NewError seeds
+        // its known-kinds table separately with a bounded reverse scan).
+        if matches!(&self.reading, Reading::Flood(_) | Reading::NewError(_)) {
+            return Ok(Vec::new());
+        }
         let mut command = Command::new(&self.program);
         command
             .args([
                 "--quiet",
                 "--no-pager",
                 "--output=json",
-                "--output-fields=MESSAGE_ID,UNIT,UNIT_RESULT,MESSAGE",
+                self.output_fields(),
             ])
+            .args(self.extra_options())
             .arg(self.since_arg());
         for word in self.filters() {
             command.arg(word);
@@ -810,8 +881,9 @@ impl Log {
                 "--follow",
                 "--no-tail",
                 "--output=json",
-                "--output-fields=MESSAGE_ID,UNIT,UNIT_RESULT,MESSAGE",
+                self.output_fields(),
             ])
+            .args(self.extra_options())
             .arg(self.since_arg());
         for word in self.filters() {
             command.arg(word);
@@ -883,10 +955,14 @@ impl Log {
                 Reading::Recab => events.extend(
                     went_back(&entry).map(|data| fallen(&entry.boot, entry.at / 1_000_000, data)),
                 ),
+                Reading::Flood(flood) => events.extend(flood.hear(&entry)),
+                Reading::NewError(ne) => events.extend(ne.hear(&entry)),
             }
         }
-        if let Reading::Services(services) = &mut self.reading {
-            events.extend(services.settle(self.from));
+        match &mut self.reading {
+            Reading::Services(services) => events.extend(services.settle(self.from)),
+            Reading::Flood(flood) => events.extend(flood.flush(unix_secs())),
+            Reading::Recab | Reading::NewError(_) => {}
         }
         events
     }
@@ -902,7 +978,8 @@ impl Source for Log {
     fn due(&self) -> Option<Instant> {
         let settled = match &self.reading {
             Reading::Services(services) => services.due(),
-            Reading::Recab => None,
+            Reading::Flood(flood) => flood.due(),
+            Reading::Recab | Reading::NewError(_) => None,
         };
         [self.again, settled].into_iter().flatten().min()
     }
@@ -964,15 +1041,15 @@ impl Source for Log {
         }
         Some(match &self.reading {
             Reading::Services(services) => services.place(self.from),
-            Reading::Recab => self.from.to_string(),
+            Reading::Recab | Reading::Flood(_) | Reading::NewError(_) => self.from.to_string(),
         })
     }
 
     fn holding(&mut self) -> Result<Vec<Event>, String> {
         match &mut self.reading {
             Reading::Services(services) => services.failed(self.from),
-            // `Fallen` asks for it.
-            Reading::Recab => Ok(Vec::new()),
+            // `Fallen` asks for it; `Flood` and `NewError` alert only on new activity.
+            Reading::Recab | Reading::Flood(_) | Reading::NewError(_) => Ok(Vec::new()),
         }
     }
 }
@@ -1030,13 +1107,17 @@ struct Entry {
     message_id: String,
     unit: String,
     result: String,
-    /// Only recab's is looked at, and only for the words it is known to say.
+    /// Only recab's is looked at, and only for the words it is known to say;
+    /// for `log_new_error`, only hashed into the kind id and never emitted.
     message: String,
+    priority: u8,
+    sender: String,
 }
 
 impl Entry {
     fn read(line: &[u8]) -> Option<Entry> {
         let fields: Value = serde_json::from_slice(line).ok()?;
+        let map = fields.as_object()?;
         let text = |key: &str| fields[key].as_str().unwrap_or_default().to_string();
         let cursor = text("__CURSOR");
         // The log's own number and the entry's in it.
@@ -1044,6 +1125,8 @@ impl Entry {
             .split(';')
             .filter(|part| part.starts_with("s=") || part.starts_with("i="))
             .collect();
+        let (sender, _) = journal::sender_of(map);
+        let priority = text("PRIORITY").parse::<u8>().unwrap_or(6).min(7);
         Some(Entry {
             at: text("__REALTIME_TIMESTAMP").parse().ok()?,
             since_start: text("__MONOTONIC_TIMESTAMP").parse().unwrap_or(0),
@@ -1052,7 +1135,254 @@ impl Entry {
             message_id: text("MESSAGE_ID"),
             unit: text("UNIT"),
             result: text("UNIT_RESULT"),
-            message: text("MESSAGE"),
+            message: journal::decode_field(map.get("MESSAGE")),
+            priority,
+            sender,
+        })
+    }
+}
+
+// ------------------------------------------------------ log_flood & log_new_error
+
+/// Threshold for `log_flood`: > 1,000 lines/minute for 3 consecutive minutes.
+const FLOOD_THRESHOLD: u64 = 1_000;
+const FLOOD_STREAK: u32 = 3;
+/// Quiet minutes required before alerting again for the same sender.
+const FLOOD_QUIET_RESET: u32 = 10;
+const MAX_FLOOD_SENDERS: usize = 500;
+const MAX_KNOWN_KINDS: usize = 10_000;
+const SEED_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct SenderWindow {
+    current_minute: u64,
+    current_count: u64,
+    /// Consecutive completed minutes over `FLOOD_THRESHOLD`.
+    streak: u32,
+    /// Sum of counts during the current streak.
+    streak_sum: u64,
+    /// Consecutive completed minutes below `FLOOD_THRESHOLD`.
+    quiet: u32,
+    alerted: bool,
+}
+
+struct Flood {
+    senders: HashMap<String, SenderWindow>,
+    next_flush: Instant,
+    last_minute: u64,
+}
+
+impl Flood {
+    fn new() -> Self {
+        Self {
+            senders: HashMap::new(),
+            next_flush: Instant::now() + Duration::from_secs(60),
+            last_minute: unix_secs() / 60,
+        }
+    }
+
+    fn due(&self) -> Option<Instant> {
+        Some(self.next_flush)
+    }
+
+    fn hear(&mut self, entry: &Entry) -> Vec<Event> {
+        let minute = entry.at / 1_000_000 / 60;
+        let mut events = self.advance_to(minute, entry.at / 1_000_000);
+        if let Some(w) = self.senders.get_mut(&entry.sender) {
+            if w.current_minute == minute {
+                w.current_count += 1;
+            } else {
+                w.current_minute = minute;
+                w.current_count = 1;
+            }
+            return events;
+        }
+        if self.senders.len() >= MAX_FLOOD_SENDERS {
+            // Evict the sender with the lowest current count so flooders stay tracked.
+            if let Some(evict) = self
+                .senders
+                .iter()
+                .min_by_key(|(_, w)| (u64::from(w.alerted), w.streak, w.current_count))
+                .map(|(k, _)| k.clone())
+            {
+                self.senders.remove(&evict);
+            }
+        }
+        self.senders.insert(
+            entry.sender.clone(),
+            SenderWindow {
+                current_minute: minute,
+                current_count: 1,
+                streak: 0,
+                streak_sum: 0,
+                quiet: 0,
+                alerted: false,
+            },
+        );
+        // Check if we crossed a minute boundary while streaming.
+        events.extend(self.flush(unix_secs()));
+        events
+    }
+
+    fn flush(&mut self, now_secs: u64) -> Vec<Event> {
+        let now_minute = now_secs / 60;
+        self.next_flush = Instant::now() + Duration::from_secs(60 - (now_secs % 60) + 1);
+        if now_minute <= self.last_minute {
+            return Vec::new();
+        }
+        self.advance_to(now_minute, now_secs)
+    }
+
+    fn advance_to(&mut self, target_minute: u64, now_secs: u64) -> Vec<Event> {
+        if target_minute <= self.last_minute {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        let mut to_remove = Vec::new();
+        for (sender, w) in &mut self.senders {
+            while w.current_minute < target_minute {
+                let count = w.current_count;
+                w.current_count = 0;
+                w.current_minute += 1;
+                if count > FLOOD_THRESHOLD {
+                    w.streak += 1;
+                    w.streak_sum = w.streak_sum.saturating_add(count);
+                    w.quiet = 0;
+                    if w.streak >= FLOOD_STREAK && !w.alerted {
+                        w.alerted = true;
+                        let avg = w.streak_sum / u64::from(w.streak.max(1));
+                        events.push(Event {
+                            id: short_hash(&format!("{LOG_FLOOD} {sender} {target_minute}")),
+                            at: now_secs,
+                            data: json!({
+                                "sender": sender,
+                                "lines_per_minute": avg,
+                                "found_at": utc(now_secs),
+                            }),
+                            cursor: Some((now_secs * 1_000_000).to_string()),
+                        });
+                    }
+                } else {
+                    w.streak = 0;
+                    w.streak_sum = 0;
+                    w.quiet = w.quiet.saturating_add(1);
+                    if w.quiet >= FLOOD_QUIET_RESET {
+                        w.alerted = false;
+                        to_remove.push(sender.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        for key in to_remove {
+            self.senders.remove(&key);
+        }
+        self.last_minute = target_minute;
+        events
+    }
+}
+
+struct NewError {
+    boot: String,
+    known: HashSet<String>,
+    told_this_boot: HashSet<String>,
+}
+
+impl NewError {
+    fn new(context: &Context) -> Self {
+        let mut ne = Self {
+            boot: this_boot(),
+            known: HashSet::new(),
+            told_this_boot: HashSet::new(),
+        };
+        ne.seed(&journalctl(context));
+        ne
+    }
+
+    /// Seed known kinds from existing p0..p3 entries (bounded to 5s and 10,000 IDs).
+    fn seed(&mut self, program: &Path) {
+        let deadline = Instant::now() + SEED_TIMEOUT;
+        let Ok(mut child) = Command::new(program)
+            .args([
+                "--quiet",
+                "--no-pager",
+                "--reverse",
+                "--priority=3",
+                "--output=json",
+                "--output-fields=PRIORITY,MESSAGE_ID,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,_COMM,_TRANSPORT,SYSLOG_IDENTIFIER,MESSAGE",
+            ])
+            .current_dir("/")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+        else {
+            return;
+        };
+        let pgid = child.id() as i32;
+        if let Some(stdout) = child.stdout.take() {
+            use std::io::BufRead;
+            let mut reader = io::BufReader::new(stdout);
+            let mut line = Vec::with_capacity(2048);
+            loop {
+                if Instant::now() >= deadline || self.known.len() >= MAX_KNOWN_KINDS {
+                    break;
+                }
+                line.clear();
+                match reader.read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Some(entry) = Entry::read(&line) {
+                            let kid = journal::kind_id(
+                                &entry.sender,
+                                entry.priority,
+                                &entry.message_id,
+                                &entry.message,
+                            );
+                            self.known.insert(kid);
+                        }
+                    }
+                }
+            }
+        }
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    fn hear(&mut self, entry: &Entry) -> Option<Event> {
+        if entry.priority > 3 {
+            return None;
+        }
+        if !entry.boot.is_empty() && entry.boot != self.boot {
+            self.boot = entry.boot.clone();
+            self.told_this_boot.clear();
+        }
+        let kid = journal::kind_id(
+            &entry.sender,
+            entry.priority,
+            &entry.message_id,
+            &entry.message,
+        );
+        if self.known.contains(&kid) || self.told_this_boot.contains(&kid) {
+            return None;
+        }
+        if self.known.len() < MAX_KNOWN_KINDS {
+            self.known.insert(kid.clone());
+        }
+        self.told_this_boot.insert(kid.clone());
+        let at = entry.at / 1_000_000;
+        Some(Event {
+            id: short_hash(&format!("{LOG_NEW_ERROR} {} {kid}", self.boot)),
+            at,
+            data: json!({
+                "sender": entry.sender,
+                "importance": entry.priority,
+                "id": kid,
+                "found_at": utc(at),
+            }),
+            cursor: Some((entry.at + 1).to_string()),
         })
     }
 }
@@ -1251,6 +1581,8 @@ impl Services {
                 unit: unit.clone(),
                 result: value("Result"),
                 message: String::new(),
+                priority: 3,
+                sender: unit.clone(),
             };
             events.push(self.tell(unit, entry, from));
         }

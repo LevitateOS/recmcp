@@ -25,6 +25,8 @@ static SURFACE: Surface = Surface {
         #[cfg(feature = "system")]
         ops::system::PUT_RECIPE,
         #[cfg(feature = "system")]
+        ops::journal::OPS,
+        #[cfg(feature = "system")]
         ops::firewalld::OPS,
         #[cfg(feature = "system")]
         ops::kde::OPS,
@@ -105,6 +107,24 @@ enum Command {
     #[command(hide = true)]
     PutRecipe { name: String, text: String },
 
+    /// Manage journald retention, per-service rate limits or vacuum archived files. Root's helper runs it for `logs.change`.
+    #[cfg(feature = "system")]
+    #[command(hide = true)]
+    LogsChange {
+        #[arg(long)]
+        action: String,
+        #[arg(long)]
+        size: Option<String>,
+        #[arg(long)]
+        days: Option<u64>,
+        #[arg(long)]
+        service: Option<String>,
+        #[arg(long)]
+        lines: Option<u64>,
+        #[arg(long)]
+        why: String,
+    },
+
     /// Print the document of the pages, or what is wrong with their files.
     #[command(hide = true)]
     View,
@@ -141,6 +161,22 @@ fn main() -> anyhow::Result<()> {
         Some(Command::RootHelper { account }) => helper::main(account),
         #[cfg(feature = "system")]
         Some(Command::PutRecipe { name, text }) => helper::put_recipe(&name, &text),
+        #[cfg(feature = "system")]
+        Some(Command::LogsChange {
+            action,
+            size,
+            days,
+            service,
+            lines,
+            why,
+        }) => ops::journal::apply_change(
+            &action,
+            size.as_deref(),
+            days,
+            service.as_deref(),
+            lines,
+            &why,
+        ),
         Some(Command::View) => {
             let document = web::document(&SURFACE).map_err(anyhow::Error::msg)?;
             print!("{document}");

@@ -171,8 +171,8 @@ differs is in [docs/acornos.md](docs/acornos.md).
 
 | | Two roots | One root |
 | --- | --- | --- |
-| `sudo recmcp allow prepare` | reads what each root has of its own (`root_changes`) and fills the spare root: `prepare_root`, `recover` (finishes or undoes a system change that a power cut or a crash cut off), and `install`, `update` and `remove` with `for` `everyone`. Nothing there is active until the computer starts into it | there is no spare root, so this level is not given |
-| `sudo recmcp allow change` | also `start_root`, `undo_settings`, `service`, `firewall_change`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` | `install`, `update`, `remove`, `recover` and `prepare_root` with `what` `update` (`recupdate apply`), in the running system, and `service`, `firewall_change`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` |
+| `sudo recmcp allow prepare` | reads what each root has of its own (`root_changes`) and fills the spare root: `prepare_root`, `recover` (finishes or undoes a system change that a power cut or a crash cut off), `logs_change` (manages journald retention, per-service rate limits and archived file cleanup, asking nobody), and `install`, `update` and `remove` with `for` `everyone`. Nothing in the spare root is active until the computer starts into it | there is no spare root, so this level is not given |
+| `sudo recmcp allow change` | also `start_root`, `undo_settings`, `service`, `firewall_change`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` | `install`, `update`, `remove`, `recover`, `logs_change` (asks nobody) and `prepare_root` with `what` `update` (`recupdate apply`), in the running system, and `service`, `firewall_change`, `put_recipe`, `change_sources` with `for` `everyone` and `restart` |
 
 With two roots, the settings in `/etc` are saved before the first lasting change
 of services or the firewall (again after an hour without one, or a restart).
@@ -392,6 +392,8 @@ Only with the feature `system`, and only for 2026-07-28: the extension
 | `service_failed` | a service failed and is not started again; `service` names one |
 | `root_fell_back` | a root did not start well, and recab goes back to the other one |
 | `disk_nearly_full` | a disk of this computer passed 90% |
+| `log_flood` | systemd only: one verified sender wrote over 1,000 log lines in a minute, three minutes in a row |
+| `log_new_error` | systemd only: a message kind with importance 0 to 3 that was not in the log before appeared (once per start) |
 
 An event holds names, numbers and times, and never a text from the log: whoever
 wants the reason asks `logs`. What held already when the stream was opened is

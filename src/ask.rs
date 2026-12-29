@@ -39,7 +39,12 @@ const MOST_PASSES: usize = 64;
 /// make again, or fetch a source's list. Every other one is asked about, also
 /// one that nobody thought of here, and so is a cleanup of one program, and
 /// fetching the lists of the system's sources ([`unasked`]).
-const UNASKED: &[&str] = &["recipe.cleanup", "recipe.cleanup-logs", "recipe.refresh"];
+const UNASKED: &[&str] = &[
+    "recipe.cleanup",
+    "recipe.cleanup-logs",
+    "recipe.refresh",
+    "logs.change",
+];
 
 /// Whether a change goes on without a question. `recipe cleanup NAME` runs the
 /// recipe's own `cleanup` function, which may start programs and reach the
@@ -63,7 +68,7 @@ fn unasked(binding: &Binding) -> bool {
 pub fn may_need_yes(tool: &Tool) -> bool {
     tool.side == Side::Agent
         && !tool.read_only
-        && !matches!(tool.name, "stop_run" | "login_page_preview")
+        && !matches!(tool.name, "stop_run" | "login_page_preview" | "logs_change")
 }
 
 /// What a pass is good for: the agent's tool, and the operation behind it.
@@ -514,6 +519,25 @@ pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
             "reclogin-page remove --confirm --target {}",
             quoted(text("target"))
         ),
+        "logs.change" => {
+            let mut command = format!("recmcp logs-change --action={}", quoted(text("action")));
+            if !text("size").is_empty() {
+                command.push_str(&format!(" --size={}", quoted(text("size"))));
+            }
+            if let Some(d) = args.get("days").and_then(Value::as_u64) {
+                command.push_str(&format!(" --days={d}"));
+            }
+            if !text("service").is_empty() {
+                command.push_str(&format!(" --service={}", quoted(text("service"))));
+            }
+            if let Some(l) = args.get("lines").and_then(Value::as_u64) {
+                command.push_str(&format!(" --lines={l}"));
+            }
+            if !text("why").is_empty() {
+                command.push_str(&format!(" --why={}", quoted(text("why"))));
+            }
+            command
+        }
         other => format!("recab, for {other}"),
     };
     as_admin(&command)

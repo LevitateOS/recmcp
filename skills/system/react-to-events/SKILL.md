@@ -27,7 +27,7 @@ rules(what="add", name="nginx-down", event="service_failed", service="nginx", ag
 <!-- /rules -->
 ## Events in a running agent program
 
-This server pushes four events to a program that subscribes. Nothing subscribes by itself, and recmcp starts no agent: the person sets it up in their agent program. An event gives no rights. Without a grant the agent can only look.
+This server pushes six events to a program that subscribes (four on OpenRC, which has no verified journal). Nothing subscribes by itself, and recmcp starts no agent: the person sets it up in their agent program. An event gives no rights. Without a grant the agent can only look.
 
 ## The events
 
@@ -35,6 +35,8 @@ This server pushes four events to a program that subscribes. Nothing subscribes 
 - `root_fell_back`: a new root did not start well and recab went back to the other. Only with two roots. The payload has `root`, `back_to`, `how` and `found_at`. `system(part="roots")` says what runs now. It comes from a file of recab's, and with systemd also from the journal for an older recab. AcornOS keeps no list of its starts, so there it counts as news for a day, and a second restart on that day can tell it again.
 - `release_available`: the daily check found a newer release. The payload has `version`, `serial` and `installed_serial`. `system(part="release")` says what it brings.
 - `disk_nearly_full`: a file system passed 90% full. The payload has `mount`, `percent`, `size_bytes` and `free_bytes`. `system(part="disks")` lists them.
+- `log_flood`: systemd only. One verified sender wrote over 1,000 log lines in a minute, three minutes in a row. The payload has `sender`, `lines_per_minute` and `found_at`.
+- `log_new_error`: systemd only. A message kind with importance 0 to 3 that was not seen in the log before appeared (told once per start of the computer). The payload has `sender`, `importance`, `id` and `found_at`. Call `logs(view="lines", kind="ID")` to read it.
 
 The payload holds names, versions, times and numbers only, never text from a log. The agent that is woken gets the text with `logs`.
 
@@ -51,7 +53,7 @@ tools.automation.create({
 ```
 
 - `server` is the name this server has in OpenCode: `levitate` on LevitateOS, `ember` on EmberOS, `acorn` on AcornOS. `recmcp connect` sets it.
-- `event` is one of the four names above. `args` is only for `service_failed`.
+- `event` is one of the six names above (four on OpenRC). `args` is only for `service_failed`.
 - The prompt should hold enough to act on without this conversation: what happened, what to read first, and whether the agent may change anything. OpenCode asks the person to authorize the watch when it is created.
 - `/automation` also lists, pauses, resumes and deletes automations.
 

@@ -726,6 +726,14 @@ fn log_command(query: &LogQuery, until: Option<&str>) -> Vec<String> {
     match query.since.as_deref() {
         // This start-up: what the Logs page calls "This start-up".
         Some("boot") => arguments.push("--boot".to_string()),
+        Some("previous") => arguments.push("--boot=-1".to_string()),
+        Some(since) if since.starts_with("start:-") => {
+            if let Ok(n) = since["start:-".len()..].parse::<u32>() {
+                if (1..=1000).contains(&n) {
+                    arguments.push(format!("--boot=-{n}"));
+                }
+            }
+        }
         // One word, `--since=-1h`, so that a leading `-` is a value.
         Some(since) if !with_cursor => arguments.push(format!("--since={since}")),
         _ => {}
@@ -1709,6 +1717,13 @@ const AT_START_UP: &str = "What a service's start script printed while the compu
 
 /// [`logs`] where OpenRC runs the system.
 fn logs_on_openrc(read: &Ctx, query: &LogQuery) -> Result<Value, Failure> {
+    if matches!(query.since.as_deref(), Some("previous"))
+        || query.since.as_deref().is_some_and(|s| s.starts_with("start:-"))
+    {
+        return Err(bad_request(
+            "AcornOS keeps no list of earlier starts, so `previous` and `start:-N` are not supported here. Give a time such as `-1h`, `yesterday` or `2026-12-15 10:00`.",
+        ));
+    }
     match crate::syslog::read(read, query) {
         Ok(found) => {
             let mut note = UNVERIFIED.to_string();
@@ -1741,9 +1756,13 @@ fn logs(read: &Ctx, query: &LogQuery) -> Result<Value, Failure> {
     if host::init() == Init::Openrc {
         return logs_on_openrc(read, query);
     }
-    // Older lines under a time filter other than `boot` are read by time.
+    // Older lines under a time filter other than a boot selector are read by time.
     let moment = match (&query.before, query.since.as_deref()) {
-        (Some(cursor), Some(since)) if since != "boot" => Some(cursor_moment(read, cursor)?),
+        (Some(cursor), Some(since))
+            if since != "boot" && since != "previous" && !since.starts_with("start:-") =>
+        {
+            Some(cursor_moment(read, cursor)?)
+        }
         _ => None,
     };
     let until = moment.map(|micros| format!("@{}.{:06}", micros / 1_000_000, micros % 1_000_000));

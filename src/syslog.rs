@@ -588,6 +588,174 @@ pub(crate) fn started_at() -> Option<u64> {
         .ok()
 }
 
+/// Public wrapper for parsing a human or relative time string into Unix seconds.
+pub(crate) fn parse_moment(text: &str) -> Result<u64, Failure> {
+    moment(text)
+}
+
+/// Summary of a backwards scan over `/var/log/messages*`.
+pub(crate) struct ScanResult {
+    pub(crate) timed_out: bool,
+    pub(crate) only_since: Option<u64>,
+    pub(crate) oldest_at: Option<u64>,
+    pub(crate) newest_at: Option<u64>,
+}
+
+/// Stream lines backwards from `/var/log/messages*` for `summary`, `new`,
+/// `lines(kind=...)`, `around` and `kept` on AcornOS.
+/// Calls `on_line(at, priority, tag, text, cursor)` returning `false` to stop early.
+pub(crate) fn scan(
+    since: u64,
+    until: Option<u64>,
+    unit: Option<&str>,
+    priority: Option<u16>,
+    text: Option<&str>,
+    deadline: Instant,
+    mut on_line: impl FnMut(u64, u8, Option<&str>, &str, &str) -> bool,
+) -> Result<ScanResult, Failure> {
+    let mut log = match Backwards::open() {
+        Ok(log) => log,
+        Err(why) => return Err(failed(why)),
+    };
+    let sender = unit.map(Sender::of);
+    let wanted = text.map(|t| {
+        let small = t.chars().all(|c| !c.is_uppercase());
+        (t.to_string(), small)
+    });
+    let mut oldest_at = None;
+    let mut newest_at = None;
+    let mut only_since = None;
+    let mut timed_out = false;
+    let mut looked = 0u32;
+
+    while let Some(line) = log.next() {
+        looked += 1;
+        if looked.is_multiple_of(512) && Instant::now() >= deadline {
+            timed_out = true;
+            only_since = Some(line.at);
+            break;
+        }
+        oldest_at = Some(oldest_at.map_or(line.at, |o: u64| o.min(line.at)));
+        newest_at = Some(newest_at.map_or(line.at, |n: u64| n.max(line.at)));
+        if let Some(u) = until {
+            if line.at > u {
+                continue;
+            }
+        }
+        if since > 0 {
+            if line.at + TWICE < since {
+                break;
+            }
+            if line.at < since {
+                continue;
+            }
+        }
+        let said = Said::read(&line.bytes);
+        if priority.is_some_and(|most| u16::from(said.priority) > most)
+            || sender.as_ref().is_some_and(|s| !s.said(&said))
+        {
+            continue;
+        }
+        if let Some((needle, small)) = &wanted {
+            let holds = if *small {
+                said.text.to_lowercase().contains(needle.as_str())
+            } else {
+                said.text.contains(needle.as_str())
+            };
+            if !holds {
+                continue;
+            }
+        }
+        let cursor = format!("{:x}-{:x}-{:x}", line.inode, line.offset, line.at);
+        if !on_line(line.at, said.priority, said.tag.as_deref(), &said.text, &cursor) {
+            break;
+        }
+    }
+
+    Ok(ScanResult {
+        timed_out,
+        only_since,
+        oldest_at,
+        newest_at,
+    })
+}
+
+/// One syslog entry read by cursor.
+pub(crate) struct OneLine {
+    pub(crate) at: u64,
+    pub(crate) priority: u8,
+    pub(crate) tag: Option<String>,
+    pub(crate) text: String,
+}
+
+/// Read a single syslog entry at `cursor`.
+pub(crate) fn read_one(cursor: &str) -> Result<Option<OneLine>, Failure> {
+    let log = match Backwards::open() {
+        Ok(log) => log,
+        Err(why) => return Err(failed(why)),
+    };
+    let place = log.find(cursor)?;
+    let part = log
+        .parts
+        .iter()
+        .find(|p| p.inode == place.inode)
+        .ok_or_else(|| failed("The log has no line at that cursor any more."))?;
+    let mut buf = vec![0u8; 4096];
+    let n = part.file.read_at(&mut buf, place.offset).unwrap_or(0);
+    if n == 0 {
+        return Ok(None);
+    }
+    buf.truncate(n);
+    if let Some(nl) = buf.iter().position(|b| *b == b'\n') {
+        buf.truncate(nl);
+    }
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    let said = Said::read(&buf);
+    Ok(Some(OneLine {
+        at: place.at,
+        priority: said.priority,
+        tag: said.tag,
+        text: said.text,
+    }))
+}
+
+/// Total size and count of `/var/log/messages` and rotated files.
+pub(crate) fn file_sizes() -> (u64, usize) {
+    let mut total = 0u64;
+    let mut count = 0usize;
+    for number in 0..=OLDER {
+        let path = match number {
+            0 => LOG.to_string(),
+            _ => format!("{LOG}.{}", number - 1),
+        };
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                total = total.saturating_add(meta.len());
+                count += 1;
+            }
+            _ if number == 0 => continue,
+            _ => break,
+        }
+    }
+    (total, count)
+}
+
+/// Timestamp of the oldest readable line in `/var/log/messages*`.
+pub(crate) fn oldest_timestamp() -> Option<u64> {
+    let log = Backwards::open().ok()?;
+    let oldest_part = log.parts.back()?;
+    let mut buf = vec![0u8; 1024];
+    let n = oldest_part.file.read_at(&mut buf, 0).ok()?;
+    buf.truncate(n);
+    if let Some(nl) = buf.iter().position(|b| *b == b'\n') {
+        buf.truncate(nl);
+    }
+    let mut clock = Clock::before(oldest_part.written.min(unix_secs()));
+    stamp(&buf).and_then(|s| clock.of(&s))
+}
+
 /// What was asked for as the first moment, in the ways that journalctl reads
 /// one and people write one.
 fn moment(text: &str) -> Result<u64, Failure> {

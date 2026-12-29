@@ -48,6 +48,7 @@ pub(crate) fn check(op: &str, args: &Value, caller: u32) -> Result<(), Failure> 
     let text = |key: &str| args[key].as_str().unwrap_or_default();
     match op {
         "services.do" => service(text("action"), text("unit"), caller).map(|_| ()),
+        "logs.change" => ops::journal::check_change_limits(args),
         "recab.settings-reset" => {
             setting(text("path"))?;
             nobody_writes().map(|_| ())

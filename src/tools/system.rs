@@ -1553,21 +1553,761 @@ fn clock(seconds: u64) -> String {
 }
 
 pub(super) fn logs(arguments: &Value, caller: &Caller) -> Out {
-    let a = args(arguments, "logs", &["service", "time", "importance", "text"])?;
+    let a = args(
+        arguments,
+        "logs",
+        &[
+            "view",
+            "service",
+            "time",
+            "importance",
+            "text",
+            "kind",
+            "before",
+            "after",
+            "than",
+            "at",
+            "seconds",
+        ],
+    )?;
+    let has_filter = a.text("service")?.is_some()
+        || a.text("time")?.is_some()
+        || a.number("importance", 0, 7)?.is_some()
+        || a.text("text")?.is_some()
+        || a.text("before")?.is_some()
+        || a.text("after")?.is_some()
+        || a.text("kind")?.is_some();
+    let view = match a.text("view")? {
+        Some(v) => v,
+        None if a.text("than")?.is_some() => "new",
+        None if a.text("at")?.is_some() => "around",
+        None if has_filter => "lines",
+        None => "summary",
+    };
+    let service = a.text("service")?;
+    let time = a.text("time")?;
+    let importance = a.number("importance", 0, 7)?.map(|n| n as u16);
+    let search_text = a.text("text")?;
+    let kind = a.text("kind")?;
+    let before = a.text("before")?;
+    let after = a.text("after")?;
+    let than = a.text("than")?;
+    let at = a.text("at")?;
+    let seconds = a.number("seconds", 1, 600)?;
+
+    match view {
+        "summary" => {
+            if before.is_some() || after.is_some() || kind.is_some() || than.is_some() || at.is_some() || seconds.is_some() {
+                return Err(bad("`view` `summary` takes only `service`, `time`, `importance` and `text`."));
+            }
+            logs_summary(service, time, importance, search_text)
+        }
+        "new" => {
+            if before.is_some() || after.is_some() || kind.is_some() || time.is_some() || at.is_some() || seconds.is_some() {
+                return Err(bad("`view` `new` takes `than`, `service`, `importance` and `text`."));
+            }
+            logs_new(than, service, importance, search_text)
+        }
+        "lines" => {
+            if than.is_some() || seconds.is_some() {
+                return Err(bad("`view` `lines` does not take `than` or `seconds`."));
+            }
+            if let Some(mark) = at {
+                if service.is_some() || time.is_some() || importance.is_some() || search_text.is_some() || kind.is_some() || before.is_some() || after.is_some() {
+                    return Err(bad("Pass `at` alone with `view` `lines` to inspect one log line."));
+                }
+                return logs_line_detail(mark);
+            }
+            if let Some(k) = kind {
+                return logs_lines_kind(k, service, time, importance, search_text, before, after);
+            }
+            logs_lines_legacy(caller, service, time, importance, search_text, before, after)
+        }
+        "around" => {
+            let target = at.ok_or_else(|| bad("`view` `around` needs `at` (a line mark or a time)."))?;
+            if service.is_some() || time.is_some() || importance.is_some() || search_text.is_some() || kind.is_some() || before.is_some() || after.is_some() || than.is_some() {
+                return Err(bad("`view` `around` takes only `at` and `seconds`."));
+            }
+            logs_around(target, seconds)
+        }
+        "kept" => {
+            if has_filter || than.is_some() || at.is_some() || seconds.is_some() {
+                return Err(bad("`view` `kept` takes no other arguments."));
+            }
+            logs_kept()
+        }
+        _ => Err(bad("`view` is `summary`, `new`, `lines`, `around` or `kept`.")),
+    }
+}
+
+const LOG_ROOM: usize = 8_000;
+
+fn fmt_count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out.chars().rev().collect()
+}
+
+fn logs_summary(
+    service: Option<&str>,
+    time: Option<&str>,
+    importance: Option<u16>,
+    search_text: Option<&str>,
+) -> Out {
+    let res = ops::journal::summary(service, time, importance, search_text)?;
+    let mut doc = Doc::new();
+    if !res.verified {
+        doc.line("Sender names are unverified on this system (BusyBox syslogd).");
+    }
+    if res.incomplete {
+        let from = res
+            .counted_from
+            .map(clock)
+            .unwrap_or_else(|| "unknown".to_string());
+        doc.line(format!(
+            "Time limit reached (20s): counted newest lines back to {from} only."
+        ));
+    }
+    if res.partial {
+        doc.line("This account sees less than root sees: some lines may be missing.");
+    }
+    if res.kinds.is_empty() {
+        doc.line(format!(
+            "No log lines with importance {} or more urgent in {}. Widen `time` or raise `importance`.",
+            res.importance, res.span_label
+        ));
+        return reply(
+            doc,
+            json!({
+                "view": "summary",
+                "lines": 0,
+                "kinds": 0,
+                "partial": res.partial,
+                "incomplete": res.incomplete,
+            }),
+        );
+    }
+    let shown_cap = res.kinds.len().min(20);
+    doc.line(format!(
+        "In {}: {} lines (importance {} or more urgent), {} kind{}{}. Showing first {}:",
+        res.span_label,
+        fmt_count(res.total_lines),
+        res.importance,
+        fmt_count(res.kinds.len() as u64),
+        if res.kinds.len() == 1 { "" } else { "s" },
+        if res.other_kinds_overflow {
+            format!(" (+{} lines in other kinds above 2,000)", fmt_count(res.other_lines))
+        } else {
+            String::new()
+        },
+        shown_cap
+    ));
+    let mut block = String::new();
+    let mut shown = 0usize;
+    for k in res.kinds.iter().take(shown_cap) {
+        let status = if k.recent_count > 0 {
+            let per_min = (k.recent_count / 10).max(1);
+            format!("still going on, about {per_min} a minute")
+        } else {
+            "stopped by itself".to_string()
+        };
+        let entry = format!(
+            "p{}  {}x  {}  \"{}\"\n    first {}, last {}  {}  id {}\n",
+            k.priority,
+            fmt_count(k.count),
+            word(&k.sender, 48),
+            word(&k.sample, 240),
+            clock(k.first_at),
+            clock(k.last_at),
+            status,
+            k.id
+        );
+        if block.len() + entry.len() > LOG_ROOM {
+            break;
+        }
+        block.push_str(&entry);
+        shown += 1;
+    }
+    doc.quoted("the logs of this system", &block, LOG_ROOM);
+    if shown < res.kinds.len() {
+        doc.line(format!(
+            "{} more kind{} omitted. Narrow with `service`, `importance` or `text`, or inspect one with `logs(view=\"lines\", kind=\"ID\")`.",
+            res.kinds.len() - shown,
+            if res.kinds.len() - shown == 1 { "" } else { "s" }
+        ));
+    }
+    let mut footer = Vec::new();
+    if let (Some(used), Some(max)) = (res.usage_bytes, res.max_use_bytes) {
+        if max > 0 && used.saturating_mul(100) / max >= 95 {
+            footer.push(format!("Log: full at {}", bytes_words(max)));
+        } else {
+            footer.push(format!("Log: {} of {} used", bytes_words(used), bytes_words(max)));
+        }
+    } else if let Some(used) = res.usage_bytes {
+        footer.push(format!("Log: {}", bytes_words(used)));
+    }
+    if let Some(oldest) = res.oldest_kept {
+        footer.push(format!("oldest line {}", clock(oldest)));
+    }
+    if !footer.is_empty() {
+        doc.line(format!("{}.", footer.join("; ")));
+    }
+    let kinds_json: Vec<Value> = res
+        .kinds
+        .iter()
+        .take(shown)
+        .map(|k| {
+            json!({
+                "id": k.id,
+                "priority": k.priority,
+                "count": k.count,
+                "first_at": k.first_at,
+                "last_at": k.last_at,
+                "recent": k.recent_count > 0,
+            })
+        })
+        .collect();
+    reply(
+        doc,
+        json!({
+            "view": "summary",
+            "lines": res.total_lines,
+            "kinds": res.kinds.len(),
+            "shown": shown,
+            "partial": res.partial,
+            "incomplete": res.incomplete,
+            "other_lines": res.other_lines,
+            "entries": kinds_json,
+        }),
+    )
+}
+
+fn logs_new(
+    than: Option<&str>,
+    service: Option<&str>,
+    importance: Option<u16>,
+    search_text: Option<&str>,
+) -> Out {
+    let res = ops::journal::compare_new(than, service, importance, search_text)?;
+    let mut doc = Doc::new();
+    if !res.verified {
+        doc.line("Sender names are unverified on this system (BusyBox syslogd).");
+    }
+    if !res.comparable {
+        doc.line(res.reason.clone().unwrap_or_else(|| {
+            "The log does not go back far enough to compare.".to_string()
+        }));
+        return reply(
+            doc,
+            json!({
+                "view": "new",
+                "comparable": false,
+                "lines": 0,
+                "partial": res.partial,
+                "incomplete": res.incomplete,
+                "oldest_kept": res.oldest_kept,
+            }),
+        );
+    }
+    if res.incomplete {
+        doc.line("Time limit reached while scanning; comparison is incomplete.");
+    }
+    if res.partial {
+        doc.line("This account sees less than root sees: some lines may be missing.");
+    }
+    if res.new_kinds.is_empty() && res.spiked_kinds.is_empty() && res.stopped_serious.is_empty() {
+        doc.line(format!(
+            "Nothing new, no 10x spikes, and no stopped serious errors compared with {}.",
+            res.label
+        ));
+        return reply(
+            doc,
+            json!({
+                "view": "new",
+                "comparable": true,
+                "lines": 0,
+                "new_count": 0,
+                "spiked_count": 0,
+                "stopped_count": 0,
+                "partial": res.partial,
+                "incomplete": res.incomplete,
+            }),
+        );
+    }
+    let mut block = String::new();
+    let mut push = |line: String| -> bool {
+        if block.len() + line.len() > LOG_ROOM {
+            false
+        } else {
+            block.push_str(&line);
+            true
+        }
+    };
+    if !res.new_kinds.is_empty() {
+        push(format!("NEW ({}):\n", res.new_kinds.len()));
+        for k in &res.new_kinds {
+            if !push(format!(
+                "  p{}  {}x  {}  \"{}\"  id {}\n",
+                k.priority,
+                fmt_count(k.count),
+                word(&k.sender, 48),
+                word(&k.sample, 200),
+                k.id
+            )) {
+                break;
+            }
+        }
+    }
+    if !res.spiked_kinds.is_empty() {
+        push(format!("10x MORE FREQUENT ({}):\n", res.spiked_kinds.len()));
+        for item in &res.spiked_kinds {
+            if !push(format!(
+                "  p{}  {}x (was {}x, {:.0}x rate)  {}  \"{}\"  id {}\n",
+                item.stat.priority,
+                fmt_count(item.stat.count),
+                fmt_count(item.before_count),
+                item.rate_ratio,
+                word(&item.stat.sender, 48),
+                word(&item.stat.sample, 180),
+                item.stat.id
+            )) {
+                break;
+            }
+        }
+    }
+    if !res.stopped_serious.is_empty() {
+        push(format!("STOPPED SERIOUS (p0-p3, {}):\n", res.stopped_serious.len()));
+        for k in &res.stopped_serious {
+            if !push(format!(
+                "  p{}  was {}x  {}  \"{}\"  id {}\n",
+                k.priority,
+                fmt_count(k.count),
+                word(&k.sender, 48),
+                word(&k.sample, 200),
+                k.id
+            )) {
+                break;
+            }
+        }
+    }
+    doc.line(format!(
+        "Compared with {} (importance {} or more urgent): {} new, {} spiked (>=10x), {} stopped serious.",
+        res.label,
+        res.importance,
+        res.new_kinds.len(),
+        res.spiked_kinds.len(),
+        res.stopped_serious.len()
+    ));
+    doc.quoted("the logs of this system", &block, LOG_ROOM);
+    reply(
+        doc,
+        json!({
+            "view": "new",
+            "comparable": true,
+            "lines": res.new_kinds.len() + res.spiked_kinds.len() + res.stopped_serious.len(),
+            "new_count": res.new_kinds.len(),
+            "spiked_count": res.spiked_kinds.len(),
+            "stopped_count": res.stopped_serious.len(),
+            "partial": res.partial,
+            "incomplete": res.incomplete,
+        }),
+    )
+}
+
+fn format_dedup_lines(lines: &[ops::journal::MatchedLine], target_mark: Option<&str>) -> (String, usize) {
+    // Collapse consecutive identical (sender, priority, text) lines.
+    struct Group<'a> {
+        line: &'a ops::journal::MatchedLine,
+        count: usize,
+        is_target: bool,
+    }
+    let mut groups: Vec<Group<'_>> = Vec::new();
+    for l in lines {
+        let is_target = target_mark.is_some_and(|t| t == l.cursor);
+        if let Some(last) = groups.last_mut() {
+            if !is_target
+                && !last.is_target
+                && last.line.sender == l.sender
+                && last.line.priority == l.priority
+                && last.line.text == l.text
+            {
+                last.count += 1;
+                continue;
+            }
+        }
+        groups.push(Group {
+            line: l,
+            count: 1,
+            is_target,
+        });
+    }
+    let mut block = String::new();
+    let mut shown_lines = 0usize;
+    for g in groups.iter().rev() {
+        let marker = if g.is_target { "* " } else { "" };
+        let dup = if g.count > 1 {
+            format!(" ({}x)", g.count)
+        } else {
+            String::new()
+        };
+        let one = format!(
+            "{}{} {} p{} {} [{}]{}\n",
+            marker,
+            clock(g.line.at),
+            word(&g.line.sender, 48),
+            g.line.priority,
+            word(&g.line.text, 320),
+            word(&g.line.cursor, 64),
+            dup
+        );
+        if block.len() + one.len() > LOG_ROOM {
+            break;
+        }
+        block.insert_str(0, &one);
+        shown_lines += g.count;
+    }
+    (block, shown_lines)
+}
+
+fn logs_lines_kind(
+    kind: &str,
+    service: Option<&str>,
+    time: Option<&str>,
+    importance: Option<u16>,
+    search_text: Option<&str>,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> Out {
+    let res = ops::journal::lines_by_kind(kind, service, time, importance, search_text, before, after)?;
+    let mut doc = Doc::new();
+    if !res.verified {
+        doc.line("Sender names are unverified on this system (BusyBox syslogd).");
+    }
+    if res.incomplete {
+        doc.line("Time limit reached (20s): only part of the log was scanned.");
+    }
+    if res.partial {
+        doc.line("This account sees less than root sees: some lines may be missing.");
+    }
+    if res.lines.is_empty() {
+        doc.line(format!("No log line matches kind `{}`.", word(kind, 16)));
+        return reply(
+            doc,
+            json!({
+                "view": "lines",
+                "lines": 0,
+                "shown": 0,
+                "partial": res.partial,
+                "incomplete": res.incomplete,
+            }),
+        );
+    }
+    let (block, shown) = format_dedup_lines(&res.lines, None);
+    let oldest_mark = res.lines.first().map(|l| l.cursor.as_str());
+    let newest_mark = res.lines.last().map(|l| l.cursor.as_str());
+    doc.line(format!(
+        "{} line{} of kind `{}` (oldest first{}; marks in brackets for `before`/`after`/`at`).",
+        res.lines.len(),
+        if res.lines.len() == 1 { "" } else { "s" },
+        word(kind, 16),
+        if shown < res.lines.len() { format!("; newest {shown} shown") } else { String::new() }
+    ));
+    doc.quoted("the logs of this system", &block, LOG_ROOM);
+    reply(
+        doc,
+        json!({
+            "view": "lines",
+            "lines": res.lines.len(),
+            "shown": shown,
+            "partial": res.partial,
+            "incomplete": res.incomplete,
+            "before": oldest_mark,
+            "after": newest_mark,
+        }),
+    )
+}
+
+fn logs_line_detail(mark: &str) -> Out {
+    let d = ops::journal::line_detail(mark)?;
+    let mut doc = Doc::new();
+    doc.line(format!(
+        "Log line at {} (p{}, kind `{}`).",
+        clock(d.at),
+        d.priority,
+        d.kind_id
+    ));
+    if host::init() != host::Init::Openrc {
+        doc.line("Verified by journald:");
+        doc.line(format!(
+            "- Sender: {}{}",
+            word(&d.sender, 120),
+            if d.verified { "" } else { " (from SYSLOG_IDENTIFIER, unverified)" }
+        ));
+        if let Some(u) = &d.unit {
+            doc.line(format!("- Unit: {}", word(u, 120)));
+        }
+        if let Some(u) = &d.user_unit {
+            doc.line(format!("- User unit: {}", word(u, 120)));
+        }
+        if let Some(c) = &d.comm {
+            doc.line(format!("- Program: {}", word(c, 80)));
+        }
+        if let Some(e) = &d.exe {
+            doc.line(format!("- Executable: {}", word(e, 200)));
+        }
+        if let Some(p) = &d.pid {
+            doc.line(format!("- PID: {}", word(p, 20)));
+        }
+        if let Some(u) = &d.uid {
+            let name = d.user.as_deref().map(|n| format!(" ({})", word(n, 64))).unwrap_or_default();
+            doc.line(format!("- Account: uid {}{name}", word(u, 20)));
+        }
+        if let Some(g) = &d.gid {
+            doc.line(format!("- Group: gid {}", word(g, 20)));
+        }
+        if let Some(m) = &d.message_id {
+            doc.line(format!("- MESSAGE_ID: {}", word(m, 64)));
+        }
+        if let Some(b) = &d.boot_id {
+            doc.line(format!("- Boot: {}", word(b, 64)));
+        }
+        doc.line(format!("- Mark: {}", word(&d.cursor, 128)));
+    } else {
+        doc.line("Sender is unverified on this system (BusyBox syslogd).");
+    }
+    if d.partial {
+        doc.line("This account sees less than root sees: some lines may be missing.");
+    }
+    let mut quoted_body = format!("message: {}\n", word(&d.message, 4000));
+    if let Some(cmd) = &d.cmdline {
+        quoted_body.push_str(&format!("cmdline: {}\n", word(cmd, 2000)));
+    }
+    doc.quoted("one log line and its command line", &quoted_body, LOG_ROOM);
+    reply(
+        doc,
+        json!({
+            "view": "lines",
+            "lines": 1,
+            "shown": 1,
+            "partial": d.partial,
+            "at": d.at,
+            "priority": d.priority,
+            "kind_id": d.kind_id,
+            "cursor": d.cursor,
+        }),
+    )
+}
+
+fn logs_around(target: &str, seconds: Option<u64>) -> Out {
+    let res = ops::journal::around(target, seconds)?;
+    let mut doc = Doc::new();
+    if !res.verified {
+        doc.line("Sender names are unverified on this system (BusyBox syslogd).");
+    }
+    if res.incomplete {
+        doc.line("Time limit reached (20s): only part of the window was scanned.");
+    }
+    if res.partial {
+        doc.line("This account sees less than root sees: some lines may be missing.");
+    }
+    if res.lines.is_empty() {
+        doc.line(format!(
+            "No log lines (importance 6 or more urgent) within {} seconds of {}.",
+            res.seconds,
+            clock(res.center_at)
+        ));
+        return reply(
+            doc,
+            json!({
+                "view": "around",
+                "lines": 0,
+                "shown": 0,
+                "partial": res.partial,
+                "incomplete": res.incomplete,
+            }),
+        );
+    }
+    let (block, shown) = format_dedup_lines(&res.lines, res.target_mark.as_deref());
+    doc.line(format!(
+        "{} line{} within {}s before and after {} (all senders, importance 6 or more urgent{}).",
+        res.lines.len(),
+        if res.lines.len() == 1 { "" } else { "s" },
+        res.seconds,
+        clock(res.center_at),
+        if shown < res.lines.len() { format!("; {shown} shown") } else { String::new() }
+    ));
+    doc.quoted("the logs of this system", &block, LOG_ROOM);
+    reply(
+        doc,
+        json!({
+            "view": "around",
+            "lines": res.lines.len(),
+            "shown": shown,
+            "partial": res.partial,
+            "incomplete": res.incomplete,
+        }),
+    )
+}
+
+fn logs_kept() -> Out {
+    let res = ops::journal::kept()?;
+    let mut doc = Doc::new();
+    if res.incomplete {
+        let from = res
+            .counted_from
+            .map(clock)
+            .unwrap_or_else(|| "unknown".to_string());
+        doc.line(format!(
+            "Time limit reached (20s): per-day and sender counts cover lines back to {from} only."
+        ));
+    }
+    if res.partial {
+        doc.line("This account sees less than root sees: some lines may be missing.");
+    }
+    let oldest = res
+        .oldest_kept
+        .map(clock)
+        .unwrap_or_else(|| "unknown".to_string());
+    let newest = res
+        .newest_kept
+        .map(clock)
+        .unwrap_or_else(|| "unknown".to_string());
+    doc.line(format!("Oldest line: {oldest}. Newest line: {newest}."));
+    match (res.usage_bytes, res.max_use_bytes) {
+        (Some(used), Some(max)) => {
+            doc.line(format!(
+                "Size: {} of {} limit ({} start-up{} kept).",
+                bytes_words(used),
+                bytes_words(max),
+                res.boots_kept,
+                if res.boots_kept == 1 { "" } else { "s" }
+            ));
+        }
+        (Some(used), None) => {
+            doc.line(format!("Size: {}.", bytes_words(used)));
+        }
+        _ => {}
+    }
+    let cfg = &res.settings;
+    if res.verified {
+        let mut settings_parts = Vec::new();
+        if let Some(v) = &cfg.system_max_use {
+            settings_parts.push(format!("SystemMaxUse={v}"));
+        }
+        if let Some(v) = &cfg.system_keep_free {
+            settings_parts.push(format!("SystemKeepFree={v}"));
+        }
+        if let Some(v) = &cfg.max_retention_sec {
+            settings_parts.push(format!("MaxRetentionSec={v}"));
+        }
+        if let Some(v) = &cfg.rate_limit_interval_sec {
+            settings_parts.push(format!("RateLimitIntervalSec={v}"));
+        }
+        if let Some(v) = &cfg.rate_limit_burst {
+            settings_parts.push(format!("RateLimitBurst={v}"));
+        }
+        if !settings_parts.is_empty() {
+            doc.line(format!("Settings: {}.", settings_parts.join(", ")));
+        }
+        if let (Some(burst_str), Some((avail, mult))) = (&cfg.rate_limit_burst, res.multiplier_info) {
+            if let Ok(base) = burst_str.parse::<u64>() {
+                doc.line(format!(
+                    "With {} free disk space, journald multiplies RateLimitBurst by {mult} (effective limit: ~{} lines per interval).",
+                    bytes_words(avail),
+                    base.saturating_mul(mult)
+                ));
+            }
+        }
+        if let Some(file) = &cfg.recmcp_override {
+            doc.line(format!("Override file: {file}."));
+        }
+        if !res.unit_limits.is_empty() {
+            let list: Vec<String> = res
+                .unit_limits
+                .iter()
+                .map(|(u, b)| format!("{u} ({b}/30s)"))
+                .collect();
+            doc.line(format!("Per-service limits: {}.", list.join(", ")));
+        }
+    } else {
+        doc.line("Sender names are unverified on this system (BusyBox syslogd).");
+    }
+    if !res.days.is_empty() {
+        doc.line("Lines by day:");
+        for (day, count) in res.days.iter().take(14) {
+            doc.line(format!("- {day}: {}", fmt_count(*count)));
+        }
+    }
+    if !res.top_senders.is_empty() {
+        if res.verified {
+            doc.line("Top senders:");
+            for (s, count) in &res.top_senders {
+                doc.line(format!("- {}: {}", word(s, 64), fmt_count(*count)));
+            }
+            if res.other_senders_lines > 0 {
+                doc.line(format!("- other senders: {}", fmt_count(res.other_senders_lines)));
+            }
+        } else {
+            let mut body = String::new();
+            for (s, count) in &res.top_senders {
+                body.push_str(&format!("{}: {}\n", word(s, 64), fmt_count(*count)));
+            }
+            if res.other_senders_lines > 0 {
+                body.push_str(&format!("other senders: {}\n", fmt_count(res.other_senders_lines)));
+            }
+            doc.quoted("unverified top senders from syslog", &body, 2000);
+        }
+    }
+    reply(
+        doc,
+        json!({
+            "view": "kept",
+            "oldest_kept": res.oldest_kept,
+            "newest_kept": res.newest_kept,
+            "usage_bytes": res.usage_bytes,
+            "max_use_bytes": res.max_use_bytes,
+            "boots_kept": res.boots_kept,
+            "partial": res.partial,
+            "incomplete": res.incomplete,
+        }),
+    )
+}
+
+fn logs_lines_legacy(
+    caller: &Caller,
+    service: Option<&str>,
+    time: Option<&str>,
+    importance: Option<u16>,
+    search_text: Option<&str>,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> Out {
     let mut asked = Map::new();
-    for (key, name) in [("unit", "service"), ("since", "time"), ("text", "text")] {
-        if let Some(value) = a.text(name)? {
+    for (key, val) in [
+        ("unit", service),
+        ("since", time),
+        ("text", search_text),
+        ("before", before),
+        ("after", after),
+    ] {
+        if let Some(value) = val {
             asked.insert(key.to_string(), json!(value));
         }
     }
-    if let Some(importance) = a.number("importance", 0, 7)? {
+    if let Some(importance) = importance {
         asked.insert("priority".to_string(), json!(importance));
     }
     let answer = read(caller, "logs.read", Value::Object(asked))?;
     let mut doc = Doc::new();
     if answer["available"].as_bool() == Some(false) {
         doc.line(format!("The logs could not be read: {}", super::sentence(&text_of(&answer, "why"), 300)));
-        return reply(doc, json!({"lines": 0, "partial": false}));
+        return reply(doc, json!({"view": "lines", "lines": 0, "partial": false}));
     }
     let lines = answer["lines"].as_array().cloned().unwrap_or_default();
     let partial = answer["partial"].as_bool() == Some(true);
@@ -1578,26 +2318,21 @@ pub(super) fn logs(arguments: &Value, caller: &Caller) -> Out {
     }
     if lines.is_empty() {
         doc.line("No log line matches. Widen `time`, lower `importance` or leave `service` or `text` out.");
-        return reply(doc, json!({"lines": 0, "partial": partial}));
+        return reply(doc, json!({"view": "lines", "lines": 0, "partial": partial}));
     }
-    // The newest that fit; the lines are strangers' text.
-    const ROOM: usize = 8_000;
-    let mut block = String::new();
-    let mut shown = 0;
-    for line in lines.iter().rev() {
-        let one = format!(
-            "{} {} p{} {}\n",
-            clock(line["at"].as_u64().unwrap_or(0)),
-            word(line["unit"].as_str().unwrap_or("-"), 60),
-            line["priority"].as_u64().unwrap_or(6),
-            word(text(line, "text"), 400)
-        );
-        if block.len() + one.len() > ROOM {
-            break;
-        }
-        block.insert_str(0, &one);
-        shown += 1;
-    }
+    let matched: Vec<ops::journal::MatchedLine> = lines
+        .iter()
+        .map(|l| ops::journal::MatchedLine {
+            cursor: ops::journal::short_mark(l["cursor"].as_str().unwrap_or("")),
+            at: l["at"].as_u64().unwrap_or(0),
+            priority: l["priority"].as_u64().unwrap_or(6) as u8,
+            sender: l["unit"].as_str().unwrap_or("-").to_string(),
+            text: text(l, "text").to_string(),
+        })
+        .collect();
+    let (block, shown) = format_dedup_lines(&matched, None);
+    let oldest_mark = matched.first().map(|l| l.cursor.as_str());
+    let newest_mark = matched.last().map(|l| l.cursor.as_str());
     doc.line(format!(
         "{} log line{}, oldest first{}.{}",
         lines.len(),
@@ -1606,9 +2341,75 @@ pub(super) fn logs(arguments: &Value, caller: &Caller) -> Out {
         // With a note, `partial` is not about this account: the note says what.
         if partial && note.is_none() { " This account sees less than root sees: some lines may be missing." } else { "" }
     ));
-    doc.quoted("the logs of this system", &block, ROOM);
+    doc.quoted("the logs of this system", &block, LOG_ROOM);
     if shown < lines.len() || lines.len() >= 200 {
-        doc.line("There may be older ones. `service`, `importance` or `text` make fewer lines match, so older ones fit.");
+        doc.line("There may be older ones. Use `before`/`after` with a mark in brackets, or narrow with `service`, `importance` or `text`.");
     }
-    reply(doc, json!({"lines": lines.len(), "shown": shown, "partial": partial}))
+    reply(
+        doc,
+        json!({
+            "view": "lines",
+            "lines": lines.len(),
+            "shown": shown,
+            "partial": partial,
+            "before": oldest_mark,
+            "after": newest_mark,
+        }),
+    )
+}
+
+// ---------------------------------------------------------------- logs_change
+
+pub(super) fn logs_change(arguments: &Value, caller: &Caller) -> Out {
+    let a = args(
+        arguments,
+        "logs_change",
+        &["action", "size", "days", "service", "lines", "why", "preview"],
+    )?;
+    let preview = a.flag("preview")?;
+    let mut change = Map::new();
+    for key in ["action", "size", "service", "why"] {
+        if let Some(v) = arguments.get(key).filter(|v| !v.is_null()) {
+            change.insert(key.to_string(), v.clone());
+        }
+    }
+    for key in ["days", "lines"] {
+        if let Some(v) = arguments.get(key).filter(|v| !v.is_null()) {
+            change.insert(key.to_string(), v.clone());
+        }
+    }
+    let change_val = Value::Object(change);
+    let would = read(caller, "logs.preview", change_val.clone())?;
+    if preview {
+        let mut doc = Doc::new();
+        doc.line(word(would["message"].as_str().unwrap_or_default(), 1000));
+        if let Some(content) = would["content"].as_str() {
+            doc.line(format!("File: {}", word(would["file"].as_str().unwrap_or(""), 200)));
+            doc.quoted("planned drop-in file", content, 2000);
+        }
+        return reply(doc, would);
+    }
+    let op = op_named(caller, "logs.change")?;
+    let checked = ops::check(op, &change_val, caller.side.by())?;
+    helper::may(op, &checked.args())?;
+    // Never asks the person (design section 10, decision 1).
+    let plan = Plan {
+        op,
+        args: checked.args(),
+        question: None,
+        approvals: Vec::new(),
+        programs: Vec::new(),
+        nothing: None,
+        left_out: Vec::new(),
+    };
+    let done = go(caller, "logs_change", &plan, None)?;
+    let answer = done.answer.ok_or_else(|| {
+        super::failed("The change began a run instead of answering. This is a fault in this program.")
+    })?;
+    let mut doc = Doc::new();
+    doc.line(word(answer["message"].as_str().unwrap_or("Done."), 1000));
+    doc.line(super::confirmed_words(done.confirmed));
+    let mut out = answer;
+    out["confirmed_by"] = json!(super::confirmed_name(done.confirmed));
+    reply(doc, out)
 }

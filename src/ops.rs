@@ -44,6 +44,8 @@ pub mod recipe;
 #[cfg(feature = "system")]
 pub mod firewalld;
 #[cfg(feature = "system")]
+pub mod journal;
+#[cfg(feature = "system")]
 pub mod kde;
 #[cfg(feature = "system")]
 pub mod login_page;
