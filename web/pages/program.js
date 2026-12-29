@@ -25,6 +25,7 @@ import {
   refusalText,
   removalWords,
   removeCommand,
+  PART_OF_SYSTEM,
   systemOnly,
   titleOf,
 } from "../kit/words.js";
@@ -563,7 +564,7 @@ export const page = {
       }
       const installSteps = addsWords();
       const installSentence = `${installSteps ? `Adds ${installSteps}.` : "Puts its files in place."}${(recipe.about && recipe.about.after_install === "restart") ? " The computer must be restarted afterwards." : (recipe.about && recipe.about.after_install === "log-in-again") ? " You must log in again afterwards." : ""}`;
-      const removable = held.length && !held[0].item.base && (held[0].place === "me" || !neededBy().length);
+      const removable = held.length && !held[0].item.base && !held[0].item.part_of_system && (held[0].place === "me" || !neededBy().length);
       rows.push(stepRow("Install",
         `${installSentence}${held.length ? ` Holds ${bytes(held[0].item.size_bytes || 0)} on disk.` : ""}${note("install")}`,
         [button("Install", { onPress: () => runStep(stepPlace, "install") }),
@@ -653,7 +654,7 @@ export const page = {
       }
 
       for (const each of held) {
-        if (each.item.base) continue;
+        if (each.item.base || each.item.part_of_system) continue;
         const blockers = each.place === "me" ? [] : neededBy();
         if (blockers.length) continue;
         const where = places.where(each.place);
@@ -729,7 +730,7 @@ export const page = {
         el("span", { class: "tile big", "aria-hidden": "true" }, name.slice(0, 1).toLowerCase()),
         el("div", { style: "flex:1 1 360px" },
           el("h1", {}, name),
-          el("p", {}, "Its recipe is gone: no recipe for it is in the collection or in the sources any more. This page says what its receipt says."),
+          el("p", {}, `${held[0].item.part_of_system ? PART_OF_SYSTEM : "Its recipe is gone: no recipe for it is in the collection or in the sources any more."} This page says what its receipt says.`),
           el("p", { class: "dim" }, held.length ? `Version ${held[0].item.version}` : ""))));
       if (!places.onePlace) root.append(whereItIs());
 
@@ -749,10 +750,10 @@ export const page = {
 
       const actions = el("div", { class: "row" });
       for (const each of held) {
-        if (each.item.base) continue;
+        if (each.item.base || each.item.part_of_system) continue;
         actions.append(button("Remove…", { onPress: () => askRemove(each.place, each.item.version) }));
       }
-      root.append(panel("Remove", {}, el("p", { class: "dim" }, "The program is removed; its recipe is not needed for that."), actions));
+      if (!held[0].item.part_of_system) root.append(panel("Remove", {}, el("p", { class: "dim" }, "The program is removed; its recipe is not needed for that."), actions));
       return root;
     };
 

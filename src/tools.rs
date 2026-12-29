@@ -4190,6 +4190,10 @@ fn installed(arguments: &Value, caller: &Caller) -> Out {
         let name = text_of(package, "name");
         let mut item = json!({"name": name, "version": text_of(package, "version")});
         block.push_str(&format!("{} {}", word(&name, 80), word(&text_of(package, "version"), 40)));
+        if package["part_of_system"].as_bool() == Some(true) {
+            item["part_of_system"] = json!(true);
+            block.push_str(" - part of the system, not removed");
+        }
         if let Some(to) = package["update"]["to"].as_str().or_else(|| newer.get(&name).map(String::as_str)) {
             item["update"] = json!({"to": to});
             block.push_str(&format!(" - update to {}", word(to, 40)));

@@ -300,7 +300,15 @@ pub(super) fn remove_everyone(caller: &Caller, names: Vec<String>, keep: bool) -
     }
     let plain = names[0].rsplit(':').next().unwrap_or(&names[0]).to_string();
     let installed = read(caller, "recipe.installed", json!({"place": "everyone"}))?;
-    if !super::programs_in(&installed, super::Root::Changed)?.iter().any(|package| text_of(package, "name") == plain) {
+    let programs = super::programs_in(&installed, super::Root::Changed)?;
+    let found = programs.iter().find(|package| text_of(package, "name") == plain);
+    if found.is_some_and(|package| package["part_of_system"].as_bool() == Some(true)) {
+        return Err(refused(format!(
+            "`{}` is part of this system and is not removed; an update replaces it. Nothing was changed.",
+            word(&plain, 80)
+        )));
+    }
+    if found.is_none() {
         return Err(refused(format!(
             "`{}` is not installed for everyone{}, so there is nothing to remove. `installed` with `for` `everyone` lists what is.",
             word(&plain, 80),

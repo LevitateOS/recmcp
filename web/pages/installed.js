@@ -23,6 +23,7 @@ import {
   refusalText,
   removalWords,
   removeCommand,
+  PART_OF_SYSTEM,
   titleOf,
   updateAsksMore,
 } from "../kit/words.js";
@@ -404,9 +405,12 @@ export const page = {
           if (item.base) {
             about = places.baseAbout;
           } else {
-            about = recipe ? `${cut(recipe.description || "", 300)}` : "Its recipe is gone: no recipe for it is in the collection or the sources any more.";
+            about = recipe ? `${cut(recipe.description || "", 300)}` : item.part_of_system
+                ? ""
+                : "Its recipe is gone: no recipe for it is in the collection or the sources any more.";
             // A description has no full stop of its own.
             if (about && !/[.!?…]$/.test(about)) about += ".";
+            if (item.part_of_system) about = `${about} ${PART_OF_SYSTEM}`.trim();
             if (places.onePlace) about += "";
             else if (place === "me") about += " It is in your own store: only you have it.";
             else about += places.about(place);
@@ -427,7 +431,7 @@ export const page = {
           if (item.base) {
             actionsRow.append(button("Check for updates", { main: true, onPress: () => go(places.basePage) }));
           }
-          if (!item.base && !blocked.length) {
+          if (!item.base && !item.part_of_system && !blocked.length) {
             actionsRow.append(button(says.hostAsks ? "Remove" : "Remove…", {
               onPress: async () => {
                 if (says.hostAsks) {

@@ -182,6 +182,9 @@ const RESERVED = new Set(["system-effects", "effects", "previous-kernel"]);
 // Recipe's own packages: never a program in a list or in a plan.
 export const isInternal = (name) => RESERVED.has(String(name || ""));
 
+// What is said of one of the system's own programs (`part_of_system`): updated like any other, never removed.
+export const PART_OF_SYSTEM = "It is part of this system: an update replaces it, and it is not removed.";
+
 export const refusalText = (error) =>
   String((error && error.text) || (error && error.message) || error || "").trim().replace(/^Error:\s*/, "");
 
