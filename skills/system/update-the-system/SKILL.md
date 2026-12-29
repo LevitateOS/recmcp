@@ -9,10 +9,26 @@ A release replaces the whole system, not one program. It goes into the spare roo
 
 ## Steps
 
-1. `system(part="release")` says which release runs and whether a newer one is ready.
+1. `system(part="release")` says which release runs, whether this computer is whole, and what is known of the update channel.
 2. `prepare_root(what="update")` installs the newest release into the spare root. It needs the level `prepare`. It returns a run: follow it with `run_status(run="...", wait_secs=30)` until it ends.
 3. Start into it, with the level `change`: `start_root(what="next")`, then `restart()`. The person is asked both times.
 4. After the start, read `system()`. When nothing needs attention, the new root becomes the default by itself once startup finished well. `recab health` from a shell reports how startup ended.
+
+## What `system` says of a release
+
+Say it to the person as it stands. Only "Up to date" means up to date: a refused channel, one not reached and one not looked at are not "nothing newer".
+
+- An update is being installed: start no second one and change no system software.
+- An update did not finish, or the release is partly installed: `prepare_root(what="update")` finishes it. In a terminal: `sudo recupdate apply` with one root, `sudo recab update` with two.
+- A restart is due: tell the person; do not restart by yourself.
+
+## Updates of the system's programs
+
+These are not a release. They are Recipe's:
+
+1. `change_sources(action="refresh", name="system")` looks for newer versions (`sudo recipe refresh system`). The person is asked.
+2. `installed(for="everyone")` says which programs have an update (`recipe --system updates`).
+3. `update(names=["NAME"], for="everyone")` installs one (`sudo recipe --system update NAME`).
 
 ## With one root
 

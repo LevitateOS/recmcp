@@ -180,7 +180,7 @@ pub(crate) fn list(context: &Context) -> Value {
     let mut events = vec![json!({
         "name": RELEASE,
         "title": "A newer release is known",
-        "description": "The daily check of this computer found a release newer than the installed one. `system` with `part` `release` says what it brings; with a grant, `prepare_root` with `what` `update` installs it into the spare root.",
+        "description": "The daily check of this computer found a release newer than the installed one. `system` with `part` `release` says what it brings, and whether an update is unfinished or a restart is due; with a grant, `prepare_root` with `what` `update` installs it into the spare root.",
         "delivery": ["push"],
         "inputSchema": nothing,
         "payloadSchema": payload(json!({
@@ -2269,7 +2269,7 @@ impl Source for Openrc {
 
 // ----------------------------------------------------------------- the release
 
-/// What the daily check of `recupdate` writes, watched by the kernel.
+/// What `recupdate` writes, watched by the kernel.
 struct Releases {
     context: Context,
     folder: PathBuf,
@@ -2344,7 +2344,7 @@ impl Source for Releases {
         watch_folder(&self.watch, &self.folder);
         let (serial, data) = self
             .known()
-            .map_err(|_| "What the daily check wrote could not be read.".to_string())?;
+            .map_err(|_| "recupdate could not say how updates stand.".to_string())?;
         let Some(data) = data.filter(|_| serial > self.serial) else {
             return Ok(Vec::new());
         };
@@ -2359,7 +2359,7 @@ impl Source for Releases {
     fn holding(&mut self) -> Result<Vec<Event>, String> {
         let (serial, data) = self
             .known()
-            .map_err(|_| "What the daily check wrote could not be read.".to_string())?;
+            .map_err(|_| "recupdate could not say how updates stand.".to_string())?;
         Ok(data
             .into_iter()
             .map(|data| {

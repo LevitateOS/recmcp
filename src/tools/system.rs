@@ -18,6 +18,7 @@ use crate::grant::{self, Level, Roots, Standing};
 use crate::helper;
 use crate::host;
 use crate::ops::{self, Op};
+use crate::release::{Channel, Computer};
 use crate::run::unix_secs;
 use crate::wire::FailureKind;
 use serde_json::{json, Map, Value};
@@ -530,13 +531,20 @@ fn release_question(caller: &Caller, args: &Value) -> String {
             "The release this system has, {}, is installed again.\n",
             installed.map(|each| word(&text_of(each, "version"), 40)).filter(|each| !each.is_empty()).unwrap_or_else(|| "whichever it is".to_string())
         )),
+        (false, _) if known.as_ref().is_some_and(|known| Computer::of(&known["check"]).cut_off()) => text.push_str(&format!(
+            "The update to release {} stopped part of the way; it is finished.\n",
+            known.as_ref().map(|known| word(&text_of(&known["check"]["interrupted"], "version"), 40)).unwrap_or_default()
+        )),
         (false, Some(available)) => text.push_str(&format!(
-            "The newest release the daily check found: {} (serial {}){}.\n",
+            "The newest release found: {} (serial {}){}.\n",
             word(&text_of(available, "version"), 40),
             available["serial"].as_u64().unwrap_or(0),
             if text_of(available, "date").is_empty() { String::new() } else { format!(", of {}", word(&text_of(available, "date"), 20)) }
         )),
-        (false, None) => text.push_str("The daily check knows of no newer release, or has not run. recupdate asks the update channel itself, and refuses when there is nothing newer.\n"),
+        (false, None) => text.push_str(&match known.as_ref().map(|known| &known["check"]) {
+            Some(check) => format!("{} recupdate asks the update channel itself, and refuses when there is nothing newer.\n", crate::release::channel_for_agent(check)),
+            None => "Whether a newer release exists is not known. recupdate asks the update channel itself.\n".to_string(),
+        }),
     }
     text.push_str("All the system's software moves to that release, in the running system. This computer has one root, so there is no other one to go back to.\nThe release's kernel becomes the default boot entry. It takes effect at the next start, which `restart` does after the person says yes.\n");
     text.push_str(&format!("Command: {command}"));
@@ -1163,17 +1171,18 @@ pub(crate) fn rfc3339(text: &str) -> Option<u64> {
     u64::try_from(seconds - offset).ok()
 }
 
-/// The release the daily check found, out of what `release.known` says, when it
-/// is newer than the installed one, or is that one and only partly installed.
+/// The release there is to install, out of what `release.known` says: a newer
+/// one, or the installed one while it is only partly installed.
 pub(crate) fn newer_release(known: &Value) -> Option<&Value> {
-    let available = &known["check"]["available"];
-    let installed = known["installed"]["serial"].as_u64().unwrap_or(0);
-    let old = installed > 0 && available["serial"].as_u64().unwrap_or(0) <= installed && texts_of(available, "unfinished").is_empty();
-    (available.is_object() && !old).then_some(available)
+    let check = &known["check"];
+    crate::release::newer(check).or_else(|| {
+        (Computer::of(check) == Computer::PartlyInstalled && check["available"].is_object())
+            .then_some(&check["available"])
+    })
 }
 
 fn release_part(caller: &Caller, full: bool, waiting: Option<u64>, attention: &mut Vec<String>) -> Found {
-    // What the system already knows: nothing here asks the network.
+    // What recupdate knows without the network: nothing here asks it.
     let known = read(caller, "release.known", json!({})).map_err(why)?;
     let installed = &known["installed"];
     let os = word(text(installed, "os"), 60);
@@ -1184,28 +1193,30 @@ fn release_part(caller: &Caller, full: bool, waiting: Option<u64>, attention: &m
     } else {
         format!("Installed: {os} {version}{}.", if text(installed, "date").is_empty() { String::new() } else { format!(", of {}", word(text(installed, "date"), 20)) })
     });
-    let Some(check) = known["check"].as_object() else {
-        lines.push("No daily check has written an answer yet, so it is not known whether a newer release exists. The person can ask the update channel now: `recupdate check`.".to_string());
-        return Ok(lines);
-    };
-    let check = Value::Object(check.clone());
-    let age = match check["checked_at"].as_str().and_then(rfc3339) {
-        Some(at) if at <= unix_secs() => format!("{} ago", elapsed(unix_secs() - at)),
-        _ => format!("at {}", word(text(&check, "checked_at"), 40)),
-    };
-    if let Some(available) = newer_release(&known) {
-        let unfinished = texts_of(available, "unfinished");
+    let check = &known["check"];
+    let one_root = grant::roots() == Ok(Roots::One);
+    // This computer first: "up to date" needs both.
+    let computer = Computer::of(check);
+    if let Some(said) = crate::release::computer_for_agent(check, one_root) {
+        lines.push(said.clone());
+        attention.push(said);
+    }
+    let channel = Channel::of(check);
+    let said = crate::release::channel_for_agent(check);
+    if matches!(channel, Channel::Refused | Channel::Unknown) {
+        attention.push(said.clone());
+    }
+    lines.push(if channel == Channel::NothingNewer && computer.whole() { format!("Up to date. {said}") } else { said });
+    if let Some(available) = crate::release::newer(check) {
         let newest = word(text(available, "version"), 40);
         lines.push(format!("Newest known: {newest}{}.", if text(available, "date").is_empty() { String::new() } else { format!(", of {}", word(text(available, "date"), 20)) }));
         if waiting.is_some() && available["serial"].as_u64() == waiting {
             lines.push("The spare root holds that release already.".to_string());
-        } else {
-            attention.push(if grant::roots() == Ok(Roots::One) {
+        } else if computer != Computer::Installing && !computer.cut_off() {
+            attention.push(if one_root {
                 format!("A newer release is known: {newest}. `prepare_root` with `what` `update` installs it into the running system, after the person says yes.")
-            } else if unfinished.is_empty() {
-                format!("A newer release is known: {newest}. `prepare_root` with `what` `update` installs it into the spare root.")
             } else {
-                format!("Release {newest} is partly installed. `prepare_root` with `what` `update` finishes it in the spare root.")
+                format!("A newer release is known: {newest}. `prepare_root` with `what` `update` installs it into the spare root.")
             });
         }
         if full {
@@ -1217,13 +1228,17 @@ fn release_part(caller: &Caller, full: bool, waiting: Option<u64>, attention: &m
                 lines.push(format!("Download: {} for the system itself; changed programs are downloaded while installing.", bytes_words(bytes)));
             }
         }
-    } else {
-        lines.push("The daily check found nothing newer.".to_string());
     }
-    lines.push(format!(
-        "That check was made {age}{}. This is what the system knew; it asked nobody. `recupdate check` in a terminal asks the update channel now.",
-        if check["automatic"].as_bool() == Some(false) { ", and automatic checks are off" } else { "" }
-    ));
+    if let Some(at) = check["checked_at"].as_str() {
+        let age = match rfc3339(at) {
+            Some(at) if at <= unix_secs() => format!("{} ago", elapsed(unix_secs() - at)),
+            _ => format!("at {}", word(at, 40)),
+        };
+        lines.push(format!("The channel last answered {age}; this asked nobody. `recupdate check --json` asks it now."));
+    }
+    if check["automatic"].as_bool() == Some(false) {
+        lines.push("Automatic checks are off.".to_string());
+    }
     Ok(lines)
 }
 

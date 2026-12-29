@@ -401,10 +401,6 @@ enum Own {
     Logs(LogQuery),
     Disks,
     Network,
-    Release {
-        state: PathBuf,
-        release: PathBuf,
-    },
 }
 
 /// One of them, and the port this page is served on, for `carries_page`.
@@ -436,17 +432,13 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             words(&["status", "--json"]),
             Single::Json(Schema::Version(2)),
         ),
-        "release.check" => read(
+        "release.check" => updates(&programs.recupdate, &["check", "--json"], None),
+        // What recupdate says without the network, beside the release file.
+        "release.known" => updates(
             &programs.recupdate,
-            words(&["check", "--json"]),
-            Single::Json(Schema::Plain(1)),
+            &["check", "--offline", "--json"],
+            Some(programs.release_file.clone()),
         ),
-        // The two files as they are, side by side; the pages merge them the
-        // way `ReleaseCheck::useFiles` does.
-        "release.known" => own(Own::Release {
-            state: programs.recupdate_state.clone(),
-            release: programs.release_file.clone(),
-        }),
         "release.apply" => run(
             call,
             &programs.recupdate,
@@ -841,7 +833,6 @@ fn compose(own: &Own, read: &Ctx, port_used: Option<u16>) -> Result<Value, Failu
         Own::Logs(query) => logs(read, query),
         Own::Disks => disks(read),
         Own::Network => network(read),
-        Own::Release { state, release } => known_release(state, release),
     }
 }
 
@@ -2106,23 +2097,55 @@ pub(crate) fn plain(problem: &Failure, program: &str) -> String {
     }
 }
 
-// ---------------------------------------------------------------- release.known
+// ------------------------------------------- release.check and release.known
 
-/// `release.known`: the two files as they are, merged by nobody. `installed`
-/// is the release this system was built from (`release.json`, an empty object
-/// when there is none), and `check` is what the daily check wrote
-/// (`available.json`, as `recupdate check --json` writes it), left out when no
-/// check has written one. A file that is there must be a JSON object that
-/// says `schema` 1, as `ReleaseCheck::useFiles` reads it; the pages read the
-/// fields themselves.
-fn known_release(state: &Path, release_file: &Path) -> Result<Value, Failure> {
-    let mut answer = Map::new();
-    let installed = read_object(release_file)?.unwrap_or_default();
-    answer.insert("installed".to_string(), Value::Object(installed));
-    if let Some(check) = read_object(&state.join("available.json"))? {
-        answer.insert("check".to_string(), Value::Object(check));
+/// One run of `recupdate check --json`. It prints its report also when the
+/// channel was refused or not reached and it ends with that error, so a report
+/// is the answer however it ended. With `release` (`release.known`, no
+/// network): `installed` is the release this system was built from
+/// (`release.json`, an empty object when there is none), `check` the report,
+/// and `say` the sentences for a person.
+#[derive(Debug)]
+struct Updates {
+    command: Vec<String>,
+    release: Option<PathBuf>,
+}
+
+impl ops::Own for Updates {
+    fn compose(&self, read: &Ctx) -> Result<Value, Failure> {
+        let out = read
+            .try_words(&self.command)
+            .map_err(Trouble::into_failure)?;
+        let check = match serde_json::from_str::<Value>(&out.stdout) {
+            Ok(check @ Value::Object(_)) if check["schema"] == 1 => check,
+            _ if out.success() => {
+                return Err(
+                    failed("recupdate gave no answer that can be read.").with_command(&self.command)
+                )
+            }
+            _ => return Err(ops::what_it_said(&out)),
+        };
+        let Some(release) = &self.release else {
+            return Ok(check);
+        };
+        let installed = read_object(release)?.unwrap_or_default();
+        let say = crate::release::said(&check);
+        Ok(serde_json::json!({"installed": installed, "check": check, "say": say}))
     }
-    Ok(Value::Object(answer))
+
+    fn programs(&self) -> Vec<&str> {
+        self.command
+            .first()
+            .map(String::as_str)
+            .into_iter()
+            .collect()
+    }
+}
+
+fn updates(program: &Path, arguments: &[&str], release: Option<PathBuf>) -> Prepared {
+    let mut command = vec![program.display().to_string()];
+    command.extend(words(arguments));
+    Prepared::Read(Read::own_within(Updates { command, release }, READ_LIMIT))
 }
 
 /// A release file's JSON object; `None` when the file is not there.

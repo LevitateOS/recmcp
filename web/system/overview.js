@@ -2,9 +2,9 @@
 // has this page; recweb has its own under the same address. This one is for a
 // full system; `pages/overview.js` is the other one.
 //
-// Every row comes from an operation: system.about, the runs, what Recipe says
-// can be updated and what it did. Nothing is worked out here. The two roots,
-// the release and the grant are in the answer of the tool `system`, which
+// Every row comes from an operation: system.about, release.known, the runs,
+// what Recipe says can be updated and what it did. Nothing is worked out here.
+// The two roots and the grant are in the answer of the tool `system`, which
 // the agent reads.
 
 import { ask, hello, runs } from "../api.js";
@@ -38,14 +38,15 @@ export const page = {
   async read(params) {
     const options = { auto: params.auto };
     const about = await ask("system.about", {}, options);
-    const [installed, updates, history, seen, me] = await Promise.all([
+    const [release, installed, updates, history, seen, me] = await Promise.all([
+      quiet(ask("release.known", {}, options)),
       quiet(ask("recipe.installed", { place: "me" }, options)),
       quiet(ask("recipe.updates", { place: "me" }, options)),
       quiet(ask("recipe.history", { place: "me" }, options)),
       quiet(runs()),
       quiet(hello()),
     ]);
-    return { about, installed, updates, history, seen: seen || [], hello: me || {} };
+    return { about, release, installed, updates, history, seen: seen || [], hello: me || {} };
   },
 
   draw(data) {
@@ -72,6 +73,14 @@ export const page = {
 
     // What needs a look first.
     const needs = el("section", { class: "panel rows" }, el("h2", {}, "Needs a look"));
+    // Where the release stands, in recupdate's two words; "Up to date" is nothing to look at.
+    const say = (data.release && data.release.say) || null;
+    const channel = data.release && data.release.check && data.release.check.channel_state;
+    if (!say) needs.append(row("Updates of the system", "Whether a newer release exists is not known: recupdate did not say.", null));
+    else {
+      if (say.computer) needs.append(row(say.computer.title, cut(say.computer.text, 300), null));
+      if (say.channel && channel !== "nothing_newer") needs.append(row(say.channel.title, cut(say.channel.text, 300), null));
+    }
     if (failedUnits.length) {
       needs.append(row(`${counted(failedUnits.length, "service", "services")} failed`, list(failedUnits.slice(0, 8).map(cut80)), null));
     }

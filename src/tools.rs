@@ -934,7 +934,7 @@ const WRITTEN: &[Tool] = &[
         title: "Change where recipes come from",
         description: sys(
             "`add` a source (an `address` or a `folder`), `remove` one (`name`), or `refresh` the lists (all, or one `name`). Adding and removing ask the person. Recipes from a folder you wrote are installed like any other, and the question says they are from that folder.",
-            "`add` a source (an `address` or a `folder`), `remove` one (`name`), or `refresh` the lists (all, or one `name`). Adding and removing ask the person. Recipes from a folder you wrote are installed like any other, and the question says they are from that folder. With `for` `everyone` it is the system's own sources, which `install` with `for` `everyone` takes recipes from and runs as root: it needs the level `change` (`sudo recmcp allow change`) and the person is asked every time, also for `refresh`. An address for everyone must start with `https://`, and a folder for everyone must be root's alone with everything in it, so a folder of yours is copied by the person into one that is (the refusal names the command); for one recipe `put_recipe` is the way.",
+            "`add` a source (an `address` or a `folder`), `remove` one (`name`), or `refresh` the lists (all, or one `name`). `refresh` with `name` `system` looks in the signed list for newer versions of the system's programs (`sudo recipe refresh system`); it is always for everyone, and then `update` with `for` `everyone` installs them. Adding and removing ask the person. Recipes from a folder you wrote are installed like any other, and the question says they are from that folder. With `for` `everyone` it is the system's own sources, which `install` with `for` `everyone` takes recipes from and runs as root: it needs the level `change` (`sudo recmcp allow change`) and the person is asked every time, also for `refresh`. An address for everyone must start with `https://`, and a folder for everyone must be root's alone with everything in it, so a folder of yours is copied by the person into one that is (the refusal names the command); for one recipe `put_recipe` is the way.",
         ),
         side: Side::Agent,
         visible_to: &[Side::Agent],
@@ -2823,8 +2823,9 @@ fn plan_source(op: &'static Op, args: Value) -> Result<Plan, Stop> {
         // Asked about only for everyone: root fetches from the sources' addresses.
         "recipe.refresh" => {
             let (what, command) = match one("source") {
+                Some(source) if source == "system" => ("the signed list of the system's programs".to_string(), crate::skills::here("sudo recipe refresh system")),
                 Some(source) => (format!("the list of the source {source}"), crate::skills::here("sudo ") + &format!("recipe refresh {source}")),
-                None => ("the lists of every remote source of the system".to_string(), crate::skills::here("sudo recipe refresh")),
+                None => ("the lists of every remote source of the system, and the signed list of its programs".to_string(), crate::skills::here("sudo recipe refresh")),
             };
             plan_simple(
                 op,
@@ -3163,7 +3164,8 @@ fn change_sources(arguments: &Value, caller: &Caller) -> Out {
         _ => return Err(bad("`action` is `add`, `remove` or `refresh`.")),
     };
     #[cfg(feature = "system")]
-    if a.everyone()? {
+    if a.everyone()? || change["source"] == "system" {
+        // The signed list of the system's programs is root's alone to fetch.
         change["place"] = json!("everyone");
     }
     let op = op_named(caller, op)?;

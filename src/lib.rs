@@ -56,6 +56,7 @@ mod openrc;
 pub mod ops;
 mod progress;
 mod qr;
+pub mod release;
 mod rights;
 pub mod run;
 mod skills;
