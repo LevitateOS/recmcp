@@ -1098,7 +1098,15 @@ const WRITTEN: &[Tool] = &[
                     "keyboard",
                     "session-menu",
                     "caps-lock",
-                    "second-screen"
+                    "second-screen",
+                    "auto",
+                    "checking",
+                    "starting",
+                    "cancelling",
+                    "returning",
+                    "ending-guest",
+                    "restarting",
+                    "shutting-down"
                 ],
                 "description": "Which user-noticeable login screen state to preview (default `login`)."
             },
