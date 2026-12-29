@@ -30,8 +30,8 @@ claude mcp add acornoci -- podman exec -i acornoci recmcp
 
 Then ask your agent to install something in acornoci. For a chat program that
 cannot show recmcp's questions, put `--host-asks` at the end of the second line.
-On LevitateOS and EmberOS there is nothing to set up: an installed agent program
-is connected by itself.
+On LevitateOS, EmberOS and AcornOS there is nothing to set up: an installed
+agent program is connected by itself.
 
 ## Get and build it
 
