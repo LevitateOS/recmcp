@@ -129,7 +129,7 @@ pub(super) fn start_root(arguments: &Value, caller: &Caller) -> Out {
                 for problem in texts_of(&s, "other_problems").iter().take(5) {
                     text.push_str(&format!("\n- {}", word(problem, 200)));
                 }
-                text.push_str("\n`prepare_root` with `what` `copy` copies the running system into it again, and with `fresh` true also throws away what it had of its own.");
+                text.push_str("\n`prepare_root` with `what` `copy` makes it an exact copy of the running system again, and with `fresh` true its filesystem anew.");
                 return Err(refused(text));
             }
             let about = match spare.went_back() {
@@ -153,7 +153,7 @@ pub(super) fn start_root(arguments: &Value, caller: &Caller) -> Out {
             }
             if !older && !missing.is_empty() {
                 return Err(refused(format!(
-                    "Nothing was changed: root {other} is older, it does not have these changes of root {booted}:\n{}`prepare_root` with `what` `copy` gives it these and keeps what only root {other} has, and `older` true starts it as it is, if the person wants that.",
+                    "Nothing was changed: root {other} is older, it does not have these changes of root {booted}:\n{}`prepare_root` with `what` `merge` gives it these and keeps what only root {other} has, and `older` true starts it as it is, if the person wants that.",
                     listed(&missing, 8)
                 )));
             }

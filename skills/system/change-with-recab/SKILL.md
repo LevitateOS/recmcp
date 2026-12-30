@@ -21,10 +21,10 @@ Change the spare root, copy whenever you want both alike, start the spare root t
 
 ## Copy
 
-`prepare_root(what="copy")` copies the running root to the spare one and keeps what the spare one has of its own. It returns a run: follow it with `run_status(run="...", wait_secs=30)`. `root_changes(plan=true)` says first what it would do.
+`prepare_root(what="copy")` makes the spare root an exact copy of the running one. When that erases something only the spare root has, the call changes nothing and lists it: `yes=true` copies all the same, and `prepare_root(what="merge")` keeps it. It returns a run: follow it with `run_status(run="...", wait_secs=30)`. `root_changes(plan=true)` says first what a merge would do.
 
-- Where both roots changed the same thing differently, the call changes nothing and lists the clashes. Ask the person which side to keep, then call `prepare_root(what="copy", take_a=["package:micro"], take_b=["file:/usr/share/x"])` with their choice.
-- Clean copy: `prepare_root(what="copy", fresh=true)` throws away what the spare root had of its own.
+- Where both roots changed the same thing differently, a merge changes nothing and lists the clashes. Ask the person which side to keep, then call `prepare_root(what="merge", take_a=["package:micro"], take_b=["file:/usr/share/x"])` with their choice.
+- A spare root that is damaged or cannot be read: `prepare_root(what="copy", fresh=true)` makes its filesystem anew.
 
 ## When the spare root lacks changes
 

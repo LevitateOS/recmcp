@@ -395,25 +395,29 @@ pub(super) fn recover(arguments: &Value, caller: &Caller) -> Out {
 // ----------------------------------------------------------------- prepare_root
 
 pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
-    let a = args(arguments, "prepare_root", &["what", "take_a", "take_b", "fresh", "reinstall", "allow_no_unlock"])?;
-    let (fresh, reinstall) = (a.flag("fresh")?, a.flag("reinstall")?);
+    let a = args(arguments, "prepare_root", &["what", "yes", "take_a", "take_b", "fresh", "reinstall", "allow_no_unlock"])?;
+    let (yes, fresh, reinstall) = (a.flag("yes")?, a.flag("fresh")?, a.flag("reinstall")?);
     let no_unlock = a.flag("allow_no_unlock")?;
     let take = takes(arguments)?;
     if fresh && !take.is_empty() {
         return Err(bad("`fresh` does not go with `take_a` or `take_b`."));
     }
     if grant::roots() == Ok(Roots::One) {
-        if fresh || !take.is_empty() {
-            return Err(refused("Nothing was changed: `fresh`, `take_a` and `take_b` are about the spare root, and this computer has one root."));
+        if yes || fresh || !take.is_empty() {
+            return Err(refused("Nothing was changed: `yes`, `fresh`, `take_a` and `take_b` are about the spare root, and this computer has one root."));
         }
         return one_root(caller, a.need("what")?, reinstall, no_unlock);
     }
     let (name, title) = match a.need("what")? {
-        "copy" if reinstall => return Err(bad("`reinstall` goes with `what` `update`.")),
-        "copy" if no_unlock => return Err(bad("`allow_no_unlock` goes with `what` `update`.")),
+        "copy" | "merge" if reinstall => return Err(bad("`reinstall` goes with `what` `update`.")),
+        "copy" | "merge" if no_unlock => return Err(bad("`allow_no_unlock` goes with `what` `update`.")),
+        "merge" | "update" if yes => return Err(bad("`yes` goes with `what` `copy`.")),
+        "merge" if fresh => return Err(bad("`fresh` goes with `what` `copy` or `update`.")),
+        "copy" if !take.is_empty() => return Err(bad("`take_a` and `take_b` go with `what` `merge` or `update`: an exact copy keeps nothing of the spare root.")),
         "copy" => ("recab.copy", "Copying the running root to the spare root."),
+        "merge" => ("recab.merge", "Copying the running root to the spare root, which keeps its own changes."),
         "update" => ("recab.update", if reinstall { "Installing the release again into the spare root." } else { "Installing the newest release into the spare root." }),
-        _ => return Err(bad("`what` is `copy` or `update`.")),
+        _ => return Err(bad("`what` is `copy`, `merge` or `update`.")),
     };
     let mut change = Map::new();
     for (key, root) in [("take_a", "A"), ("take_b", "B")] {
@@ -422,7 +426,7 @@ pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
             change.insert(key.to_string(), json!(ids));
         }
     }
-    for (key, set) in [("reinstall", reinstall), ("fresh", fresh), ("allow_no_unlock", no_unlock)] {
+    for (key, set) in [("yes", yes), ("reinstall", reinstall), ("fresh", fresh), ("allow_no_unlock", no_unlock)] {
         if set {
             change.insert(key.to_string(), json!(true));
         }
@@ -434,7 +438,11 @@ pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
         return Err(refused(without_unlock(caller, &checked.args())));
     }
     helper::may(op, &checked.args())?;
-    if !fresh {
+    if name == "recab.copy" {
+        if !yes && !fresh {
+            not_agreed(caller)?;
+        }
+    } else if !fresh {
         open_clashes(caller, &take)?;
     }
     let plan = Plan {
@@ -455,7 +463,7 @@ pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
     doc.line(format!("{title} Run {id}."));
     doc.line(GRANTED);
     doc.line(match name {
-        "recab.copy" => "The spare root has the running system only when the run has finished; if it is cut off, the same call finishes it. The running system stays as it is, and the spare root starts only if somebody chooses it, with `start_root`.",
+        "recab.copy" | "recab.merge" => "The spare root has the running system only when the run has finished; if it is cut off, the same call finishes it. The running system stays as it is, and the spare root starts only if somebody chooses it, with `start_root`.",
         _ => "When the run has finished the spare root holds the release, and the next start goes into it, once. Nothing there is active until then: `restart` does it after the person says yes, or they do it when it suits them.",
     });
     doc.line(if ended.is_some() {
@@ -471,13 +479,13 @@ pub(super) fn prepare_root(arguments: &Value, caller: &Caller) -> Out {
 /// the person says yes. There is no spare root to copy into or to throw away.
 fn one_root(caller: &Caller, what: &str, reinstall: bool, no_unlock: bool) -> Out {
     match what {
-        "copy" => {
+        "copy" | "merge" => {
             return Err(refused(
                 "Nothing was changed: this computer has one root, so there is no spare root to copy into. `install`, `update` and `remove` with `for` `everyone` change the running system.",
             ))
         }
         "update" => {}
-        _ => return Err(bad("`what` is `copy` or `update`.")),
+        _ => return Err(bad("`what` is `copy`, `merge` or `update`.")),
     }
     let op = op_named(caller, "release.apply")?;
     let mut change = Map::new();
@@ -661,11 +669,33 @@ fn clash_lines(plan: &Value) -> Vec<String> {
         .collect()
 }
 
-/// A copy with a clash that has no answer yet changes nothing: the list goes
+/// A copy that erases something only the spare root has changes nothing without
+/// `yes`: the list goes back. One that cannot be read is left to recab, which
+/// refuses such a copy itself.
+fn not_agreed(caller: &Caller) -> Result<(), Stop> {
+    let Ok(loss) = root_read(caller, &grant::standing(), "recab.copy-loss") else {
+        return Ok(());
+    };
+    let lost = match loss["unknown"].as_str() {
+        Some(why) => format!("recab cannot tell what the spare root has of its own ({}), and all of it would go.", word(why, 300)),
+        None => {
+            let lines = changes_in(&loss["changes"], &text_of(&loss, "into"));
+            if lines.is_empty() {
+                return Ok(());
+            }
+            format!("the copy would erase what only the spare root has:\n{}", listed(&lines, CLASHES))
+        }
+    };
+    Err(refused(format!(
+        "Nothing was changed: {lost}\n`what` `merge` keeps it. If it can go, make the same call with `yes`."
+    )))
+}
+
+/// A merge with a clash that has no answer yet changes nothing: the list goes
 /// back, so that the person can be asked. A plan that cannot be read is left to
 /// recab, which refuses such a clash itself.
 fn open_clashes(caller: &Caller, take: &[(String, String)]) -> Result<(), Stop> {
-    let Ok(plan) = root_read(caller, &grant::standing(), "recab.copy-plan") else {
+    let Ok(plan) = root_read(caller, &grant::standing(), "recab.merge-plan") else {
         return Ok(());
     };
     let open: Vec<Value> = plan["clashes"]
@@ -715,7 +745,7 @@ pub(super) fn root_changes(arguments: &Value, caller: &Caller) -> Out {
     doc.line(format!("Root {booted} runs; root {other} is the spare one."));
     match unfinished {
         Some("recipe") => { doc.line(format!("A change of a program into root {other} did not finish. The same change again finishes it.")); }
-        Some(_) => { doc.line(format!("A copy or update into root {other} did not finish, so it is not whole. `prepare_root` with `what` `copy` finishes it.")); }
+        Some(_) => { doc.line(format!("A copy or update into root {other} did not finish, so it is not whole. `prepare_root` with `what` `merge` finishes it, and `copy` makes it exactly the running root.")); }
         None => {}
     }
     if compared {
@@ -734,21 +764,21 @@ pub(super) fn root_changes(arguments: &Value, caller: &Caller) -> Out {
     }
     let mut plan = Value::Null;
     if with_plan && unfinished.is_some() {
-        doc.line("No plan for a copy is made while one did not finish.");
+        doc.line("No plan for a merge is made while one did not finish.");
     } else if with_plan {
-        match root_read(caller, &standing, "recab.copy-plan") {
+        match root_read(caller, &standing, "recab.merge-plan") {
             Ok(answer) => plan = answer,
             Err(why) => {
-                doc.line(format!("No plan for a copy could be read: {why}"));
+                doc.line(format!("No plan for a merge could be read: {why}"));
             }
         }
     }
     if !plan.is_null() {
         let clashes = clash_lines(&plan);
         if clashes.is_empty() {
-            doc.line("A copy would keep everything of both: nothing clashes. `prepare_root` with `what` `copy` does it.");
+            doc.line("A merge would keep everything of both: nothing clashes. `prepare_root` with `what` `merge` does it.");
         } else {
-            doc.line("A copy needs a side for each of these. Ask the person, then `prepare_root` with `what` `copy` and each id in `take_a` or `take_b`:");
+            doc.line("A merge needs a side for each of these. Ask the person, then `prepare_root` with `what` `merge` and each id in `take_a` or `take_b`:");
             doc.quoted("recab, clashes", &listed(&clashes, 40), 3000);
             for clash in plan["clashes"].as_array().into_iter().flatten().take(10) {
                 for root in ["A", "B"] {
@@ -771,7 +801,7 @@ fn relation_words(relation: &str, booted: &str, other: &str) -> String {
         "same" => "Both have the same system.".to_string(),
         "ahead" => format!("Only root {other} has changes of its own."),
         "behind" => format!("Root {other} is behind root {booted}."),
-        "both" => format!("Each has changes the other lacks: `prepare_root` with `what` `copy` brings root {booted}'s over and keeps root {other}'s own."),
+        "both" => format!("Each has changes the other lacks: `prepare_root` with `what` `merge` brings root {booted}'s over and keeps root {other}'s own."),
         _ => format!("What root {other} has and root {booted} lacks cannot be told."),
     }
 }

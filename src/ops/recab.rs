@@ -1,6 +1,6 @@
 //! The recab operations of recweb's docs/how-it-works.md, section 2.2: their
 //! rows, and the command each one runs, in the order `gui/recab/src/client.cpp` gives the arguments. Behind the
-//! feature `system`. The answers to a copy's clashes (`--take`) come here as two
+//! feature `system`. The answers to a merge's clashes (`--take`) come here as two
 //! lists of ids, one for each root.
 
 use super::system::Programs;
@@ -29,8 +29,17 @@ pub static OPS: &[Op] = &[
         changes: false,
         build,
     },
+    // What an exact copy would erase.
     Op {
-        name: "recab.copy-plan",
+        name: "recab.copy-loss",
+        arguments: &[],
+        who: Who::Root,
+        answer: Answer::Json,
+        changes: false,
+        build,
+    },
+    Op {
+        name: "recab.merge-plan",
         arguments: &[],
         who: Who::Root,
         answer: Answer::Json,
@@ -48,9 +57,22 @@ pub static OPS: &[Op] = &[
     Op {
         name: "recab.copy",
         arguments: &[
+            Argument::new("yes", Kind::Flag).optional(),
+            Argument::new("fresh", Kind::Flag).optional(),
+        ],
+        who: Who::Root,
+        answer: Answer::Run {
+            events: EventSink::Stderr,
+            stoppable: true,
+        },
+        changes: true,
+        build,
+    },
+    Op {
+        name: "recab.merge",
+        arguments: &[
             Argument::new("take_a", Kind::Other(clash_ids)).optional(),
             Argument::new("take_b", Kind::Other(clash_ids)).optional(),
-            Argument::new("fresh", Kind::Flag).optional(),
         ],
         who: Who::Root,
         answer: Answer::Run {
@@ -118,7 +140,7 @@ pub static OPS: &[Op] = &[
 /// The most ids of one root's `--take`. No real pair of roots has so many
 /// clashes. Only a browser session sends them: root's helper refuses both.
 const MOST_CLASHES: usize = 1000;
-/// What `recab copy --dry-run` names a clash: `package:NAME`, `file:/PATH`, or
+/// What `recab merge --dry-run` names a clash: `package:NAME`, `file:/PATH`, or
 /// `root` where recab cannot tell what the other root has of its own.
 fn clash_id(id: &str) -> bool {
     id == "root" || match id.split_once(':') {
@@ -134,11 +156,11 @@ fn clash_ids(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failu
     let ids = value.as_array().map(Vec::as_slice).unwrap_or_default();
     if ids.len() > MOST_CLASHES {
         return Err(bad_request(format!(
-            "`{}` takes as `{}` at most {MOST_CLASHES} ids. With more clashes than that, the person copies in a terminal: `{}` lists them, and `{}` takes one `--take A ID` or `--take B ID` for each.",
+            "`{}` takes as `{}` at most {MOST_CLASHES} ids. With more clashes than that, the person merges in a terminal: `{}` lists them, and `{}` takes one `--take A ID` or `--take B ID` for each.",
             op.name,
             argument.name,
-            crate::host::as_admin("recab copy --dry-run"),
-            crate::host::as_admin("recab copy")
+            crate::host::as_admin("recab merge --dry-run"),
+            crate::host::as_admin("recab merge")
         )));
     }
     if !value.is_array() || !ids.iter().all(|id| id.as_str().is_some_and(clash_id)) {
@@ -172,15 +194,21 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             Single::Json(Schema::Version(13)),
         ),
         "recab.changes" => comparison(&programs.recab, words(&["changes", "--json"]), 1),
-        "recab.copy-plan" => comparison(&programs.recab, words(&["copy", "--dry-run", "--json"]), 1),
+        "recab.copy-loss" => comparison(&programs.recab, words(&["copy", "--dry-run", "--json"]), 1),
+        "recab.merge-plan" => comparison(&programs.recab, words(&["merge", "--dry-run", "--json"]), 1),
         // Both roots side by side, with the settings that hide a file of the
         // release (`hidden_settings`).
         "recab.compare" => comparison(&programs.recab, words(&["compare", "--json"]), 2),
-        "recab.copy" => {
-            let mut arguments = vec!["copy".to_string()];
-            arguments.extend(takes(call));
-            if call.flag("fresh") {
-                arguments.push("--fresh".to_string());
+        "recab.copy" | "recab.merge" => {
+            let merge = call.name() == "recab.merge";
+            let mut arguments = vec![if merge { "merge" } else { "copy" }.to_string()];
+            if merge {
+                arguments.extend(takes(call));
+            }
+            for (key, option) in [("yes", "--yes"), ("fresh", "--fresh")] {
+                if !merge && call.flag(key) {
+                    arguments.push(option.to_string());
+                }
             }
             arguments.push("--machine-events".to_string());
             arguments.push("--stop-on-stdin-close".to_string());
@@ -188,7 +216,12 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
                 call,
                 programs,
                 arguments,
-                "Copying the booted root to the other root".to_string(),
+                if merge {
+                    "Merging the booted root into the other root"
+                } else {
+                    "Copying the booted root to the other root"
+                }
+                .to_string(),
                 EventSink::Stderr,
                 true,
             )

@@ -427,11 +427,12 @@ pub(crate) fn in_terminal(op: &str, args: &Value) -> String {
         words
     };
     let command = match op {
-        "recab.copy" | "recab.update" => format!(
-            "recab {}{}{}{}{}",
-            if op == "recab.copy" { "copy" } else { "update" },
+        "recab.copy" | "recab.merge" | "recab.update" => format!(
+            "{}{}{}{}{}{}",
+            op.replace('.', " "),
             takes(),
             if set("reinstall") { " --reinstall" } else { "" },
+            if set("yes") { " --yes" } else { "" },
             if set("fresh") { " --fresh" } else { "" },
             if set("allow_no_unlock") { " --allow-initramfs-without-unlock" } else { "" },
         ),

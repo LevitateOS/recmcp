@@ -77,9 +77,11 @@ use std::time::{Duration, Instant, SystemTime};
 const TABLE: &[Row] = &[
     ("recab.status", PREPARE, None, &[]),
     ("recab.changes", PREPARE, None, &[]),
-    ("recab.copy-plan", PREPARE, None, &[]),
+    ("recab.copy-loss", PREPARE, None, &[]),
+    ("recab.merge-plan", PREPARE, None, &[]),
     ("recboot.status", PREPARE, CHANGE, &[]),
-    ("recab.copy", PREPARE, None, &["take_a", "take_b", "fresh"]),
+    ("recab.copy", PREPARE, None, &["yes", "fresh"]),
+    ("recab.merge", PREPARE, None, &["take_a", "take_b"]),
     (
         "recab.update",
         PREPARE,
@@ -251,7 +253,7 @@ fn row(name: &str, args: &Value) -> Result<(&'static Op, Level), Failure> {
             "Nothing was changed: this computer has {has}, and `{name}` is for those with {for_those}.{}",
             match name {
                 "recab.update" => " `prepare_root` with `what` `update` installs the newest release into the running system.",
-                "recab.copy" => " `install`, `update` and `remove` with `for` `everyone` change the running system.",
+                "recab.copy" | "recab.merge" => " `install`, `update` and `remove` with `for` `everyone` change the running system.",
                 "release.apply" => " `prepare_root` with `what` `update` installs the newest release into the spare root.",
                 _ => "",
             }
@@ -592,7 +594,7 @@ fn takes_long(request: &[u8]) -> bool {
     matches!(
         serde_json::from_slice(request),
         // recfirewall has its own waits, longer than [`ANSWERING`].
-        Ok(Request::Do(Do { op, .. })) if op == "recab.changes" || op == "recab.copy-plan" || op == "recab.boot-other" || op == "firewall.change"
+        Ok(Request::Do(Do { op, .. })) if op == "recab.changes" || op == "recab.copy-loss" || op == "recab.merge-plan" || op == "recab.boot-other" || op == "firewall.change"
     )
 }
 
@@ -742,8 +744,8 @@ fn carry_out(asked: Do, uid: u32) -> Result<Done, Failure> {
     if let Prepared::Read(read) = &prepared {
         if !read.changes() {
             covered(uid, &asked.op, &asked.args)?;
-            // These two wait for recab's lock, and the caller with them.
-            if matches!(op.name, "recab.changes" | "recab.copy-plan") {
+            // These wait for recab's lock, and the caller with them.
+            if matches!(op.name, "recab.changes" | "recab.copy-loss" | "recab.merge-plan") {
                 let _lock = limits::nobody_writes()?;
                 return read.read_with_recab_lock(_lock.as_ref()).map(Done::from);
             }
@@ -944,9 +946,9 @@ fn fits(op: &Op, args: &Value, prepared: &Prepared, uid: u32) -> Result<File, Fa
         spare_root()?;
     }
     match op.name {
-        // A clean copy runs no recipe. Any other copy may write the other
-        // root's own programs again.
-        "recab.copy" if args["fresh"].as_bool() == Some(true) => {}
+        // An exact copy runs no recipe. A merge may write the other root's own
+        // programs again.
+        "recab.copy" => {}
         // What these touch is the system's list of sources, or what Recipe
         // fetches again. A source that is wrong must be removable, so no
         // check of the other sources goes before them.
@@ -954,7 +956,7 @@ fn fits(op: &Op, args: &Value, prepared: &Prepared, uid: u32) -> Result<File, Fa
         "recipe.source-add" => everyone_source(args).map_err(no)?,
         "recipe.update" => only_roots_recipes(roots, &texts(&args["names"]))?,
         // Recover may run the root's effects recipe, as an install does.
-        "recipe.install" | "recipe.remove" | "recab.copy" | "recab.update"
+        "recipe.install" | "recipe.remove" | "recab.merge" | "recab.update"
         | "recipe.recover" | "release.apply" => only_roots_recipes(roots, &[])?,
         _ => limits::check(op.name, args, uid)?,
     }
@@ -1350,7 +1352,7 @@ fn reachable(grant: &Grant) -> Result<(), Failure> {
 
 /// Read with root's rights what this account may not read itself. Of the
 /// reads [`TABLE`] has `recab.status`, `recab.changes` and
-/// `recab.copy-plan` (they read both roots), `recboot.status` (the EFI system
+/// `recab.copy-loss` and `recab.merge-plan` (they read both roots), `recboot.status` (the EFI system
 /// partition may be mounted for root alone), and `firewall.read` and
 /// `firewall.check`: an ordinary account cannot see the rules in force.
 pub fn read(name: &'static str) -> Result<Value, Failure> {

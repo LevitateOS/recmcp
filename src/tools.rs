@@ -414,7 +414,7 @@ const WRITTEN: &[Tool] = &[
     Tool {
         name: "prepare_root",
         title: "Prepare the spare root",
-        description: "Fills the spare root; the running system stays as it is, and nothing there is active until the computer starts into it. `copy` copies the running root to it and keeps what the spare root has of its own (programs, files changed by hand). `update` does the same and installs the newest release, or with `reinstall` the one it has. Where both roots changed the same thing differently, the call changes nothing and lists the clashes: ask the person which side to keep, then call again with `take_a` and `take_b`. `root_changes` with `plan` true shows the plan first. A spare root that is broken is reset with `copy` and `fresh`. It needs the level `prepare`, which the person gives with `sudo recmcp allow prepare`, and then asks nobody. `allow_no_unlock` changes nothing: the answer has the command for the person. On a computer with one root only `update` works: it installs the release into the running system, with the level `change` (`sudo recmcp allow change`), and the person is asked every time; the release's kernel becomes the default boot entry and takes effect at the next start, and there is no other root to go back to. It returns a run at once: follow it with `run_status`.",
+        description: "Fills the spare root; the running system stays as it is, and nothing there is active until the computer starts into it. `copy` makes it an exact copy of the running root. When that erases something only the spare root has, the call changes nothing and lists it; with `yes` it copies without asking. `merge` copies too and keeps what the spare root has of its own (programs, files changed by hand). `update` merges and installs the newest release, or with `reinstall` the one it has. Where a merge or update finds that both roots changed the same thing differently, the call changes nothing and lists the clashes: ask the person which side to keep, then call again with `take_a` and `take_b`. `root_changes` with `plan` true shows the plan first. A spare root that is broken is reset with `copy` and `fresh`. It needs the level `prepare`, which the person gives with `sudo recmcp allow prepare`, and then asks nobody. `allow_no_unlock` changes nothing: the answer has the command for the person. On a computer with one root only `update` works: it installs the release into the running system, with the level `change` (`sudo recmcp allow change`), and the person is asked every time; the release's kernel becomes the default boot entry and takes effect at the next start, and there is no other root to go back to. It returns a run at once: follow it with `run_status`.",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -425,10 +425,11 @@ const WRITTEN: &[Tool] = &[
         input: || {
             obj(
                 json!({
-                    "what": {"type": "string", "enum": ["copy", "update"], "description": "`copy` the running root, or `update` to the newest release."},
+                    "what": {"type": "string", "enum": ["copy", "merge", "update"], "description": "`copy`: exactly the running root. `merge`: the running root, with the spare root's own changes. `update`: a merge and the newest release."},
+                    "yes": {"type": "boolean", "description": "With `copy`: erase what only the spare root has, without asking."},
                     "take_a": {"type": "array", "items": {"type": "string"}, "description": "The clashes where root A's side stays, as `root_changes` names them: `package:NAME`, `file:/PATH` or `root`."},
                     "take_b": {"type": "array", "items": {"type": "string"}, "description": "The same for root B's side."},
-                    "fresh": {"type": "boolean", "description": "Throws away what the spare root had of its own: the copy is exactly the running root. Not with `take_a` or `take_b`."},
+                    "fresh": {"type": "boolean", "description": "With `copy`: makes the spare root's filesystem anew, for a broken one, without looking at it or asking. With `update`: keeps nothing of the spare root. Not with `take_a` or `take_b`."},
                     "reinstall": {"type": "boolean", "description": "With `update`: install the release the system has again."},
                     "allow_no_unlock": {"type": "boolean", "description": "With `update`: accepting a release initramfs without the unlock step on an encrypted installation. Changes nothing: the answer says what would happen and the command for a person who replaces the initramfs before that root starts."}
                 }),
@@ -442,7 +443,7 @@ const WRITTEN: &[Tool] = &[
     Tool {
         name: "root_changes",
         title: "Compare the two roots' changes",
-        description: "What each root has that the other lacks since the last copy: programs installed, updated or removed, a release, and files changed by hand. `relation` is `same`, `ahead` (only the spare root has changes), `behind` (only the running one), `both` or `unknown`. With `plan` true it also says what `prepare_root` with `what` `copy` would do and what clashes. It reads both roots and changes neither. `unfinished` names a copy or program change into the spare root that was cut off, and `by_hand_checked` false means the roots could not be compared, so an empty list does not mean there are no changes. It needs the level `prepare` (`sudo recmcp allow prepare`) and a computer with two roots.",
+        description: "What each root has that the other lacks since the last copy: programs installed, updated or removed, a release, and files changed by hand. `relation` is `same`, `ahead` (only the spare root has changes), `behind` (only the running one), `both` or `unknown`. With `plan` true it also says what `prepare_root` with `what` `merge` would do and what clashes. It reads both roots and changes neither. `unfinished` names a copy or program change into the spare root that was cut off, and `by_hand_checked` false means the roots could not be compared, so an empty list does not mean there are no changes. It needs the level `prepare` (`sudo recmcp allow prepare`) and a computer with two roots.",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
