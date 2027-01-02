@@ -79,6 +79,7 @@ const TABLE: &[Row] = &[
     ("recab.changes", PREPARE, None, &[]),
     ("recab.copy-loss", PREPARE, None, &[]),
     ("recab.merge-plan", PREPARE, None, &[]),
+    ("recab.settings-hidden", PREPARE, None, &["root"]),
     ("recboot.status", PREPARE, CHANGE, &[]),
     ("recab.copy", PREPARE, None, &["yes", "fresh"]),
     ("recab.merge", PREPARE, None, &["take_a", "take_b"]),

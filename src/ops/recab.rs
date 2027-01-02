@@ -120,6 +120,14 @@ pub static OPS: &[Op] = &[
         build,
     },
     Op {
+        name: "recab.settings-hidden",
+        arguments: &[Argument::new("root", Kind::Other(hidden_root)).optional()],
+        who: Who::Root,
+        answer: Answer::Json,
+        changes: false,
+        build,
+    },
+    Op {
         name: "recab.settings-reset",
         arguments: &[Argument::new("path", Kind::Path)],
         who: Who::Root,
@@ -149,6 +157,16 @@ fn clash_id(id: &str) -> bool {
             path.starts_with('/') && path.len() <= 1024 && readable(path, 1024)
         }
         _ => false,
+    }
+}
+
+fn hidden_root(op: &Op, argument: &Argument, value: &Value) -> Result<Value, Failure> {
+    match value.as_str() {
+        Some("booted" | "other") => Ok(value.clone()),
+        _ => Err(bad_request(format!(
+            "`{}` takes as `{}` either `booted` or `other`.",
+            op.name, argument.name
+        ))),
     }
 }
 
@@ -277,6 +295,15 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             words(&["keep", "--json"]),
             Single::Json(Schema::Version(1)),
         ),
+        "recab.settings-hidden" => {
+            let mut arguments = words(&["settings", "hidden"]);
+            if let Some(root) = call.text("root") {
+                arguments.push("--root".to_string());
+                arguments.push(root.to_string());
+            }
+            arguments.push("--json".to_string());
+            read(&programs.recab, arguments, Single::Json(Schema::Version(1)))
+        }
         "recab.settings-reset" => {
             let path = call.text("path").unwrap_or_default();
             read(
