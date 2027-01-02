@@ -85,7 +85,7 @@ export const says = {
   installedSummary: (programs, size) => `${programs}${size ? `, ${size}` : ""}.`,
   installedGroup: "",
   baseNote: (system) => `The base system${system ? `, ${system},` : ""} changes with a newer image or a system update, not from here.`,
-  nothingInstalled: "Everything installed here comes from a recipe. Browse shows what there is to install.",
+  nothingInstalled: "Everything installed here comes from a recipe. Browse shows the recipes in the added sources. A program with no recipe can get one written — your own agent can write it.",
   runWhere: "On this system.",
   sourcesHead: "Where recipes come from. Nothing is installed from a source until you are asked.",
   folderLabel: "A folder on this system",

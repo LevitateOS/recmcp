@@ -9,7 +9,7 @@ Recipe is this system's package manager. Use these tools and not dnf, apt, flatp
 
 ## Find it
 
-1. `find_recipes(words="ripgrep")` lists what can be installed, 20 at a time. `all` also lists what cannot, with the reason. `find_recipes(for="everyone")` searches the system's own recipes.
+1. `find_recipes(words="ripgrep")` lists the recipes in the added sources that can be installed, 20 at a time. `all` also lists what cannot, with the reason. `find_recipes(for="everyone")` searches the system's own recipes.
 2. `read_recipe(name="ripgrep")` says what it adds, the hosts it reaches, its download size and what it keeps. `text` adds the recipe's own text.
 
 No recipe for the program? Use the skill `write-a-recipe`.

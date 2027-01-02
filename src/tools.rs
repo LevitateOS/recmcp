@@ -300,8 +300,8 @@ const WRITTEN: &[Tool] = &[
         name: "find_recipes",
         title: "Find programs",
         description: sys(
-            "Searches the recipes that can be installed in this container, 20 at a time, by words and category. Without words it lists them all in order. `all` also lists those that cannot, with the reason. Continue with `after` set to the last name you got.",
-            "Searches the recipes that can be installed here, 20 at a time, by words and category. Without words it lists them all in order. `all` also lists those that cannot, with the reason. `for` `everyone` searches the system's own recipes, the ones `install` with `for` `everyone` takes. Continue with `after` set to the last name you got.",
+            "Searches the recipes in the sources added so far that can be installed in this container, 20 at a time, by words and category. Without words it lists all of those in order. `all` also lists those that cannot, with the reason. If a program has no recipe, write one (skill `write-a-recipe`). Continue with `after` set to the last name you got.",
+            "Searches the recipes in the sources added so far that can be installed here, 20 at a time, by words and category. Without words it lists all of those in order. `all` also lists those that cannot, with the reason. `for` `everyone` searches the system's own recipes, the ones `install` with `for` `everyone` takes. If a program has no recipe, write one (skill `write-a-recipe`). Continue with `after` set to the last name you got.",
         ),
         side: Side::Agent,
         visible_to: &[Side::Agent],
@@ -336,7 +336,7 @@ const WRITTEN: &[Tool] = &[
     Tool {
         name: "read_recipe",
         title: "Read about a program",
-        description: "One recipe: what it does, the commands it adds, what its installation may use (hosts, download size, memory, time), what it keeps, and what is new compared with the installed version. `text` adds the recipe's own text.",
+        description: "One recipe: what it does, the commands it adds, what its installation may use (hosts, download size, memory, time), what it keeps, and what is new compared with the installed version. `text` adds the recipe's own text. If a program has no recipe, write one instead (skill `write-a-recipe`).",
         side: Side::Agent,
         visible_to: &[Side::Agent],
         shows: false,
@@ -2096,11 +2096,11 @@ impl World {
                 Err(refused(text))
             }
             [] if self.everyone => Err(refused(format!(
-                "There is no recipe called `{}` in the system's own sources. `find_recipes` with `for` `everyone` searches them by words.",
+                "There is no recipe called `{}` in the system's own sources. `find_recipes` with `for` `everyone` searches them by words. If it should be there, write it (skill `write-a-recipe`) and put it for everyone with `put_recipe`.",
                 word(wanted, 80)
             ))),
             [] => Err(refused(format!(
-                "There is no recipe called `{}`. `find_recipes` searches by words.",
+                "There is no recipe called `{}`. `find_recipes` searches the added sources by words. If it should be there, write its recipe (skill `write-a-recipe`) and add its folder with `change_sources`.",
                 word(wanted, 80)
             ))),
             [one] => Ok(one),
@@ -2273,7 +2273,7 @@ fn runnable(facts: &[Facts], named: usize) -> Result<(), Stop> {
     for (index, each) in facts.iter().enumerate() {
         if index < named && each.why_not.is_none() && each.system_part {
             return Err(refused(format!(
-                "Nothing was changed. `{}` cannot be installed here: {SYSTEM_PART}. `find_recipes` lists what can.",
+                "Nothing was changed. `{}` cannot be installed here: {SYSTEM_PART}. `find_recipes` lists the recipes in the added sources that can be installed here; your own recipes can be added the same way.",
                 word(&each.name, 80)
             )));
         }
@@ -2287,7 +2287,7 @@ fn runnable(facts: &[Facts], named: usize) -> Result<(), Stop> {
             format!("`{}`, which the programs you asked for need,", word(&each.name, 80))
         };
         return Err(refused(format!(
-            "Nothing was changed. {who} cannot run {}. {why} `find_recipes` lists what can.",
+            "Nothing was changed. {who} cannot run {}. {why} `find_recipes` lists the recipes in the added sources that can be installed here; your own recipes can be added the same way.",
             sys("in this container", "on this system")
         )));
     }
@@ -3959,12 +3959,12 @@ fn find_recipes(arguments: &Value, caller: &Caller) -> Out {
         "{found} recipe{} {}{}.{}",
         if found == 1 { "" } else { "s" },
         match (all, found == 1) {
-            (true, _) if words.is_empty() => "in all",
+            (true, _) if words.is_empty() => "in all the sources added",
             (true, true) => "matches",
             (true, false) => "match",
-            (false, _) if words.is_empty() => "that can be installed here",
-            (false, true) => "that can be installed here matches",
-            (false, false) => "that can be installed here match",
+            (false, _) if words.is_empty() => "in the sources added that can be installed here",
+            (false, true) => "in the sources added that can be installed here matches",
+            (false, false) => "in the sources added that can be installed here match",
         },
         if words.is_empty() { String::new() } else { format!(" \"{}\"", word(&words.join(" "), 80)) },
         if page.is_empty() || left_out { String::new() } else { format!(" Showing {}.", page.len()) }
@@ -3991,6 +3991,19 @@ fn find_recipes(arguments: &Value, caller: &Caller) -> Out {
                 doc.quoted("Recipe, already installed for everyone", &there.join("\n"), 1_000);
             }
         }
+    }
+    if found == 0 && !words.is_empty() {
+        doc.line(if everyone {
+            "No recipe in the system's own sources matches. If it should be there, write it (skill `write-a-recipe`) and put it for everyone with `put_recipe`."
+        } else {
+            "No recipe in the added sources matches. Write one for it (skill `write-a-recipe`) and add its folder with `change_sources`."
+        });
+    } else if found == 0 {
+        doc.line(if everyone {
+            "The system's own sources have no recipes yet. Write one (skill `write-a-recipe`) and put it for everyone with `put_recipe`."
+        } else {
+            "The added sources have no recipes yet. Write one (skill `write-a-recipe`) and add its folder with `change_sources`."
+        });
     }
     let mut structured = json!({"found": found, "recipes": structured_list});
     if left > page.len() {
@@ -4123,7 +4136,7 @@ fn read_recipe(arguments: &Value, caller: &Caller) -> Out {
         doc.quoted(&format!("the text of the recipe {}", word(&facts.name, 60)), text, 6_000);
     }
     doc.line(if facts.why_not.is_some() || facts.system_part {
-        "It cannot be installed here. `find_recipes` lists what can."
+        "It cannot be installed here. `find_recipes` lists the recipes in the added sources that can be installed here; a recipe you add yourself works the same way."
     } else if everyone && new_since.is_some() {
         "`update` with `for` `everyone` and this name updates it in the spare root."
     } else if everyone && facts.installed_version.is_some() {
@@ -4211,7 +4224,7 @@ fn installed(arguments: &Value, caller: &Caller) -> Out {
                     item["upstream_error"] = json!(error);
                 } else if row["newer"].as_bool() == Some(true) {
                     let latest = text_of(row, "latest");
-                    block.push_str(&format!(" - upstream has {}", word(&latest, 40)));
+                    block.push_str(&format!(" - upstream has {}; update its recipe (edit the version and checksum, then `update`)", word(&latest, 40)));
                     item["newer_upstream"] = json!(latest);
                 }
             }

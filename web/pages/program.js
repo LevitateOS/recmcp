@@ -721,8 +721,8 @@ export const page = {
       if (!held.length) {
         root.append(el("a", { class: "back", href: "#/browse" }, "‹ All software"));
         root.append(panel(`There is no program called ${name}`, { tone: "wrong" },
-          el("p", {}, "No recipe has this name, and nothing installed has it. Browse lists what there is."),
-          el("a", { class: "b", href: "#/browse" }, "Browse the catalog")));
+          el("p", {}, "No recipe in the added sources has this name, and nothing installed has it. Browse lists the recipes in those sources — a missing program can get a recipe written for it (see Sources)."),
+          el("a", { class: "b", href: "#/browse" }, "Browse the recipes")));
         return root;
       }
       root.append(el("a", { class: "back", href: "#/installed" }, "‹ Installed"));
@@ -730,7 +730,7 @@ export const page = {
         el("span", { class: "tile big", "aria-hidden": "true" }, name.slice(0, 1).toLowerCase()),
         el("div", { style: "flex:1 1 360px" },
           el("h1", {}, name),
-          el("p", {}, `${held[0].item.part_of_system ? PART_OF_SYSTEM : "Its recipe is gone: no recipe for it is in the collection or in the sources any more."} This page says what its receipt says.`),
+          el("p", {}, `${held[0].item.part_of_system ? PART_OF_SYSTEM : "Its recipe is gone: no recipe for it is in the collection or in the added sources any more — add the folder or source it came from to update it."} This page says what its receipt says.`),
           el("p", { class: "dim" }, held.length ? `Version ${held[0].item.version}` : ""))));
       if (!places.onePlace) root.append(whereItIs());
 

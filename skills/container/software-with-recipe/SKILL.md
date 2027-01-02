@@ -9,7 +9,7 @@ Software here comes from recipes, through these tools and not through the contai
 
 ## Steps
 
-1. `find_recipes(words="ripgrep")` lists what can be installed, 20 at a time. `all` also lists what cannot, with the reason.
+1. `find_recipes(words="ripgrep")` lists the recipes in the added sources that can be installed, 20 at a time. `all` also lists what cannot, with the reason.
 2. `read_recipe(name="ripgrep")` says what it adds, the hosts it reaches, its download size and what it keeps.
 3. `install(names=["ripgrep"])`, `update(names=["ripgrep"])` and `remove(names=["ripgrep"])` ask the person once, with the whole list. Do not ask them first. After a no, do not try again unless they bring it up.
 4. Each returns a run at once. `run_status(run="...", wait_secs=30)` waits for news and gives the end. A run goes on after the connection ends.

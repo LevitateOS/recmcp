@@ -1,4 +1,4 @@
-// Browse the catalog: the search, the source and the kind, then the recipes.
+// Browse the recipes: the search, the source and the kind, then the recipes.
 // Install and Update start at once; an update that asks for more opens the
 // program's page instead.
 
@@ -131,8 +131,11 @@ export const page = {
       });
 
       if (!shownRecipes.length) {
+        const why = search
+          ? `No recipe in the added sources matches “${search}”. Your own agent can write one — see Sources.`
+          : "No recipes in the added sources yet. Your own agent can write one — see Sources.";
         listRoot.append(el("div", { class: "r", style: "justify-items:center;padding:22px" },
-          el("span", { class: "dim" }, search ? `No recipe matches “${search}”.` : "Nothing here.")));
+          el("span", { class: "dim" }, why)));
         return;
       }
 

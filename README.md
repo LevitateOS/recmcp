@@ -64,7 +64,7 @@ targets of links; the folder names of `read_file` and the lists of
 
 | Tools | What they do |
 | --- | --- |
-| `find_recipes`, `read_recipe`, `installed`, `history` | what there is, what a recipe may use, what is installed and what has an update, and what was done to it |
+| `find_recipes`, `read_recipe`, `installed`, `history` | the recipes in the added sources, what a recipe may use, what is installed and what has an update, and what was done to it |
 | `install`, `update`, `remove`, `change_sources`, `clean_up` | changes, carried out by `recipe` |
 | `run_command`, `read_file`, `write_file`, `container` | work in the container as its ordinary account |
 | `run_status`, `stop_run` | follow a run, or stop it |
@@ -469,7 +469,7 @@ runs it draws itself says so with `drawOwn` of `kit/run.js`.
 
 | Type | What it is |
 | --- | --- |
-| `Surface` | what a program hands over: name, version, its sets of operations, its own page files, and the store the catalog is read from (none: the account's own) |
+| `Surface` | what a program hands over: name, version, its sets of operations, its own page files, and the store the recipe list is read from (none: the account's own) |
 | `ops::Op` | one operation: name, arguments with their checks, whose rights it needs, the form of its answer, whether it changes something, and `build`, which makes its command |
 | `ops::Kind::Other` | an argument only one set knows: the set brings the check |
 | `ops::Own` | an answer a program makes itself, where no one command gives it |

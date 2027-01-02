@@ -53,5 +53,5 @@ const FILES = [
 - `UPSTREAM` says where the newest version is, so that an update check can ask; add `prefix: "v"` when the tags start with v. Where the releases are not on GitHub, define `fn latest()` instead, which returns the newest version as a string. Without either, nobody can tell whether a newer version exists.
 - Every host of every `SOURCES` URL, and every redirect host, is in `network`.
 - With several sources, a path starts with the source's name: `["docs/COPYING", "share/licenses/prog/COPYING"]`.
-- A program that must be compiled needs a `build` function and a compiler. Real recipes to copy from: `read_recipe(name="ripgrep", text=true)`.
+- A program that must be compiled needs a `build` function and a compiler — not in this container: write recipes for ready-made releases here. Real recipes to copy from: `read_recipe(name="ripgrep", text=true)`.
 - The container has musl: take static or musl builds.

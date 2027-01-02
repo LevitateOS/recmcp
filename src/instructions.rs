@@ -31,7 +31,7 @@ fn os() -> String {
 
 pub(crate) fn text(here: &str) -> String {
     let os = os();
-    let first = format!("This computer, `{here}`, runs {os}. Software is installed with Recipe (`find_recipes`, `install`, `update`, `remove`), not dnf, apt, flatpak, curl or by hand.");
+    let first = format!("This computer, `{here}`, runs {os}. Software is installed with Recipe (`find_recipes`, `install`, `update`, `remove`), not dnf, apt, flatpak, curl or by hand; if no recipe has the program, write one (skill `write-a-recipe`).");
     let (second, levels) = match grant::roots() {
         Ok(Roots::Two) => (
             "recab keeps two roots: system changes go into the spare one (`prepare_root`, `install` with `for` `everyone`), started via `start_root` and `restart`. Call `system` first.",

@@ -386,7 +386,7 @@ export const page = {
       if (!groups.length) {
         root.append(panel("Nothing installed from recipes yet", {},
           el("p", { class: "dim" }, says.nothingInstalled),
-          el("a", { class: "b", href: "#/browse" }, "Browse the catalog")));
+          el("a", { class: "b", href: "#/browse" }, "Browse the recipes")));
       }
 
       // The row chosen in a table: one panel for it, sticky above the status line.
@@ -407,7 +407,7 @@ export const page = {
           } else {
             about = recipe ? `${cut(recipe.description || "", 300)}` : item.part_of_system
                 ? ""
-                : "Its recipe is gone: no recipe for it is in the collection or the sources any more.";
+                : "Its recipe is gone: no recipe for it is in the collection or the added sources any more — add the folder or source it came from to update it.";
             // A description has no full stop of its own.
             if (about && !/[.!?…]$/.test(about)) about += ".";
             if (item.part_of_system) about = `${about} ${PART_OF_SYSTEM}`.trim();
