@@ -42,30 +42,90 @@ fn preview_dir() -> Result<PathBuf, Stop> {
 }
 
 fn run_cli(caller: &Caller, argv: &[String]) -> Result<(bool, Value), Stop> {
+    use std::io::Read as _;
+    use std::time::{Duration, Instant};
+    const MAX_STDOUT: u64 = 2 * 1024 * 1024;
+    const MAX_STDERR: u64 = 256 * 1024;
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
     let bin = login_page::binary(caller.options.dev);
-    let out = Command::new(&bin)
+    let mut child = Command::new(&bin)
         .args(argv)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .map_err(|e| failed(format!("Could not run `{}`: {e}", bin.display())))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = stdout_pipe {
+            let _ = p.take(MAX_STDOUT).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = stderr_pipe {
+            let _ = p.take(MAX_STDERR).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                return Ok((
+                    false,
+                    json!({
+                        "status": "try_again_later",
+                        "errors": {
+                            "reclogin_page": format!(
+                                "reclogin-page did not finish within {}s and was stopped",
+                                TIMEOUT.as_secs()
+                            )
+                        }
+                    }),
+                ));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                return Err(failed(format!("Could not wait for `{}`: {e}", bin.display())));
+            }
+        }
+    };
+    let stdout_bytes = out_reader.join().unwrap_or_default();
+    let stderr_bytes = err_reader.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let parsed: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|_| {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         json!({
             "status": "try_again_later",
             "errors": {
                 "reclogin_page": format!(
                     "Unexpected output from reclogin-page (exit {}): {}{}",
-                    out.status.code().unwrap_or(-1),
+                    status.code().unwrap_or(-1),
                     stdout.trim(),
                     if stderr.trim().is_empty() { String::new() } else { format!(" ({})", stderr.trim()) }
                 )
             }
         })
     });
-    Ok((out.status.success(), parsed))
+    Ok((status.success(), parsed))
 }
 
 fn check_target(raw: &str) -> Result<&'static str, Stop> {

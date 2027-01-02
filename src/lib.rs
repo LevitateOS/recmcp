@@ -58,6 +58,7 @@ mod progress;
 mod qr;
 pub mod release;
 mod rights;
+pub mod root_states;
 pub mod run;
 mod skills;
 #[cfg(feature = "system")]

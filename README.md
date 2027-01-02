@@ -11,8 +11,8 @@ display them. It calls no AI model and opens no network port.
 
 It comes in two forms:
 
-- in the container [AcornOCI](https://levitateos.org), where the agent gets a
-  computer of its own;
+- in the container [AcornOCI](https://levitateos.org), a small AI-native base
+  image (an alternative to Alpine) that repairs itself with the person's agent;
 - on LevitateOS, EmberOS and AcornOS, where the agent can also read the state of
   the computer and, when you allow it, change the system.
 

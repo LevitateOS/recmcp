@@ -905,6 +905,39 @@ pub(crate) fn mine(id: &str) -> Option<(ListedRun, u64)> {
     Some((run, changed))
 }
 
+/// Whether Recipe or recab itself says that it ended because it was told to
+/// stop: Recipe in its result, recab with its exit code for that.
+pub fn says_stopped(record: &RunRecord, end: &RunEnd) -> bool {
+    const RECAB_STOPPED: i32 = 23;
+    if record.op.starts_with("recab.") {
+        return end.code == Some(RECAB_STOPPED);
+    }
+    record.op.starts_with("recipe.")
+        && end.code != Some(0)
+        && end.answer.as_ref().is_some_and(|answer| answer["stopped"] == true)
+}
+
+/// The single canonical state word for a run: `"running"`, `"finished"`,
+/// `"stopped"`, `"failed"`, or `"cut off"`.
+pub fn outcome(listed: &ListedRun) -> &'static str {
+    if listed.running {
+        return "running";
+    }
+    match &listed.end {
+        Some(end)
+            if (end.signal.is_some() && end.code.is_none())
+                || says_stopped(&listed.record, end)
+                || end.code == Some(143)
+                || end.code == Some(130) =>
+        {
+            "stopped"
+        }
+        Some(end) if end.code == Some(0) => "finished",
+        Some(_) => "failed",
+        None => "cut off",
+    }
+}
+
 /// Every run this account may see, newest first.
 pub fn list() -> Vec<ListedRun> {
     let mut runs: Vec<ListedRun> = folders()

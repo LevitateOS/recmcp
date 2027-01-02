@@ -1102,13 +1102,28 @@ fn roots_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut 
     if s["other_changed"].as_bool() == Some(true) {
         spare.push("changed by hand since recab or Recipe last wrote it".to_string());
     }
-    if s["other_bootable"].as_bool() == Some(false) {
-        spare.push("cannot be started: a copy into it did not finish".to_string());
-    } else if s["other_healthy"].as_bool() == Some(false) {
-        spare.push("should not be started: its checks found a problem".to_string());
-    }
-    if s["other_writing"]["since"].is_string() {
-        spare.push("a Recipe write into it is not recorded as finished: it is still running, or it was interrupted".to_string());
+    let root_states = crate::root_states::read_root_states(&s);
+    if let Some((_, other_state)) = root_states {
+        use crate::root_states::OtherRoot;
+        match other_state {
+            OtherRoot::BeingWritten => spare.push("is being written right now".to_string()),
+            OtherRoot::CopyCutOff => spare.push("cannot be started: a copy into it did not finish".to_string()),
+            OtherRoot::ChangeCutOff => spare.push("cannot be started: a Recipe change into it was cut off".to_string()),
+            OtherRoot::CannotStart => spare.push("cannot be started".to_string()),
+            OtherRoot::ShouldNotStart => spare.push("should not be started: its checks found a problem".to_string()),
+            OtherRoot::DidNotStart => spare.push("did not start well last time it was tried".to_string()),
+            OtherRoot::NotComparable => spare.push("cannot be compared with the running root yet".to_string()),
+            OtherRoot::BothChanged | OtherRoot::Ahead | OtherRoot::Behind | OtherRoot::SameNotChecked | OtherRoot::Same => {}
+        }
+    } else {
+        if s["other_bootable"].as_bool() == Some(false) {
+            spare.push("cannot be started: a copy into it did not finish".to_string());
+        } else if s["other_healthy"].as_bool() == Some(false) {
+            spare.push("should not be started: its checks found a problem".to_string());
+        }
+        if s["other_writing"]["since"].is_string() {
+            spare.push("a Recipe write into it is not recorded as finished: it is still running, or it was interrupted".to_string());
+        }
     }
     lines.push(format!("Root {other}: {}.", spare.join("; ")));
     let relation = text(&s, "relation");
@@ -1134,27 +1149,58 @@ fn roots_part(caller: &Caller, standing: &Standing, full: bool, attention: &mut 
         }
     }
     let failures = texts_of(&s, "new_failures").iter().map(|name| word(name, 60)).collect::<Vec<_>>().join(", ");
-    match startup {
-        "held_back" => {
-            let back = if default.is_empty() || default == booted { other.clone() } else { default.clone() };
-            attention.push(format!(
-                "Root {booted} is running and is not kept{}. The next start goes back to root {back}. `start_root` with `what` `keep` keeps it, after the person says yes.",
-                if failures.is_empty() { ": a service failed that worked on the other root".to_string() } else { format!(": {failures} failed, which worked on the other root") }
-            ));
+    if let Some((booted_state, other_state)) = root_states {
+        use crate::root_states::{BootedRoot, OtherRoot};
+        match booted_state {
+            BootedRoot::HeldBack | BootedRoot::NotKept => {
+                let back = if default.is_empty() || default == booted { other.clone() } else { default.clone() };
+                attention.push(format!(
+                    "Root {booted} is running and is not kept{}. The next start goes back to root {back}. `start_root` with `what` `keep` keeps it, after the person says yes.",
+                    if failures.is_empty() { ": a service failed that worked on the other root".to_string() } else { format!(": {failures} failed, which worked on the other root") }
+                ));
+            }
+            BootedRoot::Starting => attention.push(format!("Root {booted} is still starting. It becomes the boot default when it has finished without a new failure.")),
+            BootedRoot::Restarting => attention.push(format!("Root {booted} did not finish starting, so the computer restarts into the boot default.")),
+            BootedRoot::Unknown => attention.push(format!("It could not be told whether root {booted} finished starting.")),
+            BootedRoot::Kept => {
+                if not_default {
+                    attention.push(format!(
+                        "Root {booted} is running and is not the boot default.{}",
+                        if starts.is_empty() { String::new() } else { format!(" The next start goes into root {starts}.") }
+                    ));
+                }
+            }
         }
-        "starting" => attention.push(format!("Root {booted} is still starting. It becomes the boot default when it has finished without a new failure.")),
-        "restarting" => attention.push(format!("Root {booted} did not finish starting, so the computer restarts into the boot default.")),
-        "inconclusive" => attention.push(format!("It could not be told whether root {booted} finished starting.")),
-        _ if not_default => attention.push(format!(
-            "Root {booted} is running and is not the boot default.{}",
-            if starts.is_empty() { String::new() } else { format!(" The next start goes into root {starts}.") }
-        )),
-        _ => {}
-    }
-    if s["other_bootable"].as_bool() == Some(false) {
-        attention.push(format!("Root {other} cannot be started: a copy into it did not finish. `prepare_root` with `what` `copy` makes it again."));
-    } else if s["other_healthy"].as_bool() == Some(false) {
-        attention.push(format!("Root {other} should not be started: its checks found a problem. `system` with `part` `roots` names it."));
+        match other_state {
+            OtherRoot::BeingWritten => attention.push(format!("Root {other} is being written right now. Wait for the write to finish before copying into or starting it.")),
+            OtherRoot::CopyCutOff | OtherRoot::CannotStart => attention.push(format!("Root {other} cannot be started: a copy into it did not finish. `prepare_root` with `what` `copy` makes it again.")),
+            OtherRoot::ChangeCutOff => attention.push(format!("Root {other} cannot be started: a Recipe change into it was cut off. Recover it with `recipe --system recover`, or run `prepare_root` with `what` `copy` to make it again.")),
+            OtherRoot::ShouldNotStart => attention.push(format!("Root {other} should not be started: its checks found a problem. `system` with `part` `roots` names it.")),
+            OtherRoot::DidNotStart | OtherRoot::NotComparable | OtherRoot::BothChanged | OtherRoot::Ahead | OtherRoot::Behind | OtherRoot::SameNotChecked | OtherRoot::Same => {}
+        }
+    } else {
+        match startup {
+            "held_back" => {
+                let back = if default.is_empty() || default == booted { other.clone() } else { default.clone() };
+                attention.push(format!(
+                    "Root {booted} is running and is not kept{}. The next start goes back to root {back}. `start_root` with `what` `keep` keeps it, after the person says yes.",
+                    if failures.is_empty() { ": a service failed that worked on the other root".to_string() } else { format!(": {failures} failed, which worked on the other root") }
+                ));
+            }
+            "starting" => attention.push(format!("Root {booted} is still starting. It becomes the boot default when it has finished without a new failure.")),
+            "restarting" => attention.push(format!("Root {booted} did not finish starting, so the computer restarts into the boot default.")),
+            "inconclusive" => attention.push(format!("It could not be told whether root {booted} finished starting.")),
+            _ if not_default => attention.push(format!(
+                "Root {booted} is running and is not the boot default.{}",
+                if starts.is_empty() { String::new() } else { format!(" The next start goes into root {starts}.") }
+            )),
+            _ => {}
+        }
+        if s["other_bootable"].as_bool() == Some(false) {
+            attention.push(format!("Root {other} cannot be started: a copy into it did not finish. `prepare_root` with `what` `copy` makes it again."));
+        } else if s["other_healthy"].as_bool() == Some(false) {
+            attention.push(format!("Root {other} should not be started: its checks found a problem. `system` with `part` `roots` names it."));
+        }
     }
     if !starts.is_empty() && starts != booted && !not_default {
         attention.push(format!(

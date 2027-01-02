@@ -122,7 +122,32 @@ pub(super) fn start_root(arguments: &Value, caller: &Caller) -> Out {
             if once == other {
                 return nothing(format!("The next start already goes into root {other}, once. {holds} `restart` goes there now."));
             }
-            if s["other_bootable"].as_bool() == Some(false)
+            if let Some((_, other_state)) = crate::root_states::read_root_states(&s) {
+                use crate::root_states::OtherRoot;
+                let refusal = match other_state {
+                    OtherRoot::BeingWritten => Some(format!(
+                        "Nothing was changed: root {other} is being written right now. Wait for the write to finish before starting it."
+                    )),
+                    OtherRoot::ChangeCutOff => Some(format!(
+                        "Nothing was changed: root {other} cannot be started because a Recipe change into it was cut off.\nRecover it with `recipe --system recover`, or run `prepare_root` with `what` `copy` (and `fresh` true for a fresh filesystem)."
+                    )),
+                    OtherRoot::CopyCutOff | OtherRoot::CannotStart => Some(format!(
+                        "Nothing was changed: root {other} cannot be started because a copy into it did not finish.\n`prepare_root` with `what` `copy` makes it an exact copy of the running system again, and with `fresh` true its filesystem anew."
+                    )),
+                    OtherRoot::ShouldNotStart => {
+                        let mut text = format!("Nothing was changed: root {other} should not be started.");
+                        for problem in texts_of(&s, "other_problems").iter().take(5) {
+                            text.push_str(&format!("\n- {}", word(problem, 200)));
+                        }
+                        text.push_str("\n`prepare_root` with `what` `copy` makes it an exact copy of the running system again, and with `fresh` true its filesystem anew.");
+                        Some(text)
+                    }
+                    OtherRoot::DidNotStart | OtherRoot::NotComparable | OtherRoot::BothChanged | OtherRoot::Ahead | OtherRoot::Behind | OtherRoot::SameNotChecked | OtherRoot::Same => None,
+                };
+                if let Some(msg) = refusal {
+                    return Err(refused(msg));
+                }
+            } else if s["other_bootable"].as_bool() == Some(false)
                 || s["other_healthy"].as_bool() == Some(false)
             {
                 let mut text = format!("Nothing was changed: root {other} should not be started.");

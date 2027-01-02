@@ -868,7 +868,14 @@ fn list_one(context: &Account, state: &State, agent: Agent) -> Line {
             format!("connected, by the system's own file ({CODEX_SYSTEM_FILE})")
         }
         Ok(Entry::There { .. }) => "connected".to_string(),
-        Ok(Entry::Absent | Entry::NoFile) => {
+        Ok(Entry::NoFile) => {
+            if state.removed.iter().any(|id| id == agent.id()) {
+                "switched off by you (`recmcp connect --again` puts it back)".to_string()
+            } else {
+                "not connected (its settings file is missing; `recmcp connect` puts it back)".to_string()
+            }
+        }
+        Ok(Entry::Absent) => {
             if state.removed.iter().any(|id| id == agent.id()) {
                 "switched off by you (`recmcp connect --again` puts it back)".to_string()
             } else if state.connected.iter().any(|id| id == agent.id()) {

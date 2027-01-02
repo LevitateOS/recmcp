@@ -51,10 +51,12 @@ export const page = {
     const programs = mePackages(data.installed);
     const updates = (data.updates && data.updates.updates) || [];
     const going = data.seen.filter((run) => run && run.running);
-    // Runs that did not work, the last one of each name. A command that ends with a number is the agent's to look at.
+    // Runs that failed or were cut off, the last one of each name. A command that ends with a number is the agent's to look at.
     const failed = data.seen
-      .filter((run, at) => run && run.end && run.op !== "command.run" && run.end.code !== undefined && run.end.code !== 0 && run.end.code !== 143
-        && !data.seen.slice(0, at).some((later) => later.title === run.title && later.end))
+      .filter((run, at) => run && run.op !== "command.run" && !run.running
+        && (run.state === "failed" || run.state === "cut off"
+          || (!run.state && run.end && run.end.code !== undefined && run.end.code !== 0 && run.end.code !== 143))
+        && !data.seen.slice(0, at).some((later) => later.title === run.title && !later.running))
       .slice(0, 3);
     const root = stack(notice());
 
@@ -72,7 +74,8 @@ export const page = {
       needs.append(row(`${counted(updates.length, "program", "programs")} can be updated`, small, link("Show", "/installed")));
     }
     for (const run of failed) {
-      needs.append(row(`${cut(unqualified(run.title) || run.op || run.id, 80)} did not work`, "Open it to see why.", link("Open", `/run/${run.id}`)));
+      const label = run.state === "cut off" ? "was cut off" : "did not work";
+      needs.append(row(`${cut(unqualified(run.title) || run.op || run.id, 80)} ${label}`, "Open it to see why.", link("Open", `/run/${run.id}`)));
     }
     if (needs.childNodes.length > 1) root.append(needs);
     else root.append(panel("Needs a look", {}, el("p", { class: "dim" }, "Nothing needs a look.")));

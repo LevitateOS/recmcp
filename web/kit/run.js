@@ -640,6 +640,9 @@ function drawRun(id, { record, several, group, turn }) {
   // Never because Stop was pressed alone: a run that failed on its own after
   // Stop shows what really happened.
   function wasStopped(end, answer, asked) {
+    if (record && typeof record.state === "string") {
+      return record.state === "stopped";
+    }
     const failure = state.failure;
     return (
       end.code === 143 ||

@@ -20,7 +20,7 @@ use crate::mcp::{self, Host, Options};
 use crate::ops::container;
 use crate::ops::{self, Context, Op};
 use crate::run;
-use crate::wire::{By, Failure, FailureKind, ListedRun, OutputLine, RunEnd, RunRecord};
+use crate::wire::{By, Failure, FailureKind, ListedRun, OutputLine};
 use crate::Surface;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -3434,32 +3434,10 @@ fn stop_run(arguments: &Value, caller: &Caller) -> Out {
 
 // ----------------------------------------------------------------- run status
 
-/// Whether Recipe or recab itself says that it ended because it was told to
-/// stop: Recipe in its result, recab with its exit code for that.
-fn says_stopped(record: &RunRecord, end: &RunEnd) -> bool {
-    const RECAB_STOPPED: i32 = 23;
-    if record.op.starts_with("recab.") {
-        return end.code == Some(RECAB_STOPPED);
-    }
-    record.op.starts_with("recipe.")
-        && end.code != Some(0)
-        && end.answer.as_ref().is_some_and(|answer| answer["stopped"] == true)
-}
-
 /// The state, step and result of a run, from its record and its events.
 pub(crate) fn run_facts(listed: &ListedRun) -> Value {
     let record = &listed.record;
-    let state = if listed.running {
-        "running"
-    } else {
-        match &listed.end {
-            Some(end) if (end.signal.is_some() && end.code.is_none()) || says_stopped(record, end) => "stopped",
-            Some(end) if end.code == Some(0) => "finished",
-            Some(end) if end.code == Some(143) || end.code == Some(130) => "stopped",
-            Some(_) => "failed",
-            None => "cut off",
-        }
-    };
+    let state = run::outcome(listed);
     let mut facts = json!({
         "run": record.id,
         "title": record.title,
@@ -4699,6 +4677,7 @@ fn page_read(arguments: &Value, caller: &Caller) -> Out {
                 .take(50)
                 .map(|listed| {
                     let mut facts = json!(listed);
+                    facts["state"] = json!(run::outcome(listed));
                     if listed.running {
                         let (step, progress) = step_of(listed);
                         facts["step"] = json!(step);
@@ -4716,7 +4695,13 @@ fn page_read(arguments: &Value, caller: &Caller) -> Out {
             let after = a.number("after", 0, u64::MAX / 2)?.unwrap_or(0);
             let wait = Duration::from_secs(a.number("wait_secs", 0, 25)?.unwrap_or(0));
             let look = run::read(id, after + 1, wait, &|| caller.host.waits_for(id))?;
-            page_answer(serde_json::to_value(&look).map_err(|error| failed(format!("The run cannot be shown: {error}")))?)
+            let state = run::outcome(&look.run);
+            let mut val = serde_json::to_value(&look).map_err(|error| failed(format!("The run cannot be shown: {error}")))?;
+            val["state"] = json!(state);
+            if let Some(run_obj) = val.get_mut("run").and_then(Value::as_object_mut) {
+                run_obj.insert("state".to_string(), json!(state));
+            }
+            page_answer(val)
         }
         _ => {
             let op = caller
