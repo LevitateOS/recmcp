@@ -1248,7 +1248,10 @@ fn release_part(caller: &Caller, full: bool, waiting: Option<u64>, attention: &m
     if let Some(available) = crate::release::newer(check) {
         let newest = word(text(available, "version"), 40);
         lines.push(format!("Newest known: {newest}{}.", if text(available, "date").is_empty() { String::new() } else { format!(", of {}", word(text(available, "date"), 20)) }));
-        if waiting.is_some() && available["serial"].as_u64() == waiting {
+        let staged = check["staged_in_other"]["serial"].as_u64();
+        if (waiting.is_some() && available["serial"].as_u64() == waiting)
+            || (staged.is_some() && staged >= available["serial"].as_u64())
+        {
             lines.push("The spare root holds that release already.".to_string());
         } else if computer != Computer::Installing && !computer.cut_off() {
             attention.push(if one_root {

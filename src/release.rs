@@ -12,6 +12,7 @@ pub enum Computer {
     CutOffFiles,
     CutOffBoot,
     PartlyInstalled,
+    FallbackKernel,
     RestartDue,
     Settled,
     Unknown,
@@ -35,6 +36,7 @@ impl Computer {
             Some("cut_off_files") => Computer::CutOffFiles,
             Some("cut_off_boot") => Computer::CutOffBoot,
             Some("partly_installed") => Computer::PartlyInstalled,
+            Some("fallback_kernel") => Computer::FallbackKernel,
             Some("restart_due") => Computer::RestartDue,
             Some("settled") => Computer::Settled,
             _ => Computer::Unknown,
@@ -118,6 +120,10 @@ pub fn computer_for_person(check: &Value) -> Option<(&'static str, String)> {
                 unfinished(check)
             ),
         ),
+        Computer::FallbackKernel => (
+            "Running the previous kernel",
+            "This computer started with an older kernel entry instead of the installed release's kernel. Restart to try the updated kernel, or reinstall the update to repair it.".to_string(),
+        ),
         Computer::RestartDue => (
             "Restart to finish",
             "The update is installed. Restart the computer, so that the updated kernel and services run.".to_string(),
@@ -186,6 +192,10 @@ pub fn computer_for_agent(check: &Value, one_root: bool) -> Option<String> {
         Computer::CutOffFiles => format!("An update stopped before all files were in. `prepare_root` with `what` `update` goes on where it stopped, after the person says yes (`{finish}` in a terminal)."),
         Computer::CutOffBoot => format!("The files of an update are in and the boot entry is not written. Before a restart, `prepare_root` with `what` `update` does that step, after the person says yes (`{finish}` in a terminal)."),
         Computer::PartlyInstalled => format!("The release is partly installed: the packages {} are of the release before. `prepare_root` with `what` `update` finishes it (`{finish}` in a terminal).", unfinished(check)),
+        Computer::FallbackKernel => format!(
+            "The computer booted an older kernel entry (`{}`) instead of the installed release's kernel. Check boot logs for why the newer kernel did not start before restarting or running `{finish} --reinstall`.",
+            word(check, "fallback_kernel")
+        ),
         Computer::RestartDue => "A restart is due: the release is installed, and what runs is from before it. Tell the person; do not restart by yourself. `restart` does it, after the person says yes.".to_string(),
         Computer::Settled => return None,
         Computer::Unknown => format!("recupdate says this computer is in the state `{}`, which recmcp does not know. Whether the system is whole or up to date is not known.", word(check, "computer_state")),

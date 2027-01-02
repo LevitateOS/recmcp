@@ -443,7 +443,7 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             call,
             &programs.recupdate,
             {
-                let mut arguments = words(&["apply", "--json"]);
+                let mut arguments = words(&["apply", "--json", "--stop-on-stdin-close"]);
                 if call.flag("reinstall") {
                     arguments.push("--reinstall".to_string());
                 }
@@ -459,7 +459,7 @@ fn build(call: &Call, context: &Context) -> Result<Prepared, Failure> {
             }
             .to_string(),
             EventSink::Stdout,
-            false,
+            true,
         ),
         "system.about" => own(Own::About { ab: programs.ab }),
         "system.who" => own(Own::Who),
